@@ -216,8 +216,9 @@ forgotten.
 
 **Settings** (`wiimote/config.rs`) are in `~/.config/catostv/wiimote.conf`: versioned
 text, written atomically, checked line by line when read. A damaged line costs only
-that line. Shipped profiles are written only when somebody changed them, so an update
-can still improve the others.
+that line; the heading of a profile or an app costs what is under it, which would
+otherwise go to the one above. Shipped profiles are written only when somebody changed
+them, so an update can still improve the others.
 
 **Service and shell** talk through two files in the user's runtime directory
 (`wiimote/status.rs`): a status file the service writes, and a socket for requests.

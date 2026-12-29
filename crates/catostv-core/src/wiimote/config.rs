@@ -273,19 +273,46 @@ pub fn clean_name(s: &str) -> Option<String> {
 /// `[section]` and its `key = value` lines, comments and blanks left out.
 type Section = (String, Vec<(String, String)>);
 
+/// A heading that can't be read, or that ran into the line before it. What
+/// follows is nobody's then: as lines of the section before, it would give a
+/// profile the buttons of another one.
+fn lost_heading(line: &str) -> bool {
+    let without_bracket = line.ends_with(']') && !line.contains('[');
+    let key = line.split_once('=').map(|(k, _)| k.trim());
+    match line.chars().next() {
+        Some('[') => true,
+        Some('#') => without_bracket || line[1..].trim_start().starts_with('['),
+        // A profile may be called anything.
+        _ if key == Some("name") => false,
+        _ => {
+            without_bracket
+                || ["[pointer]", "[profile ", "[app "]
+                    .iter()
+                    .any(|h| line.contains(h))
+        }
+    }
+}
+
 fn sections(text: &str) -> Vec<Section> {
     let mut out: Vec<Section> = vec![(String::new(), Vec::new())];
     for line in text.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             out.push((name.trim().to_string(), Vec::new()));
+        } else if lost_heading(line) {
+            out.push(("?".into(), Vec::new()));
+        } else if line.starts_with('#') {
+            continue;
         } else if let (Some((k, v)), Some(last)) = (line.split_once('='), out.last_mut()) {
             last.1.push((k.trim().to_string(), v.trim().to_string()));
         }
     }
     out
+}
+
+/// The file, with a mark in place of what isn't text: it costs the line it is
+/// in, not all of them.
+fn read(path: &Path) -> std::io::Result<String> {
+    Ok(String::from_utf8_lossy(&std::fs::read(path)?).into_owned())
 }
 
 fn version_of(sections: &[Section]) -> u32 {
@@ -321,9 +348,7 @@ impl Config {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .map(|t| Self::parse(&t))
-            .unwrap_or_default()
+        read(path).map(|t| Self::parse(&t)).unwrap_or_default()
     }
 
     pub fn save(&self) -> Result<()> {
@@ -336,7 +361,7 @@ impl Config {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        if let Ok(old) = std::fs::read_to_string(path) {
+        if let Ok(old) = read(path) {
             let version = version_of(&sections(&old));
             if version > VERSION {
                 let keep = path.with_extension(format!("conf.v{version}"));
@@ -730,6 +755,92 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_may_be_called_anything() {
+        for name in [
+            "Kids]",
+            "[pointer]",
+            "TV [app x]",
+            "a [profile b",
+            "# 1",
+            "?",
+        ] {
+            let mut c = custom();
+            let id = c.duplicate("game", name).unwrap();
+            assert_eq!(c.get(&id).unwrap().name, name);
+            assert_eq!(Config::parse(&c.to_text()), c, "{name}");
+        }
+        for heading in ["[pointer]", "[profile tv]", "[app vlc]"] {
+            assert!(!lost_heading(&format!("name = {heading}")));
+            assert!(lost_heading(&format!("sensitivity = 5{heading}")));
+        }
+    }
+
+    #[test]
+    fn one_wrong_byte_costs_one_line() {
+        let dir = crate::testutil::TempDir::new("wiimote-conf3");
+        let path = dir.path().join("wiimote.conf");
+        let mut good = custom();
+        let mine = good.duplicate("game", "Mine").unwrap();
+        good.apps.insert("vlc".into(), mine.clone());
+        let text = good.to_text().into_bytes();
+        // Settings, buttons and profiles that aren't as they were.
+        let wrong = |c: &Config| {
+            let pointer = usize::from(c.pointer != good.pointer);
+            let gone = good.profiles.iter().filter(|p| c.get(&p.id).is_none());
+            let changed = c.profiles.iter().filter_map(|p| {
+                let was = good.get(&p.id)?;
+                let new = p.bindings.iter().filter(|b| !was.bindings.contains(b));
+                let lost = was.bindings.iter().filter(|b| !p.bindings.contains(b));
+                let rest = (p.hand, p.stick, p.sideways) != (was.hand, was.stick, was.sideways);
+                Some((new.count(), lost.count(), rest))
+            });
+            let (new, lost) = changed.fold((0, 0), |(n, l), c| (n.max(c.0), l + c.1));
+            (pointer, gone.count(), new, lost)
+        };
+        assert_eq!(wrong(&Config::parse(&good.to_text())), (0, 0, 0, 0));
+        // Every place in and around the headings, and some of the others.
+        let headings: Vec<usize> = (good.to_text().match_indices("\n["))
+            .flat_map(|(at, _)| at - 1..at + 22)
+            .filter(|at| *at < text.len())
+            .collect();
+        let others = (0..text.len()).step_by(5);
+        for at in headings.into_iter().chain(others) {
+            for byte in [b'X', b'=', b'[', b']', b'#', b'\n', 0xff] {
+                let mut bad = text.clone();
+                bad[at] = byte;
+                let c = Config::parse(&String::from_utf8_lossy(&bad));
+                let line = String::from_utf8_lossy(&bad[at.saturating_sub(20)..]);
+                let line: String = line.chars().take(40).collect();
+                let (_, gone, new, _) = wrong(&c);
+                assert!(gone <= 1, "{gone} profiles are gone: {line:?}");
+                // Never another profile's buttons, nor another app's profile.
+                assert!(new <= 1, "{new} buttons do something else: {line:?}");
+                for (app, profile) in &good.apps {
+                    let now = c.apps.get(app).unwrap_or(profile);
+                    assert_eq!(now, profile, "{app}: {line:?}");
+                }
+            }
+        }
+        // Not text in one place: the rest is read, and kept by the next save.
+        let mut bad = text.clone();
+        let at = good.to_text().find("jitter").unwrap();
+        bad[at] = 0xff;
+        std::fs::write(&path, &bad).unwrap();
+        let mut c = Config::load_from(&path);
+        c.pointer.jitter = good.pointer.jitter;
+        assert_eq!(c, good);
+        // The profile whose name can't be read is the only one that is lost.
+        let bad = good
+            .to_text()
+            .replace(&format!("[profile {mine}]"), "[profile ");
+        let c = Config::parse(&bad);
+        assert_eq!(c.get(&mine), None);
+        assert_eq!(wrong(&c), (0, 1, 0, 0));
+        good.apps.remove("vlc");
+        assert_eq!(c.apps, good.apps);
+    }
+
+    #[test]
     fn a_file_without_a_version_is_read_as_version_1() {
         let c = Config::parse("[pointer]\nsensitivity = 70\nenabled = no\n");
         assert_eq!(c.pointer.sensitivity, 70);
@@ -755,10 +866,13 @@ mod tests {
         assert_eq!(kept, newer);
         // The copy is the original; later saves leave it alone.
         c.save_to(&path).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("wiimote.conf.v7")).unwrap(),
-            newer
-        );
+        let kept = dir.path().join("wiimote.conf.v7");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), newer);
+        // A wrong byte in it changes nothing about that.
+        std::fs::remove_file(&kept).unwrap();
+        std::fs::write(&path, [newer.as_bytes(), &[0xff]].concat()).unwrap();
+        c.save_to(&path).unwrap();
+        assert!(std::fs::read_to_string(&kept).unwrap().starts_with(&newer));
     }
 
     #[test]

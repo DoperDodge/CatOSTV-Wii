@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 const HIDE_AFTER: Duration = Duration::from_secs(3);
 /// Wheel distance (points) that counts as one step.
 const POINTS_PER_STEP: f32 = 60.0;
+/// A pointer that moved less than this rests.
+const RESTS: f32 = 2.0;
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Frame {
@@ -25,6 +27,54 @@ pub struct Frame {
     pub wheel: i32,
     /// A key was pressed (hides the cursor).
     pub key: bool,
+}
+
+/// What the pointer is on, to focus what it comes onto.
+///
+/// Only a pointer that really moves picks things: coming back from an app
+/// under a resting pointer reports a move too (it would open the tab it
+/// rests on).
+#[derive(Debug)]
+pub struct Hover<T> {
+    /// Where it was when it moved last. Small steps add up from here, or a
+    /// pointer that creeps onto a button would never pick it.
+    from: Option<Pos2>,
+    over: Option<T>,
+}
+
+impl<T> Default for Hover<T> {
+    fn default() -> Self {
+        Self {
+            from: None,
+            over: None,
+        }
+    }
+}
+
+impl<T: Copy + PartialEq> Hover<T> {
+    /// The pointer is reported at `pos`, on `over`. Returns what it just came
+    /// onto. `settled` = false: the first place it is seen at is where it
+    /// happened to be.
+    pub fn moved(&mut self, pos: Pos2, over: Option<T>, settled: bool) -> Option<T> {
+        let moves = self
+            .from
+            .map_or(settled, |from| (from - pos).length() > RESTS);
+        if !moves {
+            self.from.get_or_insert(pos);
+            return None;
+        }
+        self.from = Some(pos);
+        if self.over == over {
+            return None;
+        }
+        self.over = over;
+        over
+    }
+
+    /// The pointer went away: whatever it comes onto next is new.
+    pub fn left(&mut self) {
+        self.over = None;
+    }
 }
 
 pub struct Pointer {
@@ -94,5 +144,59 @@ impl Pointer {
             ctx.request_repaint_after(HIDE_AFTER);
         }
         f
+    }
+
+    /// The Wii Remote's hand is the pointer now: no other cursor with it, nor
+    /// after it, until a mouse moves.
+    pub fn hide(&mut self, ctx: &egui::Context) {
+        self.last_move = None;
+        ctx.set_cursor_icon(egui::CursorIcon::None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::pos2;
+
+    #[test]
+    fn a_pointer_picks_what_it_comes_onto() {
+        let mut h = Hover::default();
+        assert_eq!(h.moved(pos2(10.0, 0.0), None, true), None);
+        assert_eq!(h.moved(pos2(20.0, 0.0), Some('a'), true), Some('a'));
+        assert_eq!(h.moved(pos2(30.0, 0.0), Some('a'), true), None, "only once");
+        assert_eq!(h.moved(pos2(40.0, 0.0), Some('b'), true), Some('b'));
+        assert_eq!(h.moved(pos2(50.0, 0.0), None, true), None);
+        assert_eq!(h.moved(pos2(60.0, 0.0), Some('b'), true), Some('b'));
+        // Gone and back on the same thing.
+        h.left();
+        assert_eq!(h.moved(pos2(63.0, 0.0), Some('b'), true), Some('b'));
+    }
+
+    #[test]
+    fn a_slow_pointer_picks_as_well() {
+        let mut h = Hover::default();
+        h.moved(pos2(0.0, 0.0), None, true);
+        // One point at a time, onto something that begins at 5.
+        let picked: Vec<i16> = (1..=10)
+            .filter(|&x| {
+                let over = (x >= 5).then_some('a');
+                h.moved(pos2(f32::from(x), 0.0), over, true).is_some()
+            })
+            .collect();
+        assert_eq!(picked, [6]);
+    }
+
+    #[test]
+    fn a_resting_pointer_picks_nothing() {
+        let mut h = Hover::default();
+        // Where it is when CatosTV starts.
+        assert_eq!(h.moved(pos2(5.0, 5.0), Some('a'), false), None);
+        assert_eq!(h.moved(pos2(6.0, 5.0), Some('a'), true), None);
+        // The page under it is another one now, and it trembles.
+        for x in [5.5, 6.5, 5.0, 4.0] {
+            assert_eq!(h.moved(pos2(x, 5.0), Some('b'), true), None);
+        }
+        assert_eq!(h.moved(pos2(8.0, 5.0), Some('b'), true), Some('b'));
     }
 }

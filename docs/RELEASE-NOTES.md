@@ -56,6 +56,8 @@ What was tried, on what, and what wasn't is in the
   meantime, and with HDR.
 - `deploy.sh --session` brings the picture back. The screen stayed black until a
   restart.
+- The installer works on networks that block time servers. It erased the disk, loaded
+  all packages and then refused them. It also gives slow PCs more time.
 - `catostv-diag wiimote` and `catostv-diag providers` say what a report about
   either needs, without personal data.
 - A TV only installs releases of its own edition.

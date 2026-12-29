@@ -721,8 +721,7 @@ pub fn plan(cfg: &InstallConfig) -> Result<Plan> {
             vec![
                 Op::run(
                     Cmd::new("mkfs.fat")
-                        .args(["-F", "32", "-n", ESP_LABEL, &esp])
-                        .timeout(SLOW),
+                        .args(["-F", "32", "-n", ESP_LABEL, &esp]),
                 ),
                 Op::run(
                     Cmd::new("mkfs.ext4")
@@ -869,7 +868,7 @@ pub fn plan(cfg: &InstallConfig) -> Result<Plan> {
                     path: m("/etc/locale.gen"),
                     line: format!("{LOCALE} UTF-8"),
                 },
-                Op::run(chroot(["locale-gen"]).timeout(SLOW)),
+                Op::run(chroot(["locale-gen"])),
                 Op::AssertExists(m(&format!("/usr/share/zoneinfo/{tz}"))),
                 Op::run(chroot([
                     "ln".to_string(),
@@ -923,7 +922,7 @@ pub fn plan(cfg: &InstallConfig) -> Result<Plan> {
             "Making it bootable",
             true,
             vec![
-                Op::run(chroot(["bootctl", "install"]).timeout(SLOW)),
+                Op::run(chroot(["bootctl", "install"])),
                 Op::Write {
                     path: m("/boot/loader/loader.conf"),
                     contents: loader_conf(),
@@ -2082,12 +2081,18 @@ mod tests {
     #[test]
     fn install_commands_get_time_for_slow_disks() {
         // Copying CatosTV's files ran into the 4 s query default on a slow
-        // machine. Every install command has minutes unless it set a time.
+        // machine, making the languages into 45 s. Every install command has
+        // minutes; the few that may fail can have less.
         let p = plan(&cfg("/dev/vda")).unwrap();
         for step in &p.steps {
             for op in &step.ops {
-                if let Op::Run { cmd, .. } = op {
-                    assert!(cmd.timeout >= SLOW, "{}: {}", step.label, cmd.display());
+                if let Op::Run { cmd, allow_fail } = op {
+                    let least = if *allow_fail {
+                        SLOW
+                    } else {
+                        Duration::from_secs(600)
+                    };
+                    assert!(cmd.timeout >= least, "{}: {}", step.label, cmd.display());
                 }
             }
         }

@@ -212,6 +212,28 @@ mod tests {
     }
 
     #[test]
+    fn catostv_has_the_keyboard_from_the_start() {
+        // labwc focuses a new window, then runs the rules. The one for every
+        // app sends CatosTV's window off to the App desktop, which takes the
+        // focus from it, and coming back to a desktop that is shown already
+        // does not return it: a keyboard did nothing on Home until the first
+        // app had been opened. So the last thing its own rule does is Focus.
+        let rc = include_str!("../../../target-root/home/catostv/.config/labwc/rc.xml");
+        let start = rc.find("<windowRule identifier=\"catostv-*\"").unwrap();
+        let rule = &rc[start..start + rc[start..].find("</windowRule>").unwrap()];
+        let home = rule
+            .find("<action name=\"SendToDesktop\" to=\"1\" follow=\"yes\" />")
+            .unwrap();
+        let focus = rule.find("<action name=\"Focus\" />");
+        assert!(focus.is_some_and(|f| f > home), "{rule}");
+        assert!(
+            rc.find("<windowRule identifier=\"*\" type=\"normal\">")
+                .unwrap()
+                < start
+        );
+    }
+
+    #[test]
     fn wtype_chord() {
         let mut r = FakeRunner::new();
         show_app_workspace(&mut r, true).unwrap();

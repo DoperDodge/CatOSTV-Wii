@@ -176,7 +176,7 @@ the TV and needs SYNC once more.
 
 Up to four remotes can be connected. The first light on the remote is player 1,
 and so on. Each has its own buttons; the hand follows the one that was pressed
-last.
+last. A on another one first brings its hand, then it presses.
 
 ### The sensor bar
 

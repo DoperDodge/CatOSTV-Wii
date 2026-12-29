@@ -571,22 +571,26 @@ impl Engine {
         } else {
             b
         };
-        // The camera was asleep: this press wakes the hand and does nothing
-        // else, or it would press whatever happened to be selected.
-        let wakes = rested
-            && down
-            && self.bar_known
-            && self.hand_allowed()
+        // The camera was asleep, or another remote has the hand: this press
+        // brings this one's and does nothing else, or it would press whatever
+        // happened to be selected.
+        let brings = down
+            && self.hand_wanted()
+            && !self.by_d_pad()
+            && (rested && self.bar_known || !self.owner && self.tracker.signal().1)
             && matches!(
                 self.profile
                     .action_of(super::bindings::Trigger::press(&[b])),
                 Some(Action::Select | Action::Click)
             );
-        if wakes {
-            out.push(Out::Shell(ShellCommand::Wake));
-            if self.screen.front != Front::Shell {
-                // Movement, for a display that was switched off.
-                out.push(Out::Park);
+        if brings {
+            self.waiting = None;
+            if rested {
+                out.push(Out::Shell(ShellCommand::Wake));
+                if self.screen.front != Front::Shell {
+                    // Movement, for a display that was switched off.
+                    out.push(Out::Park);
+                }
             }
             out.push(Out::Rumble(40));
             return out;
@@ -1101,6 +1105,11 @@ impl Engine {
             .nudge(f64::from(dx) / 1920.0, f64::from(dy) / 1080.0);
     }
 
+    /// The D-pad was used last, not the hand.
+    fn by_d_pad(&self) -> bool {
+        self.waiting.is_some_and(|w| w.far >= ASIDE)
+    }
+
     /// Take the hand away until it moves by more than `far`.
     fn put_aside(&mut self, far: f64, out: &mut Vec<Out>) {
         let anchor = self.tracker.shown().then(|| self.tracker.at());
@@ -1154,7 +1163,7 @@ impl Engine {
 
     /// Bring the hand up to date.
     fn show(&mut self, now: f64, out: &mut Vec<Out>) {
-        let pose = self.tracker.tick(now).filter(|_| self.hand_allowed());
+        let pose = self.tracker.tick(now).filter(|_| self.hand_wanted());
         let Some(p) = pose else {
             if self.pose.is_some() {
                 self.hide(out);
@@ -1177,6 +1186,10 @@ impl Engine {
                 return;
             }
             self.waiting = None;
+        }
+        if !self.owner {
+            // Ready for when it takes over.
+            return;
         }
         let moved = self.placed.is_none_or(|q| q != at);
         if moved {
@@ -1754,6 +1767,12 @@ mod tests {
         rig.wait(REST_SECS + 1.0);
         rig.tap(Button::B);
         assert_eq!(rig.did(), vec![cmd(ShellCommand::NavBack)]);
+        // Whoever used the D-pad does not wait for the hand.
+        rig.tap(Button::Right);
+        rig.wait(REST_SECS + 1.0);
+        rig.did();
+        rig.tap(Button::A);
+        assert_eq!(rig.did(), vec![cmd(ShellCommand::NavOk)]);
         let mut rig = Rig::new(Config::default(), in_shell());
         rig.wait(REST_SECS + 1.0);
         rig.tap(Button::A);

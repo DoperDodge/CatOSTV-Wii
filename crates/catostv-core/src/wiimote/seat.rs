@@ -400,10 +400,23 @@ mod tests {
         };
         let outs = rig.run(&[(1, &a), (2, &b)], 0.5);
         assert_eq!(movers(&outs), [1]);
-        let mut outs = rig.button(2, Button::B, true);
-        outs.extend(rig.button(2, Button::B, false));
+        // Its A would press what the first one has selected: it only brings
+        // the hand. Then it presses.
+        let shell = |outs: &Outs| {
+            outs.iter()
+                .filter(|(_, o)| matches!(o, Out::Shell(_) | Out::Mouse { .. }))
+                .count()
+        };
+        let mut outs = rig.button(2, Button::A, true);
+        assert!(outs.contains(&(2, Out::Rumble(40))));
+        assert_eq!(movers(&outs), [2], "at once, without moving");
+        outs.extend(rig.button(2, Button::A, false));
         outs.extend(rig.run(&[(1, &a), (2, &b)], 0.5));
         assert_eq!(movers(&outs), [2], "a press takes the hand over");
+        assert_eq!(shell(&outs), 0, "{outs:?}");
+        let mut outs = rig.button(2, Button::A, true);
+        outs.extend(rig.button(2, Button::A, false));
+        assert_eq!(shell(&outs), 2, "a click: {outs:?}");
         assert_eq!(rig.seat.owner(), Some(2));
         assert!(rig.seat.engine(1).unwrap().hand().is_none());
         assert!(rig.seat.engine(1).unwrap().camera_wanted(rig.now));
@@ -416,6 +429,39 @@ mod tests {
         // And when that one is switched off, nobody has it.
         rig.seat.disconnect(1, rig.now);
         assert_eq!(rig.seat.owner(), Some(2));
+    }
+
+    #[test]
+    fn a_remote_that_was_moved_has_its_hand_ready() {
+        let mut rig = Rig::new(Screen::default());
+        rig.seat.connect(1.0);
+        rig.seat.connect(1.0);
+        let (mut a, mut b) = (Sim::default(), Sim::default());
+        a.aim_at(&rig.room, 0.3, 0.5);
+        b.aim_at(&rig.room, 0.7, 0.5);
+        rig.run(&[(1, &a), (2, &b)], 0.5);
+        // The first one's hand rests, and the second takes over.
+        rig.run(&[(1, &a), (2, &b)], 8.0);
+        assert!(rig.seat.engine(1).unwrap().hand().is_none());
+        rig.button(2, Button::Minus, true);
+        rig.button(2, Button::Minus, false);
+        assert_eq!(rig.seat.owner(), Some(2));
+        // Then the first one is taken up again. Its volume button brings its
+        // hand along.
+        a.aim_at(&rig.room, 0.4, 0.4);
+        rig.run(&[(1, &a), (2, &b)], 0.5);
+        assert!(rig.seat.engine(1).unwrap().hand().is_none());
+        rig.button(1, Button::Minus, true);
+        assert_eq!(rig.seat.owner(), Some(1));
+        assert!(rig.seat.engine(1).unwrap().hand().is_some());
+        assert!(rig.seat.engine(2).unwrap().hand().is_none());
+        // Its A does so even if it was not moved since.
+        rig.button(1, Button::Minus, false);
+        rig.run(&[(1, &a), (2, &b)], 8.0);
+        rig.button(2, Button::Minus, true);
+        rig.button(2, Button::Minus, false);
+        rig.button(1, Button::A, true);
+        assert!(rig.seat.engine(1).unwrap().hand().is_some());
     }
 
     #[test]

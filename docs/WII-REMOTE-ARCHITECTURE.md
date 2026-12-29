@@ -137,7 +137,8 @@ goes there when the Home button is held for 1.5 seconds.
 
 **Several remotes** (`seat.rs`): up to four, one per player light. Each has its own
 buttons and its own game controller. There is one hand; the remote whose button was
-pressed last moves it.
+pressed last moves it. OK on another one that sees the bar only brings its hand: it
+would press what the first one has selected.
 
 **Batteries.** The camera runs only while a hand is wanted and sleeps after five
 minutes without use. The remote is disconnected after 15 minutes (a setting), which
@@ -197,7 +198,14 @@ BlueZ asks for a device's name only when a search of ten seconds is over, and th
 remote answers for no more than twenty. So the helper starts as soon as a device of a
 Wii Remote's kind answers (class `0x002504` or `0x000508`), and the connection brings
 the name. Only with the right one is the device trusted. Anything else is dropped and
-forgotten again, and the search goes on.
+forgotten again, and the search goes on. BlueZ would rest for five seconds after each
+search; the helper starts the next one at once.
+
+**Several Bluetooth adapters** (`bluetooth/adapters.rs`), such as a USB stick beside a
+built-in one. The helper searches with all that are on. `bluetoothctl`, which CatosTV
+otherwise uses, knows only the one BlueZ met last; with several, BlueZ is asked
+directly (`busctl`), so that every device is in the lists and can be disconnected and
+forgotten.
 
 **Settings** (`wiimote/config.rs`) are in `~/.config/catostv/wiimote.conf`: versioned
 text, written atomically, checked line by line when read. A damaged line costs only

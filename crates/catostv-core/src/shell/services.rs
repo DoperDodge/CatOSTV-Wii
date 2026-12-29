@@ -138,21 +138,12 @@ pub fn is_there(service: &'static Provider, ctx: &ShellContext) -> bool {
         .any(|(_, b)| matches!(b, ServiceButton::Open(_) | ServiceButton::OpenCatos(_)))
 }
 
-fn is_app(service: &Provider, way: Way, app: &crate::apps::AppEntry) -> bool {
-    match (way, &app.source) {
-        (Way::Catos(own), _) => own.matches_entry(app),
-        (Way::AndroidTv { package }, AppSource::Android { package: p }) => p == package,
-        (Way::Website { .. }, AppSource::Website { service: id }) => id == service.id,
-        _ => false,
-    }
-}
-
 fn is_hidden(service: &Provider, way: Way, ctx: &ShellContext) -> bool {
     match way {
         Way::Catos(app) => !catos_visible(app, ctx),
         _ => {
             let hidden = &ctx.sys.hidden_apps;
-            hidden.iter().any(|a| is_app(service, way, &a.entry))
+            hidden.iter().any(|a| service.is_app(way, &a.entry))
         }
     }
 }
@@ -167,7 +158,7 @@ fn on_this_tv(
     let app = ctx
         .apps
         .iter()
-        .position(|a| a.installed && is_app(service, way, &a.entry));
+        .position(|a| a.installed && service.is_app(way, &a.entry));
     match way {
         Way::Catos(own) if app.is_some() => (None, vec![B::OpenCatos(own)]),
         Way::Catos(own) => (None, vec![B::Details(own)]),

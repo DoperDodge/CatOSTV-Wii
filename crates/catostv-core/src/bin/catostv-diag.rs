@@ -19,16 +19,19 @@
 //! catostv-diag android-sync                 redo the Android icon sync (run as the TV account)
 //! catostv-diag android-install /path/app.apk install an APK through Android PackageManager
 //! catostv-diag freeze-report                current state and previous-boot kernel warnings
+//! catostv-diag providers [SERVICE]          streaming services: status, reasons, what this TV has
+//! catostv-diag service-test SERVICE WAY     a test record to fill in (docs/STREAMING-SERVICES.md)
 //! catostv-diag version
 //! ```
 
 use catostv_core::install::{self, CpuVendor, DryRunHost, InstallConfig, InstallEvent};
 use catostv_core::process::{Cmd, Output, Runner, SystemRunner};
+use catostv_core::providers::{self, PROVIDERS, here, record};
 use catostv_core::{android, audio, bluetooth, desktop, disk, env, flatpak, ipc, net, timezone};
 use std::time::Duration;
 
 const USAGE: &str =
-    "usage: catostv-diag <status|disks|wifi|plan|dry-run|apps|store|android|android-sync|android-install|android-store|freeze-report|packages|install-prepare|windows|activate|minimize|version> [options]
+    "usage: catostv-diag <status|disks|wifi|plan|dry-run|apps|store|android|android-sync|android-install|android-store|freeze-report|providers|service-test|packages|install-prepare|windows|activate|minimize|version> [options]
   plan/dry-run options: --disk /dev/X  [--timezone Area/City]  [--keyboard us|de|…]  [--cpu intel|amd|other]";
 
 struct ApkInstaller;
@@ -84,6 +87,8 @@ fn main() {
         }
         Some("status") => status(),
         Some("freeze-report") => freeze_report(),
+        Some("providers") => services(args.get(1).map(String::as_str)),
+        Some("service-test") => service_test(&args[1..]),
         Some("disks") => disks(),
         Some("wifi") => wifi(),
         Some("plan") => {
@@ -565,6 +570,70 @@ fn android_status() -> i32 {
         println!(
             "(run `sudo catostv-diag android` for the screen-service and network checks inside Android)"
         );
+    }
+    0
+}
+
+fn this_tv() -> here::Here {
+    let home = home_dir();
+    let mut apps = desktop::discover(&home);
+    apps.extend(catostv_core::catos_apps::discover(&home));
+    here::Here::read(
+        &mut SystemRunner,
+        &here::Sources {
+            root: std::path::Path::new("/"),
+            home: &home,
+            added: &catostv_core::prefs::load().websites,
+            apps: &apps,
+            image: android::installed_image(),
+        },
+    )
+}
+
+/// Every streaming service in short, or one with everything about it. Meant
+/// for an issue: nothing about anybody's account.
+fn services(only: Option<&str>) -> i32 {
+    let service = match only.map(|id| (id, providers::by_id(id))) {
+        Some((id, None)) => return no_such_service(id),
+        Some((_, found)) => found,
+        None => None,
+    };
+    print!("{}", this_tv().report(service));
+    0
+}
+
+fn no_such_service(id: &str) -> i32 {
+    let all: Vec<_> = PROVIDERS.iter().map(|p| p.id).collect();
+    eprintln!(
+        "catostv-diag: no service {id}; there are {}",
+        all.join(", ")
+    );
+    2
+}
+
+/// The record goes to stdout (into a file), what to do with it to stderr.
+fn service_test(args: &[String]) -> i32 {
+    let [id, way] = args else {
+        eprintln!("usage: catostv-diag service-test SERVICE WAY");
+        return 2;
+    };
+    let Some(service) = providers::by_id(id) else {
+        return no_such_service(id);
+    };
+    let Some(route) = service.routes.iter().find(|r| r.way.key() == way) else {
+        let all: Vec<_> = service.routes.iter().map(|r| r.way.key()).collect();
+        eprintln!(
+            "catostv-diag: {id} has no way {way}; there are {}",
+            all.join(", ")
+        );
+        return 2;
+    };
+    let facts = this_tv().facts(service.id, route.way);
+    print!("{}", record::template(service.id, route.way, &facts));
+    let dir = record::OWN_DIR_REL;
+    eprintln!("Fill it in while you test, and keep it as ~/{dir}/{id}-{way}.conf");
+    if let Some(why) = route.blocked {
+        eprintln!("It stays blocked, whatever the test shows: {why}");
     }
     0
 }

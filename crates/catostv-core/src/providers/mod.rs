@@ -16,9 +16,11 @@
 //! service's app from anywhere but its official shop. A service that rules
 //! CatosTV out is shown with that reason.
 
+pub mod here;
 pub mod record;
 pub mod website;
 
+use crate::apps::{AppEntry, AppSource};
 use crate::catos_apps::App as CatosApp;
 use record::Test;
 
@@ -229,6 +231,16 @@ impl Provider {
         self.routes
             .iter()
             .find(|r| matches!(r.way, Way::Website { .. }))
+    }
+
+    /// Is `app` this service, by this way?
+    pub fn is_app(&self, way: Way, app: &AppEntry) -> bool {
+        match (way, &app.source) {
+            (Way::Catos(own), _) => own.matches_entry(app),
+            (Way::AndroidTv { package }, AppSource::Android { package: p }) => p == package,
+            (Way::Website { .. }, AppSource::Website { service }) => service == self.id,
+            _ => false,
+        }
     }
 }
 

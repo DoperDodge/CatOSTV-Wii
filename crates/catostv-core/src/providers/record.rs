@@ -284,7 +284,8 @@ impl Test {
 /// Records end up in public: no addresses, no links that carry a session.
 fn check_public(value: &str) -> std::result::Result<(), &'static str> {
     let mut words = value.split([' ', ',', ';', '(', ')']);
-    if words.any(|w| w.contains('@') && !is_mode(w)) {
+    // "CPU @ 1.60GHz" and "3840x2160@60" are the harmless ones.
+    if words.any(|w| w.contains('@') && w != "@" && !is_mode(w)) {
         return Err("looks like an e-mail address");
     }
     if value.contains("://") && value.contains(['?', '#']) {
@@ -296,7 +297,7 @@ fn check_public(value: &str) -> std::result::Result<(), &'static str> {
     Ok(())
 }
 
-/// "3840x2160@60", "1920x1080@59.94Hz": the one harmless use of an @.
+/// "3840x2160@60", "1920x1080@59.94Hz".
 fn is_mode(word: &str) -> bool {
     let number = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '.');
     word.split_once('@').is_some_and(|(size, rate)| {
@@ -499,6 +500,7 @@ pub(super) mod tests {
         for (key, value) in [
             ("plan", "me@example.org"),
             ("plan", "standard, user1@host2"),
+            ("plan", "standard, @somebody"),
             ("error", "https://www.netflix.com/watch/1?token=abc"),
             ("error", "https://example.org/#session"),
         ] {
@@ -509,6 +511,8 @@ pub(super) mod tests {
         for mode in ["HDMI-A-1, 3840x2160@60", "1920x1080@59.94Hz (DP-1)"] {
             assert!(Test::parse(&with("display", mode)).is_ok(), "{mode}");
         }
+        let cpu = "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz";
+        assert!(Test::parse(&with("cpu", cpu)).is_ok());
         for f in FIELDS {
             assert!(
                 !["password", "email", "account", "token", "cookie", "profile"].contains(&f.key)

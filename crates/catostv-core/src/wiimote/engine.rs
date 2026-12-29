@@ -577,7 +577,7 @@ impl Engine {
         let brings = down
             && self.hand_wanted()
             && !self.by_d_pad()
-            && (rested && self.bar_known || !self.owner && self.tracker.signal().1)
+            && (rested && self.bar_known || !self.owner && self.sees_bar())
             && matches!(
                 self.profile
                     .action_of(super::bindings::Trigger::press(&[b])),
@@ -1073,7 +1073,7 @@ impl Engine {
     /// The camera's report is complete.
     pub fn camera_frame(&mut self, now: f64) -> Vec<Out> {
         self.tracker.camera_frame(now);
-        self.bar_known |= self.tracker.signal().1;
+        self.bar_known |= self.tracker.both_ends();
         self.tick(now)
     }
 
@@ -1367,8 +1367,9 @@ impl Engine {
         self.pose.map(|p| p.source)
     }
 
-    pub fn bar_known(&self) -> bool {
-        self.bar_known
+    /// It points at the bar (a remote that never saw one looks at a lamp).
+    pub fn sees_bar(&self) -> bool {
+        self.bar_known && self.tracker.signal().1
     }
 
     pub fn current_capture(&self) -> Capture {
@@ -1391,6 +1392,9 @@ impl Engine {
             self.owner = owner;
             if !owner {
                 self.hide(&mut out);
+                // Where the pointer is now is another remote's business.
+                self.placed = None;
+                self.parked = true;
             }
             self.show(now, &mut out);
         }
@@ -1951,6 +1955,17 @@ mod tests {
         rig.show(in_shell());
         rig.wait(0.1);
         assert!(rig.e.hand().is_none());
+        // A lamp is no sensor bar, nor are two on top of each other.
+        for lamps in [
+            vec![[0.4, 0.3, 0.0]],
+            vec![[0.4, 0.1, 0.0], [0.4, 0.5, 0.0]],
+        ] {
+            rig.room.others = lamps;
+            rig.run(1.0);
+            assert!(rig.e.tracker().signal().0 > 0);
+            assert!(!rig.e.points(), "{:?}", rig.room.others);
+        }
+        rig.room.others.clear();
         // Once it saw a bar, the arrows are arrows.
         rig.room.off = false;
         rig.show(in_app("firefox", true));

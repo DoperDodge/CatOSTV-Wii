@@ -118,7 +118,7 @@ impl Seat {
             return Vec::new();
         };
         let outs = input(&mut r.engine);
-        if r.engine.tracker().signal().1 {
+        if r.engine.sees_bar() {
             r.saw_bar = now;
         }
         let mut outs = self.shared(id, outs);
@@ -182,7 +182,7 @@ impl Seat {
 
     pub fn tick(&mut self, now: f64) -> Outs {
         for r in &mut self.remotes {
-            if r.engine.tracker().signal().1 {
+            if r.engine.sees_bar() {
                 r.saw_bar = now;
             }
         }
@@ -272,6 +272,7 @@ mod tests {
     use super::super::sim::{Remote as Sim, Room};
     use super::*;
     use crate::cursor::KEY_ENTER;
+    use crate::ipc::ShellCommand;
 
     struct Rig {
         seat: Seat,
@@ -462,6 +463,50 @@ mod tests {
         rig.button(2, Button::Minus, false);
         rig.button(1, Button::A, true);
         assert!(rig.seat.engine(1).unwrap().hand().is_some());
+    }
+
+    #[test]
+    fn a_remote_that_looks_at_a_lamp_does_not_point() {
+        let mut rig = Rig::new(Screen::default());
+        rig.seat.connect(1.0);
+        rig.seat.connect(1.0);
+        let (mut a, mut b) = (Sim::default(), Sim::default());
+        a.aim_at(&rig.room, 0.5, 0.5);
+        b.yaw = 0.8;
+        rig.room.others = vec![[2.6, 0.0, 0.0]];
+        rig.run(&[(1, &a), (2, &b)], 0.5);
+        assert_eq!(rig.seat.engine(2).unwrap().tracker().signal().0, 1);
+        let mut outs = rig.button(2, Button::A, true);
+        outs.extend(rig.button(2, Button::A, false));
+        assert_eq!(outs, [(2, Out::Shell(ShellCommand::NavOk))]);
+        rig.run(&[(1, &a), (2, &b)], 0.2);
+        assert_eq!(rig.seat.owner(), Some(1), "its hand stays");
+    }
+
+    #[test]
+    fn an_app_opens_under_the_hand_that_points() {
+        let mut rig = Rig::new(Screen::default());
+        rig.seat.connect(1.0);
+        rig.seat.connect(1.0);
+        let (mut a, mut b) = (Sim::default(), Sim::default());
+        a.aim_at(&rig.room, 0.3, 0.5);
+        b.aim_at(&rig.room, 0.7, 0.5);
+        rig.run(&[(1, &a), (2, &b)], 0.5);
+        rig.button(2, Button::Minus, true);
+        rig.button(2, Button::Minus, false);
+        rig.run(&[(1, &a), (2, &b)], 0.2);
+        assert_eq!(rig.seat.owner(), Some(2));
+        let app = Screen {
+            front: Front::App,
+            app: Some("firefox".into()),
+            mouse: true,
+            ..Screen::default()
+        };
+        let now = rig.now;
+        let mut outs = rig.seat.screen(app, now);
+        outs.extend(rig.run(&[(1, &a), (2, &b)], 0.2));
+        assert!(!outs.iter().any(|(_, o)| *o == Out::Park), "{outs:?}");
+        assert!(rig.seat.engine(2).unwrap().hand().is_some());
     }
 
     #[test]

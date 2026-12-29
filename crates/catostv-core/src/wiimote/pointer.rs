@@ -681,8 +681,9 @@ impl Tracker {
         // Straight across and straight up, as far as the camera follows.
         let across = |x: f64| self.place((x, aim.1)).0;
         let up = |y: f64| self.place((aim.0, y)).1;
-        let mut x = stretch(x, across(-VIEW.0), across(VIEW.0));
-        let mut y = stretch(y, up(-VIEW.1), up(VIEW.1));
+        let centred = self.offset != (0.0, 0.0);
+        let mut x = stretch(x, across(-VIEW.0), across(VIEW.0), centred);
+        let mut y = stretch(y, up(-VIEW.1), up(VIEW.1), centred);
         if self.settings.invert_x {
             x = 1.0 - x;
         }
@@ -896,7 +897,10 @@ impl Tracker {
                     Some(_) => MARGIN,
                     None => MARGIN_GUESS,
                 };
-                let beside = |v: f64| !(-margin..=1.0 + margin).contains(&v);
+                // A fast hand is at the edge long before the remote points
+                // there.
+                let far = (0.5 + margin) * self.gain().max(1.0);
+                let beside = |v: f64| (v - 0.5).abs() > far;
                 if self.tracked && (beside(self.target.0) || beside(self.target.1)) {
                     let since = *self.away_since.get_or_insert(now);
                     return self.shown && now - since < LOST_SECS;
@@ -925,6 +929,11 @@ impl Tracker {
     /// Dots in view (0 to 4) and whether the bar was found among them.
     pub fn signal(&self) -> (usize, bool) {
         (self.camera.dots().count(), self.tracked)
+    }
+
+    /// Both ends of the bar are in view: more than a lamp somewhere.
+    pub fn both_ends(&self) -> bool {
+        self.tracked && self.bar.is_some_and(|b| b.both)
     }
 
     /// Where the remote points, steadied, for calibration.
@@ -1022,18 +1031,22 @@ pub fn calibrate(bar: Bar, aims: [Aim; 4]) -> Option<Bounds> {
 /// except when the camera would lose the bar before an edge is reached
 /// (`first` and `last`: how far it can follow; a large TV close by). Then
 /// the hand runs ahead over the last stretch, so that every edge can be
-/// reached.
-fn stretch(y: f64, first: f64, last: f64) -> f64 {
+/// reached. The middle stays where it is when the user has set it.
+fn stretch(y: f64, first: f64, last: f64, centred: bool) -> f64 {
     const STRETCH: f64 = 0.35;
-    if last < 1.0 && last > STRETCH && y > last - STRETCH {
-        let s = last - STRETCH;
-        s + (y - s) * (1.0 - s) / STRETCH
-    } else if first > 0.0 && first < 1.0 - STRETCH && y < first + STRETCH {
-        let s = first + STRETCH;
-        s - (s - y) * s / STRETCH
-    } else {
-        y
-    }
+    const SHORTEST: f64 = 0.1;
+    let halves = centred || first > 0.0 && last < 1.0;
+    let ahead = |y: f64, last: f64| {
+        let mut from = last - STRETCH;
+        if halves {
+            from = from.max(0.5f64.min(last - SHORTEST));
+        }
+        let runs = last < 1.0 && last > STRETCH && y > from;
+        runs.then(|| from + (y - from) * (1.0 - from) / (last - from))
+    };
+    ahead(y, last)
+        .or_else(|| Some(1.0 - ahead(1.0 - y, 1.0 - first)?))
+        .unwrap_or(y)
 }
 
 #[cfg(test)]
@@ -1432,6 +1445,24 @@ mod tests {
         assert_eq!(rig.hold(1.0), None);
         assert_eq!(rig.t.signal(), (2, true));
         assert!((rig.point(0.5, 0.5).x - 0.5).abs() < 0.03);
+        // However fast the hand is, or slow.
+        for sensitivity in [0, 25, 75, 100] {
+            let bounds = rig.t.settings.bounds;
+            let settings = PointerSettings {
+                sensitivity,
+                bounds,
+                ..PointerSettings::default()
+            };
+            let mut rig = Rig::new(settings);
+            rig.r.at = [0.0, 0.0, 4.5];
+            for x in [0.02, 0.1, 0.9, 0.98] {
+                rig.r.aim_at(&rig.room, x, 0.5);
+                assert!(rig.hold(1.0).is_some(), "{sensitivity}: {x}");
+            }
+            rig.r.aim_at(&rig.room, 1.6, 0.5);
+            // The slowest needs all the way to the edge.
+            assert_eq!(rig.hold(1.0).is_some(), sensitivity == 0);
+        }
     }
 
     #[test]
@@ -1481,6 +1512,22 @@ mod tests {
         // Moving the bar starts over.
         rig.t.configure(&settings(Bar::Above), 16.0 / 9.0);
         assert_eq!(rig.t.offset, (0.0, 0.0));
+        // Close to a large TV too, where the camera loses the bar before
+        // the edge.
+        for bar in [Bar::Above, Bar::Below] {
+            for (inches, z) in [(43.0, 1.5), (55.0, 1.8), (65.0, 2.0), (75.0, 2.4)] {
+                let mut rig = Rig::new(settings(bar));
+                rig.room.screen = (inches * 0.022_14, inches * 0.012_45);
+                rig.r.at = [0.0, 0.0, z];
+                rig.point(0.5, 0.5);
+                rig.t.recenter();
+                let p = rig.hold(0.6).unwrap();
+                assert!(
+                    (p.x - 0.5).abs() < 0.01 && (p.y - 0.5).abs() < 0.01,
+                    "{bar:?} {inches}: {p:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1651,10 +1698,21 @@ mod tests {
 
     #[test]
     fn the_last_stretch_has_no_gap_and_never_turns_back() {
-        for (from, to) in [(-0.05, 0.42), (-0.42, 0.05), (-0.17, 0.17), (0.0, 0.6)] {
+        // (The last four: much larger than the view.)
+        let screens = [
+            (-0.05, 0.42),
+            (-0.42, 0.05),
+            (-0.17, 0.17),
+            (0.0, 0.6),
+            (-0.45, 0.4),
+            (-0.6, 0.6),
+            (-0.02, 0.9),
+            (-0.9, 0.02),
+        ];
+        for ((from, to), centred) in screens.into_iter().flat_map(|s| [(s, false), (s, true)]) {
             let mut last = f64::NEG_INFINITY;
             let at = |v: f64| (v - from) / (to - from);
-            let place = |v: f64| stretch(at(v), at(-VIEW.1), at(VIEW.1));
+            let place = |v: f64| stretch(at(v), at(-VIEW.1), at(VIEW.1), centred);
             for i in -400..=400 {
                 let p = place(f64::from(i) / 1000.0);
                 assert!(p > last, "{from}..{to} at {i}");
@@ -1666,6 +1724,6 @@ mod tests {
             assert!(place(VIEW.1) > 1.0 - 1e-9);
         }
         // Everything in view: exactly where the remote points.
-        assert_eq!(stretch(1.0 / 3.0, -0.2, 1.1), 1.0 / 3.0);
+        assert_eq!(stretch(1.0 / 3.0, -0.2, 1.1, false), 1.0 / 3.0);
     }
 }

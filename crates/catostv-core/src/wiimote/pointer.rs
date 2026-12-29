@@ -1030,6 +1030,7 @@ impl Tracker {
     }
 
     fn on_the_screen(&mut self, now: f64) -> bool {
+        let away_since = self.away_since.take();
         match self.source {
             Source::Infrared => {
                 let margin = match self.settings.bounds {
@@ -1041,10 +1042,10 @@ impl Tracker {
                 let far = (0.5 + margin) * self.gain().max(1.0);
                 let beside = |v: f64| (v - 0.5).abs() > far;
                 if self.tracked && (beside(self.target.0) || beside(self.target.1)) {
-                    let since = *self.away_since.get_or_insert(now);
+                    let since = away_since.unwrap_or(now);
+                    self.away_since = Some(since);
                     return self.shown && now - since < LOST_SECS;
                 }
-                self.away_since = None;
                 self.tracked || (self.shown && now - self.lost_at < LOST_SECS)
             }
             Source::Gyro | Source::Tilt => self.settings.motion,

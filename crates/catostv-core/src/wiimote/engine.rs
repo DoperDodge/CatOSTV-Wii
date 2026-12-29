@@ -2453,6 +2453,9 @@ mod tests {
             rig.all();
             rig.tap(Button::A);
             assert_eq!(rig.did(), click(MouseButton::Left));
+            // While nobody touches it, there is nothing to do.
+            rig.wait(10.0);
+            assert_eq!(rig.e.next_deadline(), None, "{lamp:?}");
             // Two lights are a sensor bar: that one has the last word.
             rig.room.others.clear();
             rig.room.off = false;

@@ -288,8 +288,10 @@ struct Remote {
     parts: Vec<Part>,
     /// One of them could not be opened: not again before this.
     retry: f64,
-    /// What the driver says is plugged in.
+    /// What the driver says is plugged in, and whether it called that unknown
+    /// the last time.
     plugged: Extension,
+    unknown: bool,
     camera: CameraState,
     camera_starting: bool,
     camera_retry: f64,
@@ -504,14 +506,11 @@ impl<S: Sink> Service<S> {
                 continue;
             }
             match self.remotes.iter_mut().find(|r| r.hid == f.hid) {
-                Some(r) => {
-                    let plugged = parts::extension(&f.hid);
-                    if r.nodes != f.parts || r.plugged != plugged {
-                        r.nodes = f.parts;
-                        r.plugged = plugged;
-                        self.news = true;
-                    }
+                Some(r) if r.nodes != f.parts => {
+                    r.nodes = f.parts;
+                    self.news = true;
                 }
+                Some(_) => {}
                 None => self.connect(f, now),
             }
         }
@@ -560,7 +559,8 @@ impl<S: Sink> Service<S> {
         self.remotes.push(Remote {
             serial: self.serial,
             id,
-            plugged: parts::extension(&f.hid),
+            plugged: Extension::None,
+            unknown: false,
             hid: f.hid,
             about: f.id,
             nodes: f.parts,
@@ -637,8 +637,10 @@ impl<S: Sink> Service<S> {
         if gone == Node::Core {
             return self.disconnect(i, now);
         }
-        if gone == Node::Ir {
-            r.camera = CameraState::Off;
+        match gone {
+            Node::Ir => r.camera = CameraState::Off,
+            Node::Nunchuk | Node::Classic => r.plugged = Extension::None,
+            _ => {}
         }
         let outs = self.seat.with(id, now, |e| {
             e.part_gone(gone, now);
@@ -918,6 +920,19 @@ impl<S: Sink> Service<S> {
         });
         self.act(outs);
         self.news = true;
+    }
+
+    /// Ask the driver what is plugged into each remote. While an extension
+    /// goes, it calls that unknown for a moment: so it has to say so twice.
+    fn extensions(&mut self) {
+        for r in &mut self.remotes {
+            let says = parts::extension(&r.hid);
+            let before = std::mem::replace(&mut r.unknown, says == Extension::Other);
+            if (before || !r.unknown) && r.plugged != says {
+                r.plugged = says;
+                self.news = true;
+            }
+        }
     }
 
     /// Look at what is on the screen and at the settings.
@@ -1223,6 +1238,7 @@ impl<S: Sink> Service<S> {
         if !self.remotes.is_empty() {
             if now >= self.look_at {
                 self.look(now);
+                self.extensions();
             }
             if self.seat.current_capture() != Capture::Off && now >= self.capture_until {
                 let outs = self.seat.capture(Capture::Off, now);
@@ -1904,6 +1920,42 @@ mod tests {
         rig.run(0.6);
         assert!(!rig.did(&Out::Shell(ShellCommand::NavRight)), "still held");
         assert_eq!(rig.s.remotes.len(), 1, "the remote itself stays");
+    }
+
+    #[test]
+    fn what_was_unplugged_leaves_no_name_behind() {
+        let mut rig = Rig::new("unplugged");
+        let told = |r: &mut Rig| r.status().remotes.first().map(|r| r.extension);
+        // One look, and none by itself until the next.
+        let look = |r: &mut Rig| {
+            r.s.look_at = 0.0;
+            r.s.turn(Some(0.0)).unwrap();
+            r.s.look_at = f64::INFINITY;
+            r.s.status().remotes[0].extension
+        };
+        rig.until("a first status", |r| r.dir.join("status").exists());
+        rig.remote(1, "a");
+        rig.until("connected", |r| !r.s.remotes.is_empty());
+        rig.write("hid/a/extension", "nunchuk\n");
+        rig.node(9, " Nunchuk", "a");
+        rig.until("in the status", |r| told(r) == Some(Extension::Nunchuk));
+        assert_eq!(look(&mut rig), Extension::Nunchuk);
+        // The driver calls it unknown, takes its device away, and only then
+        // says that nothing is there.
+        rig.write("hid/a/extension", "unknown\n");
+        rig.unplug(9);
+        rig.until("gone", |r| told(r) == Some(Extension::None));
+        assert_eq!(look(&mut rig), Extension::None, "said in passing");
+        rig.write("hid/a/extension", "none\n");
+        assert_eq!(look(&mut rig), Extension::None);
+        // Something it really doesn't know makes no device of its own.
+        rig.write("hid/a/extension", "unknown\n");
+        assert_eq!(look(&mut rig), Extension::None);
+        assert_eq!(look(&mut rig), Extension::Other);
+        rig.until("named", |r| told(r) == Some(Extension::Other));
+        rig.write("hid/a/extension", "none\n");
+        assert_eq!(look(&mut rig), Extension::None);
+        rig.until("no name", |r| told(r) == Some(Extension::None));
     }
 
     #[test]

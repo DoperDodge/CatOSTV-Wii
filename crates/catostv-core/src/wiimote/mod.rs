@@ -1,7 +1,7 @@
 //! The Wii Remote, from its buttons and infrared camera to CatosTV and the
 //! app in front.
 //!
-//! Everything in this module is pure (no devices, no clock): input with a
+//! What decides anything here is pure (no devices, no clock): input with a
 //! time goes in, what to do comes out. `catostv-inputd` owns the devices
 //! (`bin/inputd/wiimote.rs`), the shell shows the settings.
 //!
@@ -16,6 +16,8 @@
 //! | [`pointer`]  | Infrared dots (or motion, or a stick) → the hand |
 //! | [`engine`]   | What a press or movement does, given what is on screen |
 //! | [`seat`]     | Several remotes, one screen |
+//! | [`parts`]    | The remotes' devices in `/dev/input` and `/sys`, and their events |
+//! | [`pad`]      | The controller games see |
 //! | [`status`]   | Messages between the service and the shell |
 //!
 //! See `docs/WII-REMOTE-ARCHITECTURE.md` for how it fits together.
@@ -26,6 +28,8 @@ pub mod button;
 pub mod config;
 pub mod device;
 pub mod engine;
+pub mod pad;
+pub mod parts;
 pub mod pointer;
 pub mod profile;
 pub mod seat;

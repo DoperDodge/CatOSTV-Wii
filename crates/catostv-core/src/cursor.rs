@@ -50,9 +50,15 @@ pub fn set_on(on: bool) {
 pub const MOUSE_NAME: &str = "CatosTV mouse";
 pub const KEYS_NAME: &str = "CatosTV keys";
 pub const MAPPED_KEYS_NAME: &str = "CatosTV mapped keys";
+/// The Wii Remote's keyboard for apps and its game controller for games.
+pub const WII_KEYS_NAME: &str = "CatosTV Wii keys";
+pub const WII_PAD_NAME: &str = "CatosTV Wii gamepad";
 
 pub fn is_own_device(name: &str) -> bool {
-    matches!(name, MOUSE_NAME | KEYS_NAME | MAPPED_KEYS_NAME)
+    matches!(
+        name,
+        MOUSE_NAME | KEYS_NAME | MAPPED_KEYS_NAME | WII_KEYS_NAME | WII_PAD_NAME
+    )
 }
 
 // ----------------------------------------------------------- which apps

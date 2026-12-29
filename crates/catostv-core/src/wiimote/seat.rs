@@ -145,6 +145,11 @@ impl Seat {
         self.all(|e| e.configure(&config, now))
     }
 
+    /// The shell started again and knows nothing of the hand.
+    pub fn show_again(&mut self) -> Outs {
+        self.all(|e| e.show_again())
+    }
+
     pub fn screen(&mut self, screen: Screen, now: f64) -> Outs {
         if self.screen == screen {
             return Vec::new();

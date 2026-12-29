@@ -4,6 +4,7 @@
 //! ```text
 //! version = 1
 //! profile = standard
+//! off-after = 15
 //!
 //! [pointer]
 //! sensitivity = 50
@@ -39,6 +40,10 @@ pub const VERSION: u32 = 1;
 pub const MAX_USER_PROFILES: usize = 12;
 /// Letters of a profile name.
 pub const MAX_NAME: usize = 24;
+
+/// Minutes without use after which a remote is switched off, as Settings
+/// offers them (0 = never).
+pub const OFF_AFTER: [u16; 6] = [5, 10, 15, 30, 60, 0];
 
 /// Where the sensor bar is.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +211,9 @@ impl Default for PointerSettings {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub pointer: PointerSettings,
+    /// Minutes without use after which the remote is switched off, as a Wii
+    /// does it; otherwise it runs until its batteries are empty. 0 = never.
+    pub off_after: u16,
     /// The profile used everywhere without its own choice.
     pub profile: String,
     /// The shipped profiles first, then the user's.
@@ -218,6 +226,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             pointer: PointerSettings::default(),
+            off_after: 15,
             profile: Builtin::Standard.id().into(),
             profiles: builtins(),
             apps: BTreeMap::new(),
@@ -338,10 +347,11 @@ impl Config {
         for (name, kv) in &all {
             match name.split_once(' ') {
                 None if name.is_empty() => {
-                    active = kv
-                        .iter()
-                        .find(|(k, _)| k == "profile")
-                        .map(|(_, v)| v.clone());
+                    let value = |key: &str| kv.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+                    active = value("profile").cloned();
+                    if let Some(m) = value("off-after").and_then(|v| v.parse::<u16>().ok()) {
+                        c.off_after = m.min(600);
+                    }
                 }
                 None if name == "pointer" => c.pointer = parse_pointer(kv),
                 Some(("profile", id)) => {
@@ -377,7 +387,8 @@ impl Config {
         let mut t = format!(
             "# CatosTV: Wii Remote (Settings, Bluetooth, Wii Remote)\n\
              version = {VERSION}\n\
-             profile = {}\n\n\
+             profile = {}\n\
+             off-after = {}\n\n\
              [pointer]\n\
              enabled = {}\n\
              sensitivity = {}\n\
@@ -392,6 +403,7 @@ impl Config {
              feedback = {}\n\
              look = {}\n",
             self.profile,
+            self.off_after,
             on_off(p.enabled),
             p.sensitivity,
             p.smoothing,
@@ -623,6 +635,7 @@ mod tests {
         };
         let mut c = Config {
             pointer,
+            off_after: 0,
             ..Config::default()
         };
         let id = c.duplicate("tv", "  Sofa = nap [1] ").unwrap();
@@ -659,7 +672,7 @@ mod tests {
     #[test]
     fn numbers_are_brought_into_range_and_nonsense_is_the_default() {
         let c = Config::parse(
-            "version = 1\nprofile = gone\n[pointer]\nsensitivity = 900\nsmoothing = -5\n\
+            "version = 1\nprofile = gone\noff-after = soon\n[pointer]\nsensitivity = 900\nsmoothing = -5\n\
              jitter = lots\ndead-zone = NaN\nbar = sideways\nenabled = maybe\n\
              screen = 0.5,0.5,0.4,0.6\nlook = green\ndisplay = two words\nnew-thing = 3\n",
         );
@@ -674,6 +687,9 @@ mod tests {
         assert_eq!(c.pointer.display, "");
         assert!(c.pointer.enabled);
         assert_eq!(c.profile, "standard");
+        assert_eq!(c.off_after, 15);
+        assert!(OFF_AFTER.contains(&c.off_after));
+        assert_eq!(Config::parse("off-after = 60000").off_after, 600);
     }
 
     #[test]

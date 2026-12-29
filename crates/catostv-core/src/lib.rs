@@ -24,6 +24,8 @@
 //! |                 | (Flathub store), `android` (Waydroid, USB APKs)      |
 //! | System adapters | `net`, `bluetooth`, `audio`, `power`, `compositor`,  |
 //! |                 | `sysinfo` (free storage)                             |
+//! | Compositor      | `wayland` (wire client), `toplevel` (windows),       |
+//! |                 | `wlpointer` (moves the pointer)                      |
 //! | Devices         | `display` (wlr-randr), `cec` (HDMI-CEC → keys)       |
 //! | IPC             | `ipc` (compositor shortcuts → shell)                 |
 //! | LAN daemons     | `http`, `ssdp`, `signal` (castd / remoted plumbing)  |
@@ -88,8 +90,10 @@ pub mod uinput;
 pub mod updates;
 pub mod upnext;
 pub mod usage;
+pub mod wayland;
 pub mod wiimote;
 pub mod wlfilter;
+pub mod wlpointer;
 
 pub mod ipc;
 

@@ -94,9 +94,9 @@ impl PadButton {
         }
     }
 
-    /// The evdev button code; `None` for the D-pad (a hat) and the analog
-    /// triggers' travel is separate. `BTN_X`/`BTN_Y` follow what Xbox
-    /// controllers report on Linux.
+    /// The evdev button code; `None` for the D-pad and the triggers, which
+    /// are axes (`super::pad`). `BTN_X`/`BTN_Y` follow what Xbox controllers
+    /// report on Linux.
     pub fn code(self) -> Option<u16> {
         Some(match self {
             Self::A => 0x130,
@@ -105,14 +105,15 @@ impl PadButton {
             Self::Y => 0x134,
             Self::Lb => 0x136,
             Self::Rb => 0x137,
-            Self::Lt => 0x138,
-            Self::Rt => 0x139,
+
             Self::View => 0x13a,
             Self::Menu => 0x13b,
             Self::Guide => 0x13c,
             Self::Ls => 0x13d,
             Self::Rs => 0x13e,
-            Self::Up | Self::Down | Self::Left | Self::Right => return None,
+            Self::Lt | Self::Rt | Self::Up | Self::Down | Self::Left | Self::Right => {
+                return None;
+            }
         })
     }
 }

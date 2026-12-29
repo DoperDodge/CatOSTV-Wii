@@ -200,6 +200,28 @@ pub fn set_front(f: Front) {
     }
 }
 
+/// The app in front, by its id on Home, as the shell knows it. Empty while
+/// CatosTV itself is in front.
+pub fn front_app_path() -> PathBuf {
+    crate::env::runtime_dir().join("catostv-front-app")
+}
+
+pub fn front_app() -> Option<String> {
+    let id = std::fs::read_to_string(front_app_path()).ok()?;
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// Write it (before [`set_front`], so that nobody sees the new state with
+/// the old app).
+pub fn set_front_app(id: Option<&str>) {
+    let path = front_app_path();
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, id.unwrap_or("")).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
 /// The key to send for `code` when `front` is on screen: Android gets the
 /// keys an Android TV remote sends.
 pub fn translate(code: u16, front: Front) -> u16 {
@@ -220,6 +242,7 @@ mod ffi {
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
 const EV_REL: u16 = 2;
+const EV_ABS: u16 = 3;
 pub const REL_X: u16 = 0;
 pub const REL_Y: u16 = 1;
 pub const REL_HWHEEL: u16 = 6;
@@ -228,6 +251,7 @@ pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_RIGHT: u16 = 0x111;
 pub const BTN_MIDDLE: u16 = 0x112;
 const INPUT_PROP_POINTER: u16 = 0;
+const BUS_USB: u16 = 0x03;
 const BUS_VIRTUAL: u16 = 0x06;
 const UINPUT_MAX_NAME_SIZE: usize = 80;
 
@@ -238,9 +262,11 @@ const fn iow(nr: u64, size: u64) -> std::ffi::c_ulong {
 const UI_DEV_CREATE: std::ffi::c_ulong = 0x5501;
 const UI_DEV_DESTROY: std::ffi::c_ulong = 0x5502;
 const UI_DEV_SETUP: std::ffi::c_ulong = iow(3, 92);
+const UI_ABS_SETUP: std::ffi::c_ulong = iow(4, 28);
 const UI_SET_EVBIT: std::ffi::c_ulong = iow(100, 4);
 const UI_SET_KEYBIT: std::ffi::c_ulong = iow(101, 4);
 const UI_SET_RELBIT: std::ffi::c_ulong = iow(102, 4);
+const UI_SET_ABSBIT: std::ffi::c_ulong = iow(103, 4);
 const UI_SET_PROPBIT: std::ffi::c_ulong = iow(110, 4);
 
 /// `struct uinput_setup` (linux/uinput.h): input_id + name + ff_effects_max.
@@ -254,6 +280,34 @@ struct UinputSetup {
     ff_effects_max: u32,
 }
 
+/// `struct uinput_abs_setup`: the axis and its `input_absinfo` (value,
+/// minimum, maximum, fuzz, flat, resolution).
+#[repr(C)]
+struct UinputAbsSetup {
+    code: u16,
+    info: [i32; 6],
+}
+
+/// Who a device says it is.
+struct Identity {
+    bus: u16,
+    vendor: u16,
+    product: u16,
+    version: u16,
+}
+
+impl Identity {
+    /// One of CatosTV's own ("tx").
+    const fn own(product: u16) -> Self {
+        Self {
+            bus: BUS_VIRTUAL,
+            vendor: 0x7478,
+            product,
+            version: 1,
+        }
+    }
+}
+
 /// One `struct input_event` (64-bit time layout).
 pub fn event_bytes(kind: u16, code: u16, value: i32) -> [u8; 24] {
     let mut b = [0u8; 24];
@@ -265,8 +319,14 @@ pub fn event_bytes(kind: u16, code: u16, value: i32) -> [u8; 24] {
 }
 
 /// Create a uinput device: `bits` are (ioctl, value) pairs set before
-/// the setup, e.g. (UI_SET_EVBIT, EV_KEY), (UI_SET_KEYBIT, KEY_UP).
-fn create_device(name: &str, product: u16, bits: &[(std::ffi::c_ulong, u16)]) -> io::Result<File> {
+/// the setup, e.g. (UI_SET_EVBIT, EV_KEY), (UI_SET_KEYBIT, KEY_UP); `axes`
+/// are absolute axes with their range.
+fn create_device(
+    name: &str,
+    identity: &Identity,
+    bits: &[(std::ffi::c_ulong, u16)],
+    axes: &[(u16, i32, i32)],
+) -> io::Result<File> {
     let file = std::fs::OpenOptions::new()
         .write(true)
         .open("/dev/uinput")?;
@@ -285,11 +345,25 @@ fn create_device(name: &str, product: u16, bits: &[(std::ffi::c_ulong, u16)]) ->
         for &(req, v) in bits {
             check(ffi::ioctl(fd, req, v as std::ffi::c_int), "bits")?;
         }
+        for &(code, min, max) in axes {
+            check(
+                ffi::ioctl(fd, UI_SET_ABSBIT, code as std::ffi::c_int),
+                "bits",
+            )?;
+            let setup = UinputAbsSetup {
+                code,
+                info: [0, min, max, 0, 0, 0],
+            };
+            check(
+                ffi::ioctl(fd, UI_ABS_SETUP, &setup as *const UinputAbsSetup),
+                "axis",
+            )?;
+        }
         let mut setup = UinputSetup {
-            bustype: BUS_VIRTUAL,
-            vendor: 0x7478, // "tx"
-            product,
-            version: 1,
+            bustype: identity.bus,
+            vendor: identity.vendor,
+            product: identity.product,
+            version: identity.version,
             name: [0; UINPUT_MAX_NAME_SIZE],
             ff_effects_max: 0,
         };
@@ -301,10 +375,13 @@ fn create_device(name: &str, product: u16, bits: &[(std::ffi::c_ulong, u16)]) ->
         )?;
         check(ffi::ioctl(fd, UI_DEV_CREATE), "create")?;
     }
-    // The compositor needs a moment to open the new device before the
-    // first event, or that event is lost.
-    std::thread::sleep(Duration::from_millis(300));
     Ok(file)
+}
+
+/// The compositor needs a moment to open a new device before the first
+/// event, or that event is lost.
+fn settle() {
+    std::thread::sleep(Duration::from_millis(300));
 }
 
 fn destroy_device(file: &File) {
@@ -341,9 +418,9 @@ impl VirtualKeyboard {
     fn with_keys(name: &str, product: u16, keys: impl Iterator<Item = u16>) -> io::Result<Self> {
         let mut bits = vec![(UI_SET_EVBIT, EV_KEY)];
         bits.extend(keys.map(|k| (UI_SET_KEYBIT, k)));
-        Ok(Self {
-            file: create_device(name, product, &bits)?,
-        })
+        let file = create_device(name, &Identity::own(product), &bits, &[])?;
+        settle();
+        Ok(Self { file })
     }
 
     fn emit(&mut self, kind: u16, code: u16, value: i32) -> io::Result<()> {
@@ -433,9 +510,9 @@ impl VirtualMouse {
             (UI_SET_RELBIT, REL_HWHEEL),
             (UI_SET_PROPBIT, INPUT_PROP_POINTER),
         ];
-        Ok(Self {
-            file: create_device(name, 0x0002, &bits)?,
-        })
+        let file = create_device(name, &Identity::own(0x0002), &bits, &[])?;
+        settle();
+        Ok(Self { file })
     }
 
     fn write(&mut self, events: &[(u16, u16, i32)]) -> io::Result<()> {
@@ -486,6 +563,91 @@ impl VirtualMouse {
         self.button(code, true)?;
         std::thread::sleep(Duration::from_millis(15));
         self.button(code, false)
+    }
+}
+
+/// A game controller for games, the Wii Remote's. It has the buttons, axes
+/// and USB ids of an Xbox 360 controller, which SDL, RetroArch, Proton and
+/// Android all know by heart, under CatosTV's own name. Dropping it removes
+/// the device.
+pub struct VirtualGamepad {
+    file: File,
+}
+
+pub const ABS_X: u16 = 0x00;
+pub const ABS_Y: u16 = 0x01;
+/// Left trigger.
+pub const ABS_Z: u16 = 0x02;
+pub const ABS_RX: u16 = 0x03;
+pub const ABS_RY: u16 = 0x04;
+/// Right trigger.
+pub const ABS_RZ: u16 = 0x05;
+pub const ABS_HAT0X: u16 = 0x10;
+pub const ABS_HAT0Y: u16 = 0x11;
+
+/// A, B, X, Y, LB, RB, View, Menu, Guide, both stick buttons.
+const PAD_BUTTONS: [u16; 11] = [
+    0x130, 0x131, 0x133, 0x134, 0x136, 0x137, 0x13a, 0x13b, 0x13c, 0x13d, 0x13e,
+];
+const PAD_AXES: [(u16, i32, i32); 8] = [
+    (ABS_X, -32768, 32767),
+    (ABS_Y, -32768, 32767),
+    (ABS_RX, -32768, 32767),
+    (ABS_RY, -32768, 32767),
+    (ABS_Z, 0, 255),
+    (ABS_RZ, 0, 255),
+    (ABS_HAT0X, -1, 1),
+    (ABS_HAT0Y, -1, 1),
+];
+
+/// Where an axis is: `value` is -1..=1 (triggers 0..=1).
+fn pad_axis_value(code: u16, value: f64) -> i32 {
+    let max = PAD_AXES
+        .iter()
+        .find(|(c, ..)| *c == code)
+        .map_or(1, |a| a.2);
+    let min = PAD_AXES
+        .iter()
+        .find(|(c, ..)| *c == code)
+        .map_or(-1, |a| a.1);
+    ((value * f64::from(max)).round() as i32).clamp(min, max)
+}
+
+impl VirtualGamepad {
+    pub fn create(name: &str) -> io::Result<Self> {
+        let mut bits = vec![(UI_SET_EVBIT, EV_KEY), (UI_SET_EVBIT, EV_ABS)];
+        bits.extend(PAD_BUTTONS.map(|b| (UI_SET_KEYBIT, b)));
+        let xbox_360 = Identity {
+            bus: BUS_USB,
+            vendor: 0x045e,
+            product: 0x028e,
+            version: 0x0114,
+        };
+        Ok(Self {
+            file: create_device(name, &xbox_360, &bits, &PAD_AXES)?,
+        })
+    }
+
+    fn send(&mut self, kind: u16, code: u16, value: i32) -> io::Result<()> {
+        let mut buf = event_bytes(kind, code, value).to_vec();
+        buf.extend_from_slice(&event_bytes(EV_SYN, 0, 0));
+        self.file.write_all(&buf)
+    }
+
+    pub fn button(&mut self, code: u16, down: bool) -> io::Result<()> {
+        self.send(EV_KEY, code, down as i32)
+    }
+
+    /// An `ABS_` axis: sticks and the D-pad -1..=1 (right and down are
+    /// positive), triggers 0..=1.
+    pub fn axis(&mut self, code: u16, value: f64) -> io::Result<()> {
+        self.send(EV_ABS, code, pad_axis_value(code, value))
+    }
+}
+
+impl Drop for VirtualGamepad {
+    fn drop(&mut self) {
+        destroy_device(&self.file);
     }
 }
 
@@ -602,6 +764,26 @@ mod tests {
         assert_eq!(UI_SET_KEYBIT, 0x4004_5565);
         assert_eq!(UI_DEV_SETUP, 0x405c_5503);
         assert_eq!(std::mem::size_of::<UinputSetup>(), 92);
+        assert_eq!(UI_SET_ABSBIT, 0x4004_5567);
+        assert_eq!(UI_ABS_SETUP, 0x401c_5504);
+        assert_eq!(std::mem::size_of::<UinputAbsSetup>(), 28);
+    }
+
+    #[test]
+    fn the_gamepad_is_laid_out_like_the_one_it_says_it_is() {
+        use crate::wiimote::action::PadButton;
+        for b in PadButton::ALL {
+            // The D-pad is a hat; the triggers are axes.
+            if let Some(code) = b.code() {
+                assert!(PAD_BUTTONS.contains(&code), "{b:?}");
+            }
+        }
+        assert_eq!(pad_axis_value(ABS_X, -1.0), -32767);
+        assert_eq!(pad_axis_value(ABS_Y, 1.0), 32767);
+        assert_eq!(pad_axis_value(ABS_Z, 1.0), 255);
+        assert_eq!(pad_axis_value(ABS_Z, -0.5), 0);
+        assert_eq!(pad_axis_value(ABS_HAT0X, -1.0), -1);
+        assert_eq!(pad_axis_value(ABS_HAT0Y, 2.0), 1);
     }
 
     #[test]

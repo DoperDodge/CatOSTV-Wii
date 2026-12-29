@@ -471,20 +471,37 @@ impl Engine {
         self.capture != Capture::Off || now - self.used_at < REST_SECS && self.hand_wanted()
     }
 
+    /// Nobody has used this remote for as long as the user wants it to stay
+    /// on. (An app that reads it itself may be using it without us.)
+    pub fn switch_off_at(&self) -> Option<f64> {
+        let minutes = self.config.off_after;
+        (minutes > 0 && !self.hands_off() && self.buttons.is_empty())
+            .then(|| self.used_at + f64::from(minutes) * 60.0)
+    }
+
+    /// The shell started again and knows nothing of the hand.
+    pub fn show_again(&mut self) -> Vec<Out> {
+        self.look = None;
+        let mut out = Vec::new();
+        self.show_look(&mut out);
+        out
+    }
+
     /// The app reads the remote itself.
     pub fn hands_off(&self) -> bool {
         self.capture == Capture::Off && self.profile.base == Builtin::HandsOff
     }
 
-    /// The app gets a game controller.
+    /// Games get a game controller: now, or in an app that is set up so (it
+    /// has to be there when the game starts, many look only once).
     pub fn pad_wanted(&self) -> bool {
-        self.screen.front != Front::Shell
-            && (self.profile.stick == StickUse::Pad
-                || self
-                    .profile
-                    .bindings
-                    .iter()
-                    .any(|b| matches!(b.action, Action::Pad(_))))
+        self.profile.is_pad()
+            || self
+                .config
+                .apps
+                .values()
+                .filter_map(|id| self.config.get(id))
+                .any(Profile::is_pad)
     }
 
     pub fn profile(&self) -> &Profile {
@@ -641,9 +658,7 @@ impl Engine {
                 Holding::Nothing
             }
             Action::Recenter => {
-                self.tracker.recenter();
-                self.waiting = None;
-                self.moved_at = now;
+                self.recenter(now);
                 Holding::Nothing
             }
             Action::NextProfile => {
@@ -1034,6 +1049,13 @@ impl Engine {
 
     // --------------------------------------------------- the hand
 
+    /// Where the remote points now is the middle of the screen.
+    pub fn recenter(&mut self, now: f64) {
+        self.tracker.recenter();
+        self.waiting = None;
+        self.moved_at = now;
+    }
+
     pub fn camera_axis(&mut self, code: u16, value: i32) {
         self.tracker.camera_axis(code, value);
     }
@@ -1285,8 +1307,9 @@ impl Engine {
         let home = self.home_since.map(|t| t + WAY_HOME_SECS);
         let idle = (self.pose.is_some()
             && self.screen.front == Front::Shell
-            && self.capture == Capture::Off)
-            .then_some(self.moved_at + IDLE_SECS + 0.01);
+            && self.capture == Capture::Off
+            && !self.pressing())
+        .then_some(self.moved_at + IDLE_SECS + 0.01);
         let running = (self.steer.moving(self.last_tick) || self.stick_running())
             .then_some(self.last_tick + 0.008);
         let hand = self
@@ -1678,6 +1701,41 @@ mod tests {
     }
 
     #[test]
+    fn an_unused_remote_is_switched_off() {
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.tap(Button::B);
+        let at = rig.e.switch_off_at().expect("a time");
+        assert!((at - rig.now - 900.0).abs() < 0.2);
+        rig.wait(100.0);
+        rig.point(0.3, 0.3);
+        assert!(rig.e.switch_off_at().expect("a time") > at + 90.0);
+        // Held is used, for as long as it takes.
+        rig.down(Button::Down);
+        assert_eq!(rig.e.switch_off_at(), None);
+        rig.up(Button::Down);
+        // An app that reads the remote itself uses it without us.
+        let rig = Rig::new(with_profile(Builtin::HandsOff), in_app("wiigame", false));
+        assert!(rig.e.hands_off());
+        assert_eq!(rig.e.switch_off_at(), None);
+        let never = Config {
+            off_after: 0,
+            ..Config::default()
+        };
+        assert_eq!(Rig::new(never, in_shell()).e.switch_off_at(), None);
+    }
+
+    #[test]
+    fn a_restarted_shell_hears_of_the_hand() {
+        let mut rig = Rig::new(Config::default(), in_shell());
+        assert!(rig.e.show_again().is_empty());
+        rig.point(0.5, 0.5);
+        assert!(matches!(rig.e.show_again()[..], [Out::Hand(Some(_))]));
+        rig.wait(20.0);
+        assert!(rig.e.hand().is_none());
+        assert!(rig.e.show_again().is_empty());
+    }
+
+    #[test]
     fn the_first_press_after_a_long_rest_only_wakes_the_hand() {
         let mut rig = Rig::new(Config::default(), in_shell());
         rig.point(0.5, 0.5);
@@ -1717,7 +1775,6 @@ mod tests {
             ]
             .map(cmd)
         );
-        assert!(!rig.e.pad_wanted());
         // With a Nunchuk it is held upright.
         rig.e.extension(Extension::Nunchuk, rig.now);
         rig.tap(Button::Right);
@@ -1948,6 +2005,13 @@ mod tests {
 
     #[test]
     fn a_game_gets_a_controller() {
+        // It is there before the game starts, and only for who wants one.
+        let mut c = Config::default();
+        assert!(!Rig::new(c.clone(), in_shell()).e.pad_wanted());
+        c.apps
+            .insert("retroarch".into(), Builtin::Game.id().to_string());
+        assert!(Rig::new(c, in_shell()).e.pad_wanted());
+
         let mut rig = Rig::new(with_profile(Builtin::Game), in_app("retroarch", false));
         assert!(rig.e.pad_wanted());
         rig.down(Button::Two);

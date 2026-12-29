@@ -400,6 +400,15 @@ impl Profile {
             .collect()
     }
 
+    /// It makes the remote a game controller.
+    pub fn is_pad(&self) -> bool {
+        self.stick == StickUse::Pad
+            || self
+                .bindings
+                .iter()
+                .any(|b| matches!(b.action, Action::Pad(_)))
+    }
+
     /// A control of the remote itself leads Home.
     pub fn reaches_home(&self) -> bool {
         self.bindings.iter().any(|b| {

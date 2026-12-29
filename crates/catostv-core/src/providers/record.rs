@@ -322,7 +322,7 @@ pub fn load(home: &Path) -> (Vec<Test>, Vec<String>) {
     load_from(&[home.join(OWN_DIR_REL), SHIPPED_DIR.into()])
 }
 
-fn load_from(dirs: &[PathBuf]) -> (Vec<Test>, Vec<String>) {
+pub(super) fn load_from(dirs: &[PathBuf]) -> (Vec<Test>, Vec<String>) {
     let (mut tests, mut problems) = (Vec::new(), Vec::new());
     for dir in dirs {
         let mut files: Vec<PathBuf> = std::fs::read_dir(dir)

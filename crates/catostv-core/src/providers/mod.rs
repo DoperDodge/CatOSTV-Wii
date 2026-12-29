@@ -578,31 +578,55 @@ pub const PROVIDERS: &[Provider] = &[
     },
 ];
 
-/// The services as a table for `docs/STREAMING-SERVICES.md`.
+/// The part of `docs/STREAMING-SERVICES.md` that is made from this catalog and
+/// the shipped records: every way with its status, then the facts and where
+/// they are from.
 pub fn markdown(tests: &[Test]) -> String {
-    let mut s = String::from(
-        "| Service | Way | Status | What to know | Needs | Input |\n| --- | --- | --- | --- | --- | --- |\n",
-    );
+    let mut s = match tests.len() {
+        0 => "Nobody has recorded a test on CatosTV yet, so nothing here is verified.\n\n".into(),
+        n => format!("Tests on record: {n}.\n\n"),
+    };
+    s += "| Service | Way | Status | What to know |\n| --- | --- | --- | --- |\n";
     for p in PROVIDERS {
         for (i, r) in p.routes.iter().enumerate() {
             let test = record::latest(tests, p.id, r.way);
-            let needs = [r.way.runtime(), r.device, p.account, p.region]
-                .into_iter()
-                .filter(|n| !n.is_empty())
-                .collect::<Vec<_>>()
-                .join("; ");
-            let inputs: Vec<_> = r.way.inputs().iter().map(|i| i.label()).collect();
-            s.push_str(&format!(
-                "| {} | {} | **{}** | {} | {needs} | {} |\n",
+            let tested = test.map_or(String::new(), |t| format!(" Tested: {}.", t.line()));
+            s += &format!(
+                "| {} | {} | **{}** | {}{tested} |\n",
                 if i == 0 { p.name } else { "" },
                 r.way.label(),
                 r.status(test).label(),
-                match test {
-                    Some(t) => format!("{} Tested: {}.", r.explanation(), t.line()),
-                    None => r.explanation().to_string(),
-                },
-                inputs.join(", ").to_lowercase(),
-            ));
+                r.explanation(),
+            );
+        }
+    }
+    for p in PROVIDERS {
+        let region = if p.region.is_empty() { "" } else { ", " };
+        s += &format!("\n### {}\n\n", p.name);
+        s += &format!(
+            "{}{region}{}. Read on {}.\n\n",
+            p.account, p.region, p.checked
+        );
+        for r in p.routes {
+            let inputs: Vec<_> = r.way.inputs().iter().map(|i| i.label()).collect();
+            let device = if r.device.is_empty() {
+                "nothing more is published"
+            } else {
+                r.device
+            };
+            s += &format!("- **{}**, `{}`\n", r.way.label(), r.way.target());
+            s += &format!("  - Runs in: {}. Needs: {device}.\n", r.way.runtime());
+            s += &format!("  - Takes: {}.\n", inputs.join(", ").to_lowercase());
+            s += &format!("  - Copy protection: {}\n", r.protection);
+            for source in r.sources {
+                let up = if source.url.contains("://") {
+                    ""
+                } else {
+                    "../"
+                };
+                let (place, url, says) = (source.place(), source.url, source.says);
+                s += &format!("  - [{place}]({up}{url}): {says}\n");
+            }
         }
     }
     s
@@ -735,6 +759,37 @@ mod tests {
                     assert!(guide.contains(quote), "{}: {quote}", p.id);
                 }
             }
+        }
+    }
+
+    /// The page in the docs, its made part between two comments.
+    /// `UPDATE_DOCS=1 cargo test -p catostv-core --lib the_page_in_the_docs`
+    /// writes it again.
+    #[test]
+    fn the_page_in_the_docs_is_this_catalog() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let page = root.join("docs/STREAMING-SERVICES.md");
+        let text = std::fs::read_to_string(&page).unwrap();
+        let shipped = format!("target-root{}", record::SHIPPED_DIR);
+        let (tests, problems) = record::load_from(&[root.join(shipped)]);
+        assert_eq!(problems, Vec::<String>::new());
+        let (start, end) = ("<!-- made from the catalog -->\n", "<!-- end -->\n");
+        let (before, rest) = text.split_once(start).unwrap();
+        let (made, after) = rest.split_once(end).unwrap();
+        let want = format!("\n{}\n", markdown(&tests));
+        if std::env::var_os("UPDATE_DOCS").is_some() {
+            let text = format!("{before}{start}{want}{end}{after}");
+            std::fs::write(&page, text).unwrap();
+        } else {
+            assert!(made == want, "docs/STREAMING-SERVICES.md is out of date");
+        }
+        // Everything a tester needs is explained.
+        for step in record::Step::ALL {
+            let line = format!("`{}`: {}", step.key(), step.means());
+            assert!(text.contains(&line), "{line}");
+        }
+        for status in Status::ALL {
+            assert!(text.contains(&format!("| **{}** | ", status.label())));
         }
     }
 

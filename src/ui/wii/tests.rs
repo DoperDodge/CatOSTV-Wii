@@ -19,8 +19,7 @@ use catostv_core::settings::{AppView, Category, RowId, ShellContext, SystemSnaps
 use catostv_core::shell::wii::*;
 use catostv_core::shell::{Effect, Overlay, Shell, Target};
 use catostv_core::usage::Usage;
-use catostv_core::wiimote::action::{Action as WiiAction, Group};
-
+use catostv_core::wiimote::action::{Action as WiiAction, Group, PadButton};
 use catostv_core::wiimote::bindings::Trigger;
 use catostv_core::wiimote::button::{Button, ButtonSet};
 use catostv_core::wiimote::device::{Extension, Kind};
@@ -527,6 +526,15 @@ fn scenes(mut show: impl FnMut(&str, World)) {
     }
     let mute = || World::connected().assign(0, Group::Media, &WiiAction::Mute);
     show("press", mute());
+    // Held sideways: the D-pad's right end is up.
+    let pad = WiiAction::Pad(PadButton::Rb);
+    let sideways = || {
+        let mut w = World::connected();
+        w.remote().extension = Extension::None;
+        w.assign(3, Group::Controller, &pad)
+    };
+    show("press-sideways", sideways().button(&[B::Right], true));
+    show("confirm-sideways", sideways().tap(&[B::Right]));
     show("press-two", mute().button(&[B::One, B::Two], true));
     show(
         "press-too-many",

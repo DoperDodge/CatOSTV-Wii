@@ -165,6 +165,15 @@ impl Button {
         }
     }
 
+    /// The other way round: what to press on a remote held sideways for this
+    /// direction.
+    pub fn upright(self) -> Self {
+        Button::ALL
+            .into_iter()
+            .find(|b| b.sideways() == self)
+            .unwrap_or(self)
+    }
+
     /// Name in the configuration file.
     pub fn name(self) -> &'static str {
         match self {
@@ -282,6 +291,12 @@ impl ButtonSet {
 
     pub fn iter(self) -> impl Iterator<Item = Button> {
         Button::ALL.into_iter().filter(move |b| self.contains(*b))
+    }
+
+    pub fn map(self, f: impl Fn(Button) -> Button) -> Self {
+        let mut set = Self::EMPTY;
+        self.iter().for_each(|b| set.insert(f(b)));
+        set
     }
 
     /// `a+b`, for the configuration file and the status file.

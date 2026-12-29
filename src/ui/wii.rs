@@ -18,7 +18,8 @@ use catostv_core::settings::RowKind;
 use catostv_core::shell::wii::{
     CalibrationStep, IR_MISSING, LEAVE_TEST_SECS, RUMBLE_MS, WII_HELP, WiiAsk, WiiCalibration,
     WiiChange, WiiChoice, WiiDialog, WiiPairStep, action_text, battery_text, conflicts,
-    group_actions, profile_text, test_remote, trigger_text, triggers_text, wii_remotes,
+    group_actions, meant, pressed, profile_text, test_remote, trigger_text, triggers_text,
+    wii_remotes,
 };
 use catostv_core::shell::{self, Target};
 use catostv_core::wiimote::action::{Action, Group};
@@ -56,22 +57,7 @@ pub fn draw(c: &C, v: &ShellView, d: &WiiDialog) {
             group,
             index,
         } => actions(c, v, change, *group, *index),
-        WiiDialog::Press {
-            action,
-            down,
-            seen,
-            note,
-            index,
-            ..
-        } => press(
-            c,
-            v,
-            d,
-            action,
-            down.iter().chain(seen.iter()),
-            *note,
-            *index,
-        ),
+        WiiDialog::Press { .. } => press(c, v, d),
         WiiDialog::Confirm {
             change,
             action,
@@ -1579,7 +1565,8 @@ fn control(c: &C, v: &ShellView, d: &WiiDialog, profile: &str, t: Trigger, index
     };
     let (mx, y) = sheet(c, w, 420.0, "remote", &trigger_text(t, &tr));
     let at = (mx + 62.0, y + 2.0);
-    pictures(c, "wii-control", at, 286.0, t.buttons, None, None);
+    let held = pressed(t.buttons, profile, v.ctx.sys);
+    pictures(c, "wii-control", at, 286.0, held, None, None);
     let does = v
         .ctx
         .sys
@@ -1713,17 +1700,20 @@ fn actions(c: &C, v: &ShellView, change: &WiiChange, group: Group, index: usize)
     modal_list(c, id.1, x, y, w - 64.0, &rows, index, VISIBLE);
 }
 
-fn press(
-    c: &C,
-    v: &ShellView,
-    d: &WiiDialog,
-    action: &Action,
-    buttons: impl Iterator<Item = Button>,
-    note: Option<&str>,
-    index: usize,
-) {
-    let mut lit = ButtonSet::EMPTY;
-    buttons.for_each(|b| lit.insert(b));
+fn press(c: &C, v: &ShellView, d: &WiiDialog) {
+    let WiiDialog::Press {
+        change,
+        action,
+        down,
+        seen,
+        note,
+        index,
+    } = d
+    else {
+        return;
+    };
+    let mut lit = *down;
+    seen.iter().for_each(|b| lit.insert(b));
     let w = 860.0;
     let (mx, y) = sheet(c, w, 462.0, "remote", &tr("Press the button for this"));
     let status = v.ctx.sys.wii.status.as_ref();
@@ -1760,7 +1750,7 @@ fn press(
     );
     if !lit.is_empty() {
         let t = Trigger {
-            buttons: lit,
+            buttons: meant(lit, &change.profile, v.ctx.sys),
             hold: false,
         };
         keycaps(c, x, y + 142.0, t);
@@ -1773,7 +1763,7 @@ fn press(
         let text = tr("Not connected. Press any button on the remote.");
         c.paragraph(x, y + 126.0, tw, &text, 17.0, warn, Weight::Medium);
     }
-    button_row(c, v, d, index, x, y + 282.0);
+    button_row(c, v, d, *index, x, y + 282.0);
 }
 
 fn conflict_text(v: &ShellView, action: &Action, conflict: &Conflict) -> String {
@@ -1827,7 +1817,8 @@ fn confirm(
     let title = action_text(action, v.ctx, &tr);
     let (mx, y) = sheet(c, w, h, "remote", &title);
     let at = (mx + 62.0, y + 2.0);
-    pictures(c, "wii-confirm", at, 286.0, trigger.buttons, None, None);
+    let held = pressed(trigger.buttons, &change.profile, v.ctx.sys);
+    pictures(c, "wii-confirm", at, 286.0, held, None, None);
     let x = mx + x_off;
     keycaps(c, x, y + 14.0, trigger);
     let mut ty = y + 48.0;

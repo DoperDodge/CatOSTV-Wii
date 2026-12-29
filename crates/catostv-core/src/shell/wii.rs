@@ -279,6 +279,31 @@ fn in_use(sys: &SystemSnapshot) -> &Profile {
         .unwrap_or_else(|| config.active())
 }
 
+/// What pressing these buttons means in a profile: the D-pad of a remote
+/// that is held sideways for it is turned.
+pub fn meant(buttons: ButtonSet, profile: &str, sys: &SystemSnapshot) -> ButtonSet {
+    if turned(profile, sys) {
+        buttons.map(Button::sideways)
+    } else {
+        buttons
+    }
+}
+
+/// The other way round: where the remote has the buttons of a control.
+pub fn pressed(control: ButtonSet, profile: &str, sys: &SystemSnapshot) -> ButtonSet {
+    if turned(profile, sys) {
+        control.map(Button::upright)
+    } else {
+        control
+    }
+}
+
+fn turned(profile: &str, sys: &SystemSnapshot) -> bool {
+    let extension = main_remote(sys).map_or(Extension::None, |r| r.extension);
+    let profile = sys.wii.config.get(profile);
+    profile.is_some_and(|p| p.turned(extension))
+}
+
 // ------------------------------------------------------------------ pages
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1989,7 +2014,7 @@ impl Shell {
                         change: change.clone(),
                         action: action.clone(),
                         trigger: Trigger {
-                            buttons,
+                            buttons: meant(buttons, &change.profile, ctx.sys),
                             // Something moved to another button stays a long
                             // press if it was one.
                             hold: change.moved_from.is_some_and(|t| t.hold),

@@ -877,6 +877,46 @@ fn setting_up_a_button_step_by_step() {
 }
 
 #[test]
+fn held_sideways_up_is_up_in_the_dialog_too() {
+    use crate::wiimote::action::PadButton;
+    use Button::*;
+    let mut f = connected();
+    let mut s = open(&mut f);
+    ok_on(&mut s, &mut f, WiiRow::Buttons);
+    ok_on(&mut s, &mut f, WiiRow::Profile(3));
+    let rb = WiiAction::Pad(PadButton::Rb);
+    for (extension, means) in [(Extension::None, Up), (Extension::Nunchuk, Right)] {
+        status(&mut f).remotes[0].extension = extension;
+        f.sys.wii.config = Config::default();
+        ok_on(&mut s, &mut f, WiiRow::Assign);
+        pick(&mut s, &mut f, Group::Controller, &rb);
+        // The D-pad's right end, up for whoever holds it sideways.
+        s.on_wii_button(Right, true, &f.ctx());
+        let WiiDialog::Press { seen, .. } = dialog(&s) else {
+            panic!()
+        };
+        assert_eq!(*seen, Right.into(), "the picture shows what is pressed");
+        s.on_wii_button(Right, false, &f.ctx());
+        let WiiDialog::Confirm { trigger, .. } = dialog(&s) else {
+            panic!()
+        };
+        assert_eq!(*trigger, Trigger::press(&[means]), "{extension:?}");
+        go(&mut s, &mut f, &[Ok]);
+        let given: Vec<Trigger> = (f.sys.wii.config.get("game").unwrap().bindings.iter())
+            .filter(|b| b.action == rb && b.trigger.buttons.len() == 1)
+            .map(|b| b.trigger)
+            .collect();
+        assert!(given.contains(&Trigger::press(&[means])), "{given:?}");
+        // … and the picture of that control lights the end to press.
+        assert_eq!(pressed(means.into(), "game", &f.sys), Right.into());
+        assert_eq!(meant(Right.into(), "game", &f.sys), means.into());
+        // Upright profiles are not turned.
+        assert_eq!(pressed(Up.into(), "standard", &f.sys), Up.into());
+        assert_eq!(meant(Up.into(), "standard", &f.sys), Up.into());
+    }
+}
+
+#[test]
 fn conflicts_are_shown_before_anything_is_saved() {
     use Button::*;
     let mut f = connected();

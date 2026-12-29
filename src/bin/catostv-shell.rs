@@ -11,8 +11,9 @@
 //! input and drawing.
 
 use catostv::canvas::Canvas;
+use catostv::hand::Hand;
 use catostv::images::Images;
-use catostv::pointer::Pointer;
+use catostv::pointer::{Hover, Pointer};
 use catostv::ui::shell::{self as view, ShellView};
 use catostv::{catfyn, config, jobs::Jobs, keys, theme};
 use catostv_core::apps::{AppEntry, AppSource};
@@ -32,7 +33,11 @@ use catostv_core::net::{self, WifiNetwork};
 use catostv_core::prefs::{self, UiPrefs};
 use catostv_core::process::{Cmd, Runner, SystemRunner, find_executable};
 use catostv_core::settings::{AppView, RemoteInfo, ShellContext, SystemSnapshot};
+use catostv_core::shell::wii::{RUMBLE_MS, WiiEffect, WiiWatch};
 use catostv_core::shell::{Effect, Page, Shell, StoreItem, StoreJob, Target};
+use catostv_core::wiimote::button::Button;
+use catostv_core::wiimote::pairing::PairEvent;
+use catostv_core::wiimote::status::{self as wii_status, Control};
 use catostv_core::{
     android, cec, compositor, cursor, desktop, env, kdeconnect, keyboard, power, remote, uinput,
 };
@@ -79,6 +84,8 @@ enum Msg {
     /// A command from catostv-ctl / catostv-inputd, with when it arrived.
     Ipc(ShellCommand, Instant),
     MappedApp(String),
+    /// The search for a new Wii Remote (its number) has something to say.
+    WiiPair(u64, PairEvent),
     System(Box<SystemSnapshot>, Vec<AppEntry>),
     Playback(Vec<catostv_core::playback::NowPlaying>),
     PlayerGone(catostv_core::playback::Source),
@@ -292,6 +299,8 @@ fn spawn_app_watcher(
         let mut mouse_for: Option<(uinput::Front, Option<String>, bool)> = None;
         // Whether a controller presses keys in the app in front, as last set.
         let mut pad_keys: Option<bool> = None;
+        // The app a Wii Remote's profile is chosen by, as last written.
+        let mut profile_app: Option<Option<String>> = None;
         // The Android app on screen has been seen in front since it was
         // opened (so Android's home screen showing afterwards means the user
         // backed out of it, not that it is still starting).
@@ -503,6 +512,11 @@ fn spawn_app_watcher(
                 (true, true) => uinput::Front::Android,
                 (true, false) => uinput::Front::App,
             };
+            let app = fg.clone().filter(|_| now_front != uinput::Front::Shell);
+            if appliance && profile_app.as_ref() != Some(&app) {
+                uinput::set_front_app(app.as_deref());
+                profile_app = Some(app);
+            }
             if front != Some(now_front) && appliance {
                 uinput::set_front(now_front);
                 // Controllers go to Android only while it is in front
@@ -854,9 +868,13 @@ struct ShellApp {
     mapper: InputMapper,
     pointer: Pointer,
     hits: Vec<(Rect, Target)>,
-    hover: Option<Target>,
+    hover: Hover<Target>,
     /// Where the pointer was last seen.
     pointer_at: Option<egui::Pos2>,
+    /// What the Wii Remote points with, drawn by the shell itself.
+    hand: Hand,
+    /// Under the hand when A went down on the test page.
+    hand_pressed: Option<Target>,
     configured: Vec<AppEntry>,
     discovered: Vec<AppEntry>,
     apps: Vec<AppEntry>,
@@ -924,6 +942,8 @@ struct ShellApp {
     key_capture_deadline: Option<Instant>,
     /// Controller navigation waiting for the next frame.
     pending_nav: Vec<catostv_core::input::Action>,
+    /// The Wii Remotes' service.
+    wii: catostv::wii::Link,
     /// Last time the shell asked to be full screen again, how many times
     /// in a row, and the screen size it last saw.
     refit_at: Option<Instant>,
@@ -1080,13 +1100,21 @@ fn snapshot(appliance: bool, home: &Path) -> (SystemSnapshot, Vec<AppEntry>) {
             Path::new("/sys/class/input"),
         )
         .into_iter()
-        .filter(|d| d.gamepad)
+        .filter(|d| d.gamepad && !is_wii_part(&d.name))
         .map(|d| d.name)
         .collect(),
+        // Kept up to date by `catostv::wii::Link`.
+        wii: Default::default(),
     };
     let mut discovered = catos_apps::discover(home);
     discovered.extend(desktop::discover(home));
     (sys, discovered)
+}
+
+/// A Wii Remote has its own page: neither its parts nor the game controller
+/// it plays is one to set up under Navigation & controllers.
+fn is_wii_part(name: &str) -> bool {
+    name == cursor::WII_PAD_NAME || catostv_core::wiimote::device::Node::of(name).is_some()
 }
 
 /// Run a flatpak transaction, streaming progress to the shell.
@@ -1217,8 +1245,10 @@ impl ShellApp {
             mapper: InputMapper::new(),
             pointer: Pointer::new(),
             hits: Vec::new(),
-            hover: None,
+            hover: Hover::default(),
             pointer_at: None,
+            hand: Hand::default(),
+            hand_pressed: None,
             configured: Vec::new(),
             discovered: Vec::new(),
             apps: Vec::new(),
@@ -1230,6 +1260,7 @@ impl ShellApp {
             })),
             sys: SystemSnapshot {
                 appliance,
+                wii: catostv::wii::read(),
                 ..SystemSnapshot::default()
             },
             prefs,
@@ -1278,6 +1309,7 @@ impl ShellApp {
             pending_scale: None,
             pending_video_output: false,
             pending_nav: Vec::new(),
+            wii: Default::default(),
             refit_at: None,
             refits: 0,
             refit_screen: None,
@@ -1318,6 +1350,26 @@ impl ShellApp {
         }
         let key_sender = Mutex::new(uinput::KeySender::new(cursor::MAPPED_KEYS_NAME));
         if let Err(e) = ipc::spawn_listener(ipc::socket_path(), move |cmd| {
+            // A button of the Wii Remote opens an app, as a mapped key does.
+            if cmd == ShellCommand::WiiLaunch {
+                let Some(id) = wii_status::asked_app() else {
+                    return;
+                };
+                let (appliance, hidden) = {
+                    let w = lock(&watch);
+                    (
+                        w.appliance,
+                        w.last_frame.is_none_or(|t| t.elapsed() > HIDDEN_AFTER)
+                            || w.blank.is_some_and(|t| t.elapsed() > BEHIND_APP_AFTER),
+                    )
+                };
+                let _ = tx.send(Msg::MappedApp(id));
+                ctx.request_repaint();
+                if appliance && hidden {
+                    let _ = compositor::show_shell_workspace(&mut SystemRunner, true);
+                }
+                return;
+            }
             let cmd = if let ShellCommand::MappedKey(code) = cmd {
                 let (action, appliance, hidden) = {
                     let w = lock(&watch);
@@ -1458,6 +1510,8 @@ impl ShellApp {
             eprintln!("catostv-shell: {e}");
             app.show_toast(&cc.egui_ctx, "Remote shortcuts are unavailable");
         }
+        // Tell the Wii Remotes' service that a new interface is listening.
+        let _ = Control::Reload.send();
         // Android apps the last interface left open close too (Android
         // itself keeps running, so they reopen quickly): a reload stops all
         // apps.
@@ -2358,6 +2412,63 @@ impl ShellApp {
         }
     }
 
+    fn apply_wii(&mut self, ctx: &egui::Context, effect: WiiEffect) {
+        match effect {
+            WiiEffect::Save(config) => {
+                if let Err(e) = config.save() {
+                    let text = catostv::i18n::tr("Could not save: %1");
+                    self.show_toast(ctx, &text.replace("%1", &e.to_string()));
+                }
+                self.sys.wii.config = *config;
+                let _ = Control::Reload.send();
+            }
+            WiiEffect::Pair => {
+                let (tx, ui) = self.jobs.sender();
+                self.wii.search(move |search, event| {
+                    let _ = tx.send(Msg::WiiPair(search, event));
+                    ui.request_repaint();
+                });
+            }
+            WiiEffect::Rumble(remote) => _ = Control::Rumble(remote, RUMBLE_MS).send(),
+            WiiEffect::Lights(remote) => _ = Control::Lights(remote).send(),
+        }
+    }
+
+    /// Settings → Bluetooth → Wii Remote: keep the service to what the open
+    /// page needs, and take in what it says.
+    fn tick_wii(&mut self, ctx: &egui::Context, focused: bool) {
+        if !self.shell.wii_pairing() {
+            self.wii.stop_search();
+        }
+        // Behind an app, or under the screensaver, the remote is a remote.
+        let want = if focused && self.over_app.is_none() && self.saver.is_none() {
+            self.shell.wii_watch(&self.sys)
+        } else {
+            WiiWatch::Off
+        };
+        let now = Instant::now();
+        self.wii.watch(want, now);
+        if want == WiiWatch::Off {
+            return;
+        }
+        if self.wii.follow(&mut self.sys.wii, now) {
+            self.shell.on_wii_status(keys::now(ctx), &self.sys);
+        }
+        ctx.request_repaint_after(wii_status::FRAME);
+    }
+
+    /// What the Wii Remote's hand is on.
+    fn under_hand(&self) -> Option<Target> {
+        let at = self.pointer_at.filter(|_| self.hand.is_here())?;
+        view::hit_test(&self.hits, at)
+    }
+
+    /// Beside a dialog there is nothing to press, although a click there
+    /// closes it. Without one the same target is a page's back button.
+    fn is_button(&self, t: Target) -> bool {
+        t != Target::Outside || self.shell.overlay().is_none()
+    }
+
     fn sync_key_mapper(&self) {
         lock(&self.watch).key_mapper_open = self.shell.key_mapper_open();
     }
@@ -2830,6 +2941,7 @@ impl ShellApp {
             Effect::BtConnect(mac) => self.job(move |r| bluetooth::connect(r, &mac)),
             Effect::BtDisconnect(mac) => self.job(move |r| bluetooth::disconnect(r, &mac)),
             Effect::BtForget(mac) => self.job(move |r| bluetooth::remove(r, &mac)),
+            Effect::Wii(effect) => self.apply_wii(ctx, effect),
             Effect::VpnUp { uuid, name } => self.jobs.spawn(move || {
                 Msg::VpnDone(
                     catostv_core::vpn::up(&mut SystemRunner, &uuid, &name)
@@ -4003,7 +4115,10 @@ impl ShellApp {
         if let Msg::Ipc(cmd, _) = &msg
             && !matches!(
                 cmd,
-                ShellCommand::PadCaptured | ShellCommand::KeyCaptured(_)
+                ShellCommand::PadCaptured
+                    | ShellCommand::KeyCaptured(_)
+                    | ShellCommand::WiiChanged
+                    | ShellCommand::WiiHand(_)
             )
             && (self.saver.is_some() || self.blank_since.is_some() || self.power.is_off())
         {
@@ -4074,6 +4189,51 @@ impl ShellApp {
                 {
                     Some(app) => self.launch_entry(ctx, &app),
                     None => self.show_toast(ctx, "This app is unavailable"),
+                }
+            }
+            Msg::Ipc(ShellCommand::WiiChanged, _) => self.wii.changed(),
+            Msg::Ipc(ShellCommand::WiiHand(look), _) => {
+                self.hand.tell(look, self.started.elapsed().as_secs_f64());
+                if look.is_none() {
+                    self.hover.left();
+                }
+                ctx.request_repaint();
+            }
+            Msg::Ipc(ShellCommand::WiiButton(button, down), _) => {
+                self.last_input = Instant::now();
+                let over = self.under_hand();
+                let views = self.views();
+                let media = self.visible_media();
+                let sctx = ShellContext {
+                    apps: &views,
+                    sys: &self.sys,
+                    prefs: &self.prefs,
+                    display: &self.display,
+                    media: &media,
+                };
+                let mut effects = self.shell.on_wii_button(button, down, &sctx);
+                // The test page only hears that A went down and up: pressing
+                // what the hand is on, on letting go of it, is done here.
+                // Beside the sheet is no button: people press A anywhere.
+                if button == Button::A && self.shell.wii_watch(&self.sys) == WiiWatch::Test {
+                    let pressed = self.hand_pressed.take();
+                    if down {
+                        self.hand_pressed = over.filter(|t| *t != Target::Outside);
+                    } else if let Some(t) = pressed.filter(|_| pressed == over) {
+                        effects.extend(self.shell.pointer(t, true, &sctx));
+                    }
+                }
+                for effect in effects {
+                    self.apply(ctx, effect);
+                }
+            }
+            Msg::WiiPair(search, event) => {
+                if self.wii.is_current(search) {
+                    // It is in the list of devices now.
+                    if matches!(event, PairEvent::Connected(_)) {
+                        self.refresh_soon();
+                    }
+                    self.shell.on_wii_pair(event);
                 }
             }
             Msg::Ipc(ShellCommand::PadCaptured, _) => {
@@ -4869,8 +5029,10 @@ impl ShellApp {
             self.catos_apps_checked_at = None;
         }
         let hidden_apps = std::mem::take(&mut self.sys.hidden_apps);
+        let wii = std::mem::take(&mut self.sys.wii);
         self.sys = s;
         self.sys.hidden_apps = hidden_apps;
+        self.sys.wii = wii;
         self.autostart_android(ctx);
         self.refresh_home_media();
         // A phone asking to pair gets a pop-up right away.
@@ -5122,6 +5284,9 @@ impl eframe::App for ShellApp {
         for msg in self.jobs.drain() {
             self.handle_message(ctx, msg);
         }
+        if self.wii.catch_up(&mut self.sys.wii) {
+            self.refresh_soon();
+        }
         if self.appliance
             && self.started.elapsed() >= Duration::from_secs(30)
             && self
@@ -5344,6 +5509,12 @@ impl eframe::App for ShellApp {
             self.keep_volume_panel();
         }
         let mut p = self.pointer.collect(&ctx);
+        if self.hand.moves_pointer(mono) {
+            self.pointer.hide(&ctx);
+            if let Some(pos) = p.moved_to {
+                self.hand.moved(pos);
+            }
+        }
         if quiet {
             p = Default::default();
             self.pending_nav.clear();
@@ -5411,22 +5582,18 @@ impl eframe::App for ShellApp {
             // Hit rects are from the previous frame.
             // The pointer moving onto something focuses it (a tab shows its
             // page), as in the rest of CatosTV a click is OK on it.
-            // Only a pointer that really moves picks things: coming back
-            // from an app under a resting pointer reports a move too (it
-            // would open the tab it rests on).
             if let Some(pos) = p.moved_to {
-                let moved = self
-                    .pointer_at
-                    .map_or(ctx.input(|i| i.time) > 1.5, |at| (at - pos).length() > 2.0);
                 self.pointer_at = Some(pos);
                 let over = view::hit_test(&self.hits, pos);
-                if moved
-                    && over != self.hover
-                    && let Some(t) = over
-                {
+                let settled = ctx.input(|i| i.time) > 1.5;
+                if let Some(t) = self.hover.moved(pos, over, settled) {
                     effects.extend(self.shell.pointer(t, false, &sctx));
+                    // The remote ticks when the hand comes onto a button
+                    // (the service knows whether it should).
+                    if self.hand.is_here() && self.is_button(t) {
+                        let _ = Control::Hover.send();
+                    }
                 }
-                self.hover = over;
             }
             if let Some(pos) = p.click
                 && let Some(t) = view::hit_test(&self.hits, pos)
@@ -5449,6 +5616,7 @@ impl eframe::App for ShellApp {
         for e in effects {
             self.apply(&ctx, e);
         }
+        self.tick_wii(&ctx, focused);
         if self.shell.volume.is_none() {
             self.volume_until = None;
         } else if self.volume_until.is_some_and(|t| Instant::now() >= t) {
@@ -5703,6 +5871,16 @@ impl eframe::App for ShellApp {
             || self.animating()
             || now.duration_since(self.page_since).as_secs_f32() < 0.3;
         self.hits = c.take_hits();
+        if self.saver.is_none() && !frame_blank {
+            let target = self.under_hand().is_some_and(|t| self.is_button(t));
+            let holds = self.shell.wii_watch(&self.sys) == WiiWatch::Test
+                && self.sys.wii.status.as_ref().is_some_and(|s| {
+                    let owner = s.remotes.iter().find(|r| r.owner);
+                    owner.is_some_and(|r| r.buttons.contains(Button::B))
+                });
+            let mono = self.started.elapsed().as_secs_f64();
+            self.hand.show(&c, mono, self.pointer_at, target, holds);
+        }
         self.fetch_fin_images();
         {
             let mut w = lock(&self.watch);

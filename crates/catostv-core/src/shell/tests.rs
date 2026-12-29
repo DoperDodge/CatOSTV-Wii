@@ -6,6 +6,8 @@ use crate::display::DisplayPrefs;
 use crate::prefs::UiPrefs;
 use crate::settings::{AppView, SystemSnapshot};
 
+mod wii_flow;
+
 struct Fixture {
     apps: Vec<AppView>,
     sys: SystemSnapshot,
@@ -2154,26 +2156,27 @@ fn settings_focus_comes_back_to_a_row_that_was_missing_for_a_moment() {
     let mut f = Fixture::new();
     f.sys.bluetooth.available = true;
     f.sys.bluetooth.powered = true;
-    let buds = crate::bluetooth::Device {
-        address: "AA:BB:CC:DD:EE:02".into(),
-        name: "Buds".into(),
+    let device = |n: u8, name: &str| crate::bluetooth::Device {
+        address: format!("AA:BB:CC:DD:EE:0{n}"),
+        name: name.into(),
     };
-    f.sys.bt_devices = vec![buds.clone()];
+    let paired = vec![device(1, "Speaker"), device(2, "Buds")];
+    f.sys.bt_devices = paired.clone();
     let mut s = Shell::new();
     open_settings(&mut s, &f, Category::Bluetooth);
-    press(&mut s, &f, &[Down, Down]);
-    assert_eq!(s.settings_row, 2, "on the buds");
+    press(&mut s, &f, &[Down, Down, Down]);
+    assert_eq!(s.settings_row, 3, "on the buds");
     f.sys.bt_devices.clear();
     s.clamp(&f.ctx());
-    assert_eq!(s.settings_row, 1, "the buds' row is gone for now");
+    assert_eq!(s.settings_row, 2, "the buds' row is gone for now");
     s.clamp(&f.ctx());
-    f.sys.bt_devices = vec![buds];
+    f.sys.bt_devices = paired;
     s.clamp(&f.ctx());
-    assert_eq!(s.settings_row, 2, "back on the buds");
+    assert_eq!(s.settings_row, 3, "back on the buds");
     // Moving away yourself is not undone.
     press(&mut s, &f, &[Up]);
     s.clamp(&f.ctx());
-    assert_eq!(s.settings_row, 1);
+    assert_eq!(s.settings_row, 2);
 }
 
 #[test]

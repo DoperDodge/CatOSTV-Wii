@@ -21,6 +21,7 @@ pub mod theme;
 pub mod ui;
 pub mod weather_icons;
 pub mod widgets;
+pub mod wii;
 
 pub use catostv_core as core;
 

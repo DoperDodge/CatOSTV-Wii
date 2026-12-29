@@ -45,6 +45,7 @@ use crate::prefs;
 use crate::settings::{self, Category, RowId, RowKind, ShellContext};
 
 mod hidden;
+pub mod wii;
 
 pub const APPS_GRID_COLS: usize = 6;
 pub const STORE_COLS: usize = 5;
@@ -996,6 +997,9 @@ pub enum Overlay {
     /// Settings → Navigation & controllers → Key Mapper (see [`KeyStep`]); the
     /// backend captures remote keys while its step [`KeyStep::captures`].
     KeyMapper(KeyStep),
+    /// Settings → Bluetooth → Wii Remote: connecting, testing, calibrating,
+    /// setting up buttons.
+    Wii(wii::WiiDialog),
     /// Google Play certification instructions with the device id.
     Certify,
     /// "Which app store?" before the Android TV setup: two cards,
@@ -1058,6 +1062,7 @@ impl Overlay {
                 | KeyStep::Apps { index, .. },
             ) => Some(index),
             Overlay::KeyMapper(KeyStep::Capture { .. } | KeyStep::Confirm { .. }) => None,
+            Overlay::Wii(dialog) => dialog.index_mut(),
             Overlay::Quick { index }
             | Overlay::AppOptions { index, .. }
             | Overlay::AppUpdateNotes { index, .. }
@@ -1138,7 +1143,8 @@ pub enum Target {
     Item(usize),
     /// A key of the top overlay's on-screen keyboard.
     OverlayKey(usize, usize),
-    /// The dimmed area around an overlay: a click closes it.
+    /// The dimmed area around an overlay: a click closes it. Without one:
+    /// back from an open page of Settings.
     Outside,
     /// Something in Catfyn: (row, column), meaning per screen
     /// (`fin::Fin::focus`).
@@ -1304,6 +1310,8 @@ pub enum Effect {
     Fin(crate::fin::FinEffect),
     /// Open the built-in Files app.
     OpenFiles,
+    /// Settings → Bluetooth → Wii Remote.
+    Wii(wii::WiiEffect),
     /// inputd capture mode on/off (Controller navigation).
     PadCapture(bool),
     /// Remote key capture on/off (Key Mapper). On (again) also starts a
@@ -1391,6 +1399,12 @@ pub struct Shell {
     /// refresh while it connects) the focus goes back to it once it is
     /// there again, instead of staying wherever the shorter list put it.
     settings_kept: Option<(usize, RowId, usize)>,
+    /// Pages open on top of the category (Settings → Bluetooth → Wii
+    /// Remote → …), each with the row it was opened from.
+    wii_pages: Vec<(wii::WiiPage, usize)>,
+    /// How often a Wii Remote was asked to rumble and to run its lights: its
+    /// picture does the same.
+    pub wii_tried: wii::WiiTried,
     /// The VPN being turned on or off (its uuid), until the answer.
     pub vpn_busy: Option<String>,
     /// VPN files found for "Add a VPN".
@@ -1517,6 +1531,8 @@ impl Shell {
             accent_pick: None,
             settings_editing: None,
             settings_kept: None,
+            wii_pages: Vec::new(),
+            wii_tried: Default::default(),
             vpn_busy: None,
             vpn_files: Scan::Idle,
             search_osk: Osk::new(false, "Search"),
@@ -1553,8 +1569,18 @@ impl Shell {
         }
     }
 
-    /// The rows of the current Settings category (Apps filtered).
+    /// The rows of the current Settings category (Apps filtered), or of the
+    /// page open on top of it.
     pub fn settings_rows(&self, ctx: &ShellContext) -> Vec<settings::Row> {
+        self.settings_rows_in(ctx, &wii::english)
+    }
+
+    /// Like [`Shell::settings_rows`], with the texts of the Wii Remote's
+    /// pages put together in the language of `tr`.
+    pub fn settings_rows_in(&self, ctx: &ShellContext, tr: wii::Tr) -> Vec<settings::Row> {
+        if let Some(page) = self.wii_page() {
+            return wii::rows(page, ctx, tr);
+        }
         let mut rows = settings::rows_for(self.current_category(), ctx, &self.apps_filter);
         if self.current_category() == Category::Network {
             rows.extend(settings::vpn_rows(&ctx.sys.vpns, self.vpn_busy.as_deref()));
@@ -1602,6 +1628,7 @@ impl Shell {
                 | Overlay::EthField { .. }
                 | Overlay::StoreSearch { .. }
                 | Overlay::AppsSearch { .. }
+                | Overlay::Wii(wii::WiiDialog::Name { .. })
                 | Overlay::HiddenPin(_),
             ) => true,
             Some(_) => false,
@@ -1692,6 +1719,7 @@ impl Shell {
                 self.settings_cat = 0;
                 self.settings_row = 0;
                 self.settings_editing = None;
+                self.wii_pages.clear();
             }
             Page::Store => self.store_grid = false,
             Page::Recents => {
@@ -1723,6 +1751,7 @@ impl Shell {
             }
             Overlay::KeyMapper(KeyStep::System { .. }) => SYSTEM_KEY_ACTIONS.len(),
             Overlay::KeyMapper(KeyStep::Apps { .. }) => key_mapper_apps(ctx).len().max(1),
+            Overlay::Wii(dialog) => self.wii_len(dialog, ctx),
             Overlay::AppUpdateNotes { app, .. } => ctx
                 .sys
                 .updates
@@ -1875,6 +1904,10 @@ impl Shell {
             self.moving = false;
         }
         self.grid_index = self.grid_index.min(n_apps.saturating_sub(1));
+        // Pages belong to the rows they were opened from.
+        if self.page != Page::Settings || !self.settings_rows_focus {
+            self.wii_pages.clear();
+        }
         let rows = self.settings_rows(ctx);
         // Back to the row the focus was on, if the rows moved under it and
         // nothing else moved the focus since.
@@ -1975,8 +2008,11 @@ impl Shell {
                 if matches!(
                     row.id,
                     RowId::App(_) | RowId::BtDevice(_) | RowId::KdeDevice(_)
-                ) {
-                    continue; // apps are already listed; devices are noise
+                ) || (category == Category::Keys && matches!(row.id, RowId::Wii(_)))
+                {
+                    // Apps are already listed; devices are noise, and the
+                    // Wii Remote's pages are found under Bluetooth.
+                    continue;
                 }
                 let hay = format!("{} {}", row.title, category.title()).to_lowercase();
                 if hay.contains(&q) {
@@ -1984,6 +2020,15 @@ impl Shell {
                         category,
                         row: row.id,
                         title: row.title,
+                    });
+                }
+            }
+            for (row, title) in wii::SEARCHABLE {
+                if title.to_lowercase().contains(&q) {
+                    hits.push(SearchHit::Setting {
+                        category: Category::Bluetooth,
+                        row: RowId::Wii(row),
+                        title: title.into(),
                     });
                 }
             }
@@ -2297,6 +2342,10 @@ impl Shell {
     /// Pointer hover (`click == false`) or click on a registered target.
     pub fn pointer(&mut self, target: Target, click: bool, ctx: &ShellContext) -> Vec<Effect> {
         self.clamp(ctx);
+        // Passing over the categories does not close an open page.
+        if !click && matches!(target, Target::SettingsCat(_)) && !self.wii_pages.is_empty() {
+            return vec![];
+        }
         let focused = self.focus_target(target, ctx);
         if !click || !focused {
             return vec![];
@@ -2365,7 +2414,8 @@ impl Shell {
                 self.home_now_playing = false;
                 true
             }
-            Target::Outside => overlay_open,
+            // Also the way back out of an open page of Settings.
+            Target::Outside => overlay_open || !self.wii_pages.is_empty(),
             Target::Item(i) => {
                 let Some(top) = self.overlays.last() else {
                     return false;
@@ -2393,7 +2443,8 @@ impl Shell {
                     | Overlay::EthField { osk, .. }
                     | Overlay::DebugPassword { osk, .. }
                     | Overlay::StoreSearch { osk }
-                    | Overlay::AppsSearch { osk },
+                    | Overlay::AppsSearch { osk }
+                    | Overlay::Wii(wii::WiiDialog::Name { osk, .. }),
                 ) => {
                     osk.set_focus(r, c);
                     true
@@ -2940,6 +2991,11 @@ impl Shell {
                         let rows = settings::rows(category, ctx);
                         self.settings_row = rows.iter().position(|r| r.id == row).unwrap_or(0);
                         self.settings_rows_focus = true;
+                        if let RowId::Wii(id) = row
+                            && id != wii::WiiRow::Open
+                        {
+                            self.open_wii_at(id, ctx);
+                        }
                     }
                     Some(SearchHit::Store(item)) => {
                         return self.open_store_app(item.clone());
@@ -3026,6 +3082,7 @@ impl Shell {
                     nintendo: !ctx.prefs.nintendo_for(name),
                 }]
             }),
+            RowId::Wii(id) => Some(self.adjust_wii(id, delta, ctx)),
             _ => None,
         }
     }
@@ -3109,7 +3166,9 @@ impl Shell {
         self.accent_pick = None;
         match action {
             Action::Left | Action::Back => {
-                self.settings_rows_focus = false;
+                if !self.close_wii() {
+                    self.settings_rows_focus = false;
+                }
                 vec![]
             }
             // Headings are passed over.
@@ -3233,6 +3292,7 @@ impl Shell {
                 self.bt_scan = Scan::Busy;
                 vec![Effect::BtScan]
             }
+            RowId::Wii(id) => self.activate_wii(id, ctx),
             RowId::VideoOutput => {
                 let index = ctx
                     .video_outputs()
@@ -3401,6 +3461,9 @@ impl Shell {
         ) {
             return self.handle_hidden(action, ctx);
         }
+        if matches!(self.overlay(), Some(Overlay::Wii(_))) {
+            return self.handle_wii(action, ctx);
+        }
         let len = match self.overlays.last() {
             Some(o) => self.overlay_len(o, ctx),
             None => return vec![],
@@ -3448,7 +3511,8 @@ impl Shell {
         match top {
             Overlay::HiddenPin(_)
             | Overlay::HiddenApps { .. }
-            | Overlay::HiddenAppOptions { .. } => vec![],
+            | Overlay::HiddenAppOptions { .. }
+            | Overlay::Wii(_) => vec![],
             Overlay::Quick { index } => {
                 let off = if self.quick_over_app {
                     app_items.len()
@@ -3655,6 +3719,11 @@ impl Shell {
                             return vec![];
                         };
                         let mac = d.address.clone();
+                        if crate::wiimote::device::is_remote_name(&d.name)
+                            && !bt_connected(sys, &mac)
+                        {
+                            return self.connect_wii(mac, ctx);
+                        }
                         self.bt_busy = Some(mac.clone());
                         if bt_connected(sys, &mac) {
                             vec![Effect::BtDisconnect(mac)]
@@ -3806,7 +3875,13 @@ impl Shell {
                     }
                     return vec![];
                 }
-                let mac = self.bt_scan.items()[i].address.clone();
+                let found = &self.bt_scan.items()[i];
+                let mac = found.address.clone();
+                if crate::wiimote::device::is_remote_name(&found.name) {
+                    // Its own way of pairing, and its driver to wait for.
+                    self.overlays.pop();
+                    return self.pair_wii(ctx);
+                }
                 self.bt_busy = Some(mac.clone());
                 vec![Effect::BtPair(mac)]
             }

@@ -85,6 +85,8 @@ pub struct SystemSnapshot {
     pub updates: UpdatesView,
     /// Names of connected game controllers.
     pub controllers: Vec<String>,
+    /// Settings → Bluetooth → Wii Remote.
+    pub wii: crate::shell::wii::WiiInfo,
 }
 
 /// An app plus its live state, as the shell sees it.
@@ -272,6 +274,8 @@ pub enum RowId {
     BtRadio,
     BtDevice(usize),
     BtPair,
+    /// The Wii Remote's pages, and the row that opens them.
+    Wii(crate::shell::wii::WiiRow),
     Resolution,
     VideoOutput,
     Scale,
@@ -379,7 +383,13 @@ pub struct Row {
     pub busy: bool,
 }
 
-fn row(id: RowId, title: &str, subtitle: &str, value: impl Into<String>, kind: RowKind) -> Row {
+pub(crate) fn row(
+    id: RowId,
+    title: &str,
+    subtitle: &str,
+    value: impl Into<String>,
+    kind: RowKind,
+) -> Row {
     Row {
         id,
         title: title.into(),
@@ -392,13 +402,13 @@ fn row(id: RowId, title: &str, subtitle: &str, value: impl Into<String>, kind: R
 }
 
 impl Row {
-    fn disabled_if(mut self, off: bool) -> Self {
+    pub(crate) fn disabled_if(mut self, off: bool) -> Self {
         self.disabled = off;
         self
     }
 }
 
-fn on_off(v: Option<bool>) -> &'static str {
+pub(crate) fn on_off(v: Option<bool>) -> &'static str {
     match v {
         Some(true) => "On",
         Some(false) => "Off",
@@ -573,13 +583,16 @@ pub fn rows_for(cat: Category, ctx: &ShellContext, apps_filter: &str) -> Vec<Row
         Category::Bluetooth => {
             let bt = sys.bluetooth;
             if !bt.available {
-                return vec![row(
-                    RowId::BtRadio,
-                    "Bluetooth",
-                    "No adapter found",
-                    "Unavailable",
-                    RowKind::Info,
-                )];
+                return vec![
+                    row(
+                        RowId::BtRadio,
+                        "Bluetooth",
+                        "No adapter found",
+                        "Unavailable",
+                        RowKind::Info,
+                    ),
+                    crate::shell::wii::entry_row(sys),
+                ];
             }
             let mut v = vec![row(
                 RowId::BtRadio,
@@ -596,8 +609,11 @@ pub fn rows_for(cat: Category, ctx: &ShellContext, apps_filter: &str) -> Vec<Row
                 RowKind::Primary,
             ));
             for (i, d) in sys.bt_devices.iter().enumerate() {
-                // Remotes and controllers are under Navigation & controllers.
-                if crate::shell::bt_is_input(sys, &d.address) {
+                // Remotes and controllers are under Navigation & controllers,
+                // Wii Remotes have their own page.
+                if crate::shell::bt_is_input(sys, &d.address)
+                    || crate::wiimote::device::is_remote_name(&d.name)
+                {
                     continue;
                 }
                 let connected = sys
@@ -619,6 +635,7 @@ pub fn rows_for(cat: Category, ctx: &ShellContext, apps_filter: &str) -> Vec<Row
                     RowKind::Action,
                 ));
             }
+            v.push(crate::shell::wii::entry_row(sys));
             v
         }
         Category::Display => display_rows(ctx),
@@ -877,6 +894,9 @@ pub fn rows_for(cat: Category, ctx: &ShellContext, apps_filter: &str) -> Vec<Row
                     RowKind::Action,
                 ),
             ];
+            if !crate::shell::wii::wii_remotes(sys).is_empty() {
+                v.push(crate::shell::wii::entry_row(sys));
+            }
             let same = |a: &str, b: &str| a.contains(b) || b.contains(a);
             for (i, name) in sys.controllers.iter().enumerate() {
                 v.push(row(
@@ -894,7 +914,10 @@ pub fn rows_for(cat: Category, ctx: &ShellContext, apps_filter: &str) -> Vec<Row
             for (i, d) in sys.bt_devices.iter().enumerate() {
                 let info = sys.bt_details.iter().find(|x| x.address == d.address);
                 let input = info.is_some_and(|x| x.is_input());
-                if !input || sys.controllers.iter().any(|c| same(c, &d.name)) {
+                if !input
+                    || crate::wiimote::device::is_remote_name(&d.name)
+                    || sys.controllers.iter().any(|c| same(c, &d.name))
+                {
                     continue;
                 }
                 let connected = info.is_some_and(|x| x.connected);

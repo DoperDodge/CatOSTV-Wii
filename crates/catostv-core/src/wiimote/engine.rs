@@ -833,10 +833,20 @@ impl Engine {
                 self.steer_by(dx, dy);
                 Holding::Steer(d)
             }
-            Action::Select | Action::Options if steering && self.pose.is_none() => {
+            Action::Select
+            | Action::Options
+            | Action::Click
+            | Action::RightClick
+            | Action::MiddleClick
+                if steering && self.pose.is_none() =>
+            {
                 // There is no telling where a press would land.
                 self.tracker.appear();
                 self.show(now, out);
+                Holding::Nothing
+            }
+            // It would press where the pointer rests, out of sight.
+            Action::Click | Action::RightClick | Action::MiddleClick if self.pose.is_none() => {
                 Holding::Nothing
             }
             Action::Select if self.pose.is_some() => {
@@ -1200,6 +1210,25 @@ impl Engine {
     /// Take the hand off the screen.
     fn hide(&mut self, out: &mut Vec<Out>) {
         self.pose = None;
+        // What it drags stays where it is.
+        for h in &mut self.held {
+            match &mut h.what {
+                Holding::Mouse(button) => {
+                    out.push(Out::Mouse {
+                        button: *button,
+                        down: false,
+                    });
+                    h.what = Holding::Nothing;
+                }
+                Holding::Grab { at, moved, .. } => {
+                    *at = None;
+                    if *moved {
+                        out.push(Out::DragEnd);
+                    }
+                }
+                _ => {}
+            }
+        }
         self.show_look(out);
         if self.screen.front != Front::Shell && !self.parked && self.placed.is_some() {
             // An app shows the pointer where it is left.
@@ -1976,6 +2005,52 @@ mod tests {
         assert_eq!(rig.all(), vec![Out::Park]);
         rig.run(1.0);
         assert_eq!(rig.all(), vec![]);
+    }
+
+    #[test]
+    fn nothing_is_pressed_or_dragged_where_nobody_points() {
+        let mut rig = Rig::new(with_profile(Builtin::Pointer), in_app("firefox", false));
+        rig.point(0.5, 0.5);
+        rig.all();
+        // Something is dragged, and the remote points elsewhere: let go of
+        // it first, or it would be dragged to where the pointer rests.
+        rig.down(Button::A);
+        rig.r.yaw = 1.2;
+        rig.run(1.0);
+        let [down, up] = click(MouseButton::Left);
+        assert_eq!(rig.did(), vec![down, up, Out::Park]);
+        rig.up(Button::A);
+        // On somebody's lap.
+        rig.tap(Button::A);
+        rig.tap(Button::Two);
+        assert_eq!(rig.did(), vec![]);
+        // The same with a page that is held.
+        rig.point(0.5, 0.5);
+        rig.down(Button::B);
+        rig.point(0.5, 0.7);
+        assert!(rig.all().iter().any(|o| matches!(o, Out::Drag { .. })));
+        rig.r.yaw = 1.2;
+        rig.run(1.0);
+        assert_eq!(rig.did(), vec![Out::DragEnd, Out::Park]);
+        // The hand comes back somewhere else: the page stays where it is.
+        rig.point(0.2, 0.2);
+        let far: f64 = (rig.all().iter())
+            .map(|o| match o {
+                Out::Drag { dx, dy } => dx.abs() + dy.abs(),
+                _ => 0.0,
+            })
+            .sum();
+        assert!(far < 0.1, "{far}");
+        rig.up(Button::B);
+        assert!(!rig.did().iter().any(|o| matches!(o, Out::Key { .. })));
+        // Without a sensor bar the first click brings the pointer.
+        let mut rig = Rig::new(with_profile(Builtin::Pointer), in_app("firefox", false));
+        rig.room.off = true;
+        rig.run(0.5);
+        rig.tap(Button::A);
+        assert_eq!(rig.all(), vec![Out::Move { x: 0.5, y: 0.5 }]);
+        rig.tap(Button::A);
+        assert_eq!(rig.did(), click(MouseButton::Left));
     }
 
     #[test]

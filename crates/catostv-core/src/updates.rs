@@ -11,13 +11,15 @@
 //! ```
 //!
 //! next to `manifest.json.sig`, a detached GnuPG signature by the key in
-//! [`KEYRING`]. A fork's releases also say `"edition"`, the name in its
-//! [`CONFIG`]: a release of another edition is never installed over it. `archive_date` pins every Arch package to that day of the
+//! [`KEYRING`]. `archive_date` pins every Arch package to that day of the
 //! Arch Linux Archive, so each CatosTV version runs exactly the packages it
 //! was tested with. The interface only *checks* (this module, as the TV
 //! account); installing is the root unit [`INSTALL_UNIT`], which downloads
 //! and verifies everything again itself and never uses files the interface
 //! fetched.
+//!
+//! A fork's manifests also say `"edition"`, the name in its [`CONFIG`]: a
+//! release of another edition is never installed over it.
 
 use crate::mpv::{Json, parse_json};
 use crate::process::{Cmd, Runner};
@@ -257,19 +259,29 @@ pub fn check(r: &mut dyn Runner) -> Result<Check, String> {
     Ok(compare(m, &parse_edition(&conf)))
 }
 
+/// For the installer, which goes by a release of its own edition only: the
+/// day of another one's packages isn't what this edition was tested with.
+fn of_edition(m: Manifest, edition: &str) -> Result<Manifest, String> {
+    if m.edition == edition {
+        Ok(m)
+    } else {
+        Err("no release of this edition".into())
+    }
+}
+
 /// The day of the Arch Linux Archive a live ISO was built from (written by
 /// scripts/build-iso.sh): the installer's pin when the update server
-/// cannot be reached.
+/// cannot be reached or has no release of this edition.
 pub const LIVE_ARCHIVE_DATE: &str = "/usr/share/catostv/archive-date";
 
 /// What [`prepare_live`] did, for the install log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Prepared {
     /// Pinned to the newest release's day; `Some(version)` if that release
-    /// is newer than the ISO, of the same edition, and its files replaced
-    /// the ISO's.
+    /// is newer than the ISO and its files replaced the ISO's.
     Release(String, Option<String>),
-    /// Server unreachable or unverifiable: pinned to the ISO's own day.
+    /// Server unreachable or unverifiable, or no release of this edition:
+    /// pinned to the ISO's own day.
     IsoDate(String, String),
     /// Nothing to pin to: the fastest current mirrors (reflector).
     Mirrors(String),
@@ -293,11 +305,12 @@ fn archive_day_exists(r: &mut dyn Runner, date: &str) -> bool {
 ///
 /// 1. pin pacman (`/etc/pacman.d/mirrorlist`, which pacstrap copies into
 ///    the new system) to that release's day of the Arch Linux Archive;
-/// 2. if the release is newer than the ISO and of the same edition, download
-///    its package (checked against the signed SHA-256) and put its binaries
-///    and files where the installer copies them from.
+/// 2. if the release is newer than the ISO, download its package (checked
+///    against the signed SHA-256) and put its binaries and files where the
+///    installer copies them from.
 ///
-/// Without a verified answer: the ISO's own day, else the fastest mirrors.
+/// Without a verified answer, or with a release of another edition: the ISO's
+/// own day, else the fastest mirrors.
 pub fn prepare_live(r: &mut dyn Runner) -> Prepared {
     use crate::install::{LIVE_BIN_DIR, OVERLAY_DIR, reflector_cmd};
     let ok = |o: &crate::Result<crate::process::Output>| o.as_ref().is_ok_and(|o| o.success());
@@ -307,15 +320,13 @@ pub fn prepare_live(r: &mut dyn Runner) -> Prepared {
     let keyring = format!("{OVERLAY_DIR}{KEYRING}");
     let dir = Path::new("/tmp/catostv-release");
     let release = match parse_config(&conf) {
-        Some(url) if Path::new(&keyring).exists() => fetch_verified(r, &url, &keyring, dir),
+        Some(url) if Path::new(&keyring).exists() => fetch_verified(r, &url, &keyring, dir)
+            .and_then(|m| of_edition(m, &parse_edition(&conf))),
         _ => Err("updates aren't set up in this ISO".into()),
     };
     let why = match release {
         Ok(m) if archive_day_exists(r, &m.archive_date) && pin(&m.archive_date) => {
-            if !matches!(
-                compare(m.clone(), &parse_edition(&conf)),
-                Check::Available(_)
-            ) {
+            if !newer(&m.version, crate::env::version()) {
                 return Prepared::Release(m.archive_date, None);
             }
             let pkg = "/tmp/catostv-release.tar.zst";
@@ -468,6 +479,13 @@ mod tests {
         assert_eq!(what("999", "wii", ""), "another edition");
         for edition in ["", "wii"] {
             assert_eq!(what(crate::env::version(), edition, "wii"), "nothing new");
+            // The installer goes by a release of its own edition only: another
+            // one's day of the archive isn't what this one was tested with.
+            let m = Manifest {
+                edition: edition.into(),
+                ..Manifest::default()
+            };
+            assert_eq!(of_edition(m, "wii").is_ok(), edition == "wii");
         }
         assert_eq!(
             shown_notes(&compare(

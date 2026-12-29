@@ -283,9 +283,8 @@ pub struct Engine {
     hand_off: bool,
     steer: Motion,
     waiting: Option<Waiting>,
-    /// Where the pointer was put last, and whether it is on the screen.
+    /// Where this remote put the pointer, unless it is out of sight.
     placed: Option<(f64, f64)>,
-    parked: bool,
     look: Option<HandState>,
     pose: Option<Pose>,
     moved_at: f64,
@@ -327,7 +326,6 @@ impl Engine {
             steer: Motion::default(),
             waiting: None,
             placed: None,
-            parked: true,
             look: None,
             pose: None,
             moved_at: now,
@@ -1317,10 +1315,8 @@ impl Engine {
             }
         }
         self.show_look(out);
-        if self.screen.front != Front::Shell && !self.parked && self.placed.is_some() {
+        if self.screen.front != Front::Shell && self.placed.take().is_some() {
             // An app shows the pointer where it is left.
-            self.parked = true;
-            self.placed = None;
             out.push(Out::Park);
         }
     }
@@ -1375,7 +1371,6 @@ impl Engine {
                 }
             }
             self.placed = Some(at);
-            self.parked = false;
             self.moved_at = now;
             // A remote that lies still does not move the hand: this one is
             // in use.
@@ -1553,7 +1548,6 @@ impl Engine {
         let mut out = Vec::new();
         self.owner = true;
         self.placed = left;
-        self.parked = left.is_none();
         self.show(now, &mut out);
         out
     }
@@ -1570,9 +1564,7 @@ impl Engine {
     /// Where this remote left the pointer, unless it is out of sight. From now
     /// on that is another one's business.
     pub fn leave_pointer(&mut self) -> Option<(f64, f64)> {
-        let left = self.placed.take().filter(|_| !self.parked);
-        self.parked = true;
-        left
+        self.placed.take()
     }
 }
 
@@ -2416,6 +2408,10 @@ mod tests {
                 "{p:?}"
             );
             assert!(rig.e.points() && rig.e.sees_bar());
+            // And one of them is enough from now on.
+            rig.room.covered = Some(0);
+            rig.run(0.1);
+            assert!(rig.e.sees_bar());
         }
     }
 

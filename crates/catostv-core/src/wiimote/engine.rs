@@ -433,6 +433,22 @@ impl Engine {
         out
     }
 
+    /// Back to the profiles the settings say, wherever another one was picked
+    /// with the remote.
+    pub fn unpick(&mut self, now: f64) -> Vec<Out> {
+        if self.picked.is_empty() {
+            return Vec::new();
+        }
+        self.picked.clear();
+        let mut out = self.release(now);
+        self.pick_profile();
+        if !self.hand_allowed() {
+            self.hide(&mut out);
+        }
+        self.show(now, &mut out);
+        out
+    }
+
     /// A part of the remote is gone (unplugged, or switched off).
     pub fn part_gone(&mut self, node: Node, now: f64) {
         match node {
@@ -2741,6 +2757,16 @@ mod tests {
             // The others do what they do in that profile.
             rig.tap(Button::Two);
             assert_ne!(rig.did(), vec![]);
+            // Settings can lead back at once.
+            rig.down(Button::A);
+            rig.all();
+            rig.outs.extend(rig.e.unpick(rig.now));
+            assert!(!rig.e.switched() && !rig.e.holds());
+            assert_eq!(rig.e.profile().id, "standard");
+            assert_eq!(rig.e.unpick(rig.now), vec![]);
+            rig.up(Button::A);
+            rig.tap(Button::One);
+            assert_eq!(rig.e.profile().id, "tv");
             // Another default: the button is the profile's own again.
             let mut other = c.clone();
             other.profile = "tv".into();

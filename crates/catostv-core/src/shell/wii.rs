@@ -693,14 +693,13 @@ fn profile_rows(p: &Profile, config: &Config, ctx: &ShellContext, tr: Tr) -> Vec
     let line =
         |id, title: &str, value: String, kind| row(RowId::Wii(id), &tr(title), "", value, kind);
     let action = |id, title: &str| line(id, title, String::new(), RowKind::Action);
-    let mut v = vec![if config.active().id == p.id {
-        let state = if in_use(ctx.sys).id == p.id {
-            "In use"
-        } else {
-            "Default"
-        };
-        line(WiiRow::Use, "Used everywhere", tr(state), RowKind::Info)
+    let mut v = vec![if [config.active(), in_use(ctx.sys)]
+        .iter()
+        .all(|u| u.id == p.id)
+    {
+        line(WiiRow::Use, "Used everywhere", tr("In use"), RowKind::Info)
     } else {
+        // The default, too, while the remote has switched to another one.
         line(
             WiiRow::Use,
             "Use this profile",
@@ -1228,6 +1227,8 @@ pub enum WiiEffect {
     Pair,
     Rumble(Id),
     Lights(Id),
+    /// Forget the profiles that were picked with the remote ("next profile").
+    Unpick,
 }
 
 /// How long the test of the rumble motor is.
@@ -1358,7 +1359,13 @@ impl Shell {
             WiiRow::InvertY => return change(ctx, |c| c.pointer.invert_y = !c.pointer.invert_y),
             WiiRow::Motion => return change(ctx, |c| c.pointer.motion = !c.pointer.motion),
             WiiRow::Feedback => return change(ctx, |c| c.pointer.feedback = !c.pointer.feedback),
-            WiiRow::Use => return change(ctx, |c| c.profile = here),
+            WiiRow::Use => {
+                let effects = change(ctx, |c| c.profile = here);
+                return match effects.is_empty() {
+                    true => vec![Effect::Wii(WiiEffect::Unpick)],
+                    false => effects,
+                };
+            }
             WiiRow::Sideways => {
                 return change(ctx, |c| {
                     if let Some(p) = c.get_mut(&here) {

@@ -991,6 +991,10 @@ impl<S: Sink> Service<S> {
                     self.act(outs);
                 }
             }
+            Control::Unpick => {
+                let outs = self.seat.unpick(now);
+                self.act(outs);
+            }
             Control::Reload => {
                 self.look(now);
                 self.reload(now);
@@ -1981,6 +1985,8 @@ mod tests {
         rig.button(1, Button::One, true);
         rig.button(1, Button::One, false);
         rig.until("switched", |r| about(r) == ("tv".into(), true));
+        rig.control(Control::Unpick);
+        rig.until("back", |r| about(r) == ("standard".into(), false));
     }
 
     #[test]

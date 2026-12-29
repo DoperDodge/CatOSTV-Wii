@@ -229,8 +229,9 @@ to twelve of your own:
 
 **Profiles for single apps** gives an app its own, for example *Game controller*
 for one game. A button with the job *Next button profile* goes through the profiles
-from the sofa, and keeps that job in each of them. The Home button always leads back
-to CatosTV. If it has another job, hold it for a moment.
+from the sofa, and keeps that job in each of them. **Use this profile** on a
+profile's page ends that. The Home button always leads back to CatosTV. If it has
+another job, hold it for a moment.
 
 ### The hand in apps
 

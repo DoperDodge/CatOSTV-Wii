@@ -2543,6 +2543,7 @@ impl ShellApp {
             }
             WiiEffect::Rumble(remote) => _ = Control::Rumble(remote, RUMBLE_MS).send(),
             WiiEffect::Lights(remote) => _ = Control::Lights(remote).send(),
+            WiiEffect::Unpick => _ = Control::Unpick.send(),
         }
     }
 

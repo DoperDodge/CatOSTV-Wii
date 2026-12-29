@@ -1276,12 +1276,21 @@ fn the_profile_the_remote_switched_to_is_the_one_in_use() {
     };
     assert_eq!(change.profile, "tv");
     s.handle(Back, &f.ctx());
-    ok_on(&mut s, &mut f, WiiRow::Profile(0));
-    let first = row(&s, &f, WiiRow::Use);
-    assert_eq!((first.kind, &*first.value), (RowKind::Info, "Default"));
-    go(&mut s, &mut f, &[Back]);
     ok_on(&mut s, &mut f, WiiRow::Profile(1));
     assert_eq!(row(&s, &f, WiiRow::Use).kind, RowKind::Primary);
+    go(&mut s, &mut f, &[Back]);
+    // The default can be used again without the remote's button: the service
+    // forgets what was picked.
+    ok_on(&mut s, &mut f, WiiRow::Profile(0));
+    assert_eq!(row(&s, &f, WiiRow::Use).kind, RowKind::Primary);
+    assert_eq!(
+        ok_on(&mut s, &mut f, WiiRow::Use),
+        [Effect::Wii(WiiEffect::Unpick)]
+    );
+    status(&mut f).remotes[0].switched = false;
+    let first = row(&s, &f, WiiRow::Use);
+    assert_eq!((first.kind, &*first.value), (RowKind::Info, "In use"));
+    status(&mut f).remotes[0].switched = true;
     go(&mut s, &mut f, &[Back]);
     // All the way round, or gone: the default is in use.
     status(&mut f).remotes[0].profile = "standard".into();

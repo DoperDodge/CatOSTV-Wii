@@ -371,6 +371,8 @@ pub enum Control {
     Hover,
     /// This is the middle of the screen.
     Recenter,
+    /// Back to the profiles the settings say, where the remote switched.
+    Unpick,
     /// `wiimote.conf` changed.
     Reload,
 }
@@ -384,6 +386,7 @@ impl Control {
             Self::Lights(id) => format!("lights {id}"),
             Self::Hover => "hover".into(),
             Self::Recenter => "recenter".into(),
+            Self::Unpick => "unpick".into(),
             Self::Reload => "reload".into(),
         }
     }
@@ -407,6 +410,7 @@ impl Control {
             "lights" => Self::Lights(id(words.next())?),
             "hover" => Self::Hover,
             "recenter" => Self::Recenter,
+            "unpick" => Self::Unpick,
             "reload" => Self::Reload,
             _ => return None,
         };
@@ -496,6 +500,7 @@ mod tests {
             Control::Lights(4),
             Control::Hover,
             Control::Recenter,
+            Control::Unpick,
             Control::Reload,
         ] {
             assert_eq!(Control::parse(&c.encode()), Some(c));

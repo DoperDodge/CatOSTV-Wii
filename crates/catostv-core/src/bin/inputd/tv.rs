@@ -9,7 +9,7 @@ use catostv_core::uinput::{self, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Front, Virtual
 use catostv_core::wiimote::engine::{MouseButton, Out, Screen};
 use catostv_core::wiimote::pad::Pad;
 use catostv_core::wiimote::seat::Id;
-use catostv_core::wiimote::status;
+use catostv_core::wiimote::{status, theme};
 use catostv_core::wlpointer::VirtualPointer;
 use catostv_core::{android, apps, bluetooth, compositor, cursor, gamepad};
 use std::collections::HashMap;
@@ -41,6 +41,8 @@ pub trait Sink {
     fn works(&self) -> (bool, bool);
     /// End the connection; the remote switches itself off then.
     fn switch_off(&mut self, address: &str);
+    /// The system's pointer is the hand from now on, or what it was before.
+    fn dress(&mut self, hand: bool);
 }
 
 /// Something that has to wait for the compositor.
@@ -50,6 +52,7 @@ enum Act {
     Launch(String),
     Note(String),
     SwitchOff(String),
+    Dress(bool),
 }
 
 fn acts(rx: Receiver<Act>) {
@@ -68,6 +71,13 @@ fn acts(rx: Receiver<Act>) {
             Act::SwitchOff(address) => {
                 if bluetooth::disconnect(&mut SystemRunner, &address).is_err() {
                     log("could not switch the Wii Remote off");
+                }
+            }
+            // (The installer's session has no hand.)
+            Act::Dress(true) if !theme::installed() => {}
+            Act::Dress(hand) => {
+                if let Err(e) = theme::show(&mut SystemRunner, &theme::environment(), hand) {
+                    log(&format!("the pointer's look: {e}"));
                 }
             }
         }
@@ -250,6 +260,10 @@ impl Sink for Tv {
 
     fn switch_off(&mut self, address: &str) {
         let _ = self.acts.send(Act::SwitchOff(address.into()));
+    }
+
+    fn dress(&mut self, hand: bool) {
+        let _ = self.acts.send(Act::Dress(hand));
     }
 }
 

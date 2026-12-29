@@ -21,7 +21,7 @@ use catostv_core::android;
 use catostv_core::evdev::{self, EVENT_SIZE};
 use catostv_core::ipc::ShellCommand;
 use catostv_core::uinput::Front;
-use catostv_core::wiimote::config::Config;
+use catostv_core::wiimote::config::{Config, HandLook};
 use catostv_core::wiimote::device::{Extension, Hid, Node, battery_bars};
 use catostv_core::wiimote::engine::{Capture, Out, Screen};
 use catostv_core::wiimote::parts::{self, Found, Reader, State};
@@ -49,6 +49,9 @@ const CAMERA_RETRY: f64 = 5.0;
 const BATTERY_EVERY: f64 = 60.0;
 /// A remote that did not switch off is told again after this long.
 const OFF_RETRY: f64 = 60.0;
+/// The pointer looks like a hand this much longer than the last remote is
+/// there: one that comes back soon changes nothing.
+const UNDRESS_AFTER: f64 = 10.0;
 /// Status without a page watching: at most this often (seconds).
 const STATUS_EVERY: f64 = 0.25;
 /// The hand comes over something that can be pressed (milliseconds).
@@ -318,6 +321,10 @@ struct Service<S: Sink> {
     look_at: f64,
     watched_until: f64,
     capture_until: f64,
+    /// What the system's pointer was told to look like, and when that
+    /// changes.
+    dressed: Option<bool>,
+    dress_at: Option<f64>,
     /// Something happened since the status was written.
     news: bool,
     status_at: f64,
@@ -385,6 +392,8 @@ impl<S: Sink> Service<S> {
             look_at: 0.0,
             watched_until: 0.0,
             capture_until: 0.0,
+            dressed: None,
+            dress_at: None,
             news: true,
             status_at: 0.0,
             written: None,
@@ -707,6 +716,31 @@ impl<S: Sink> Service<S> {
         self.remotes[i].off_at = now + OFF_RETRY;
     }
 
+    /// The hand is the system's pointer while a remote can move it, or as the
+    /// user wants it.
+    fn dress(&mut self, now: f64) {
+        let p = &self.seat.config().pointer;
+        let hand = p.enabled
+            && match p.look {
+                HandLook::WithRemote => !self.remotes.is_empty(),
+                HandLook::Always => true,
+                HandLook::Never => false,
+            };
+        if self.dressed == Some(hand) {
+            self.dress_at = None;
+            return;
+        }
+        let left = self.dressed == Some(true) && self.remotes.is_empty();
+        let wait = if left { UNDRESS_AFTER } else { 0.0 };
+        let at = *self.dress_at.get_or_insert(now + wait);
+        // Android draws its own pointer, and is left in peace meanwhile.
+        if now >= at && self.seat.current_screen().front != Front::Android {
+            self.sink.dress(hand);
+            self.dressed = Some(hand);
+            self.dress_at = None;
+        }
+    }
+
     fn finished(&mut self, done: Done, now: f64) {
         let find = |remotes: &[Remote], serial| remotes.iter().position(|r| r.serial == serial);
         match done {
@@ -962,6 +996,9 @@ impl<S: Sink> Service<S> {
         if self.news {
             at.push(self.status_at);
         }
+        if self.seat.current_screen().front != Front::Android {
+            at.extend(self.dress_at);
+        }
         if !self.remotes.is_empty() {
             at.push(self.look_at);
             at.extend(self.seat.next_deadline());
@@ -1025,7 +1062,8 @@ impl<S: Sink> Service<S> {
                     for c in changes {
                         match c {
                             Changed::Devices => self.scan_at = Some(now),
-                            Changed::Screen if self.remotes.is_empty() => {}
+                            Changed::Screen
+                                if self.remotes.is_empty() && self.dress_at.is_none() => {}
                             Changed::Screen => self.look(now),
                         }
                     }
@@ -1081,6 +1119,7 @@ impl<S: Sink> Service<S> {
             }
             self.needs(now);
         }
+        self.dress(now);
         self.publish(now);
         Ok(())
     }
@@ -1170,6 +1209,7 @@ mod tests {
         pads: Vec<(Id, bool)>,
         displays: Vec<String>,
         off: Vec<String>,
+        dress: Vec<bool>,
     }
 
     struct Recorder(Rc<RefCell<Log>>);
@@ -1198,6 +1238,9 @@ mod tests {
         }
         fn switch_off(&mut self, address: &str) {
             self.0.borrow_mut().off.push(address.into());
+        }
+        fn dress(&mut self, hand: bool) {
+            self.0.borrow_mut().dress.push(hand);
         }
     }
 
@@ -1581,6 +1624,58 @@ mod tests {
         rig.s.start -= Duration::from_secs(61);
         rig.run(0.1);
         assert_eq!(rig.log.borrow().off.len(), 2);
+    }
+
+    #[test]
+    fn the_systems_pointer_is_the_hand_while_a_remote_is_there() {
+        let mut rig = Rig::new("dress");
+        let dress = |r: &Rig| r.log.borrow().dress.clone();
+        rig.run(0.05);
+        assert_eq!(dress(&rig), [false], "whatever the last session left");
+        rig.remote(1, "a");
+        rig.until("the hand", |r| dress(r) == [false, true]);
+        // Gone for a moment: nothing changes.
+        rig.unplug(1);
+        rig.until("gone", |r| r.s.remotes.is_empty());
+        rig.run(0.05);
+        rig.node(1, "", "b");
+        rig.until("back", |r| !r.s.remotes.is_empty());
+        rig.s.start -= Duration::from_secs(11);
+        rig.run(0.05);
+        assert_eq!(dress(&rig), [false, true]);
+        // Gone for good, but Android is in front.
+        *rig.screen.borrow_mut() = screen(Front::Android, None, false);
+        rig.run(0.6);
+        rig.unplug(1);
+        rig.until("gone", |r| r.s.remotes.is_empty());
+        rig.run(0.05);
+        rig.s.start -= Duration::from_secs(11);
+        rig.run(0.05);
+        assert_eq!(dress(&rig), [false, true]);
+        let now = rig.s.now();
+        assert!(
+            rig.s.deadline(now).is_none_or(|t| t > now + 0.1),
+            "it waits without spinning"
+        );
+        *rig.screen.borrow_mut() = Screen::default();
+        rig.control(Control::Reload);
+        rig.until("the arrow", |r| dress(r) == [false, true, false]);
+
+        // As the user wants it, at once.
+        let set = |rig: &mut Rig, look, enabled| {
+            let mut c = Config::default();
+            c.pointer.look = look;
+            c.pointer.enabled = enabled;
+            c.save_to(&rig.dir.join("wiimote.conf")).unwrap();
+            rig.control(Control::Reload);
+            rig.run(0.05);
+            dress(rig)[3..].to_vec()
+        };
+        assert_eq!(set(&mut rig, HandLook::Always, true), [true]);
+        assert_eq!(set(&mut rig, HandLook::Always, false).len(), 1);
+        rig.s.start -= Duration::from_secs(11);
+        assert_eq!(set(&mut rig, HandLook::Always, true), [true]);
+        assert_eq!(set(&mut rig, HandLook::Never, true), [true]);
     }
 
     #[test]

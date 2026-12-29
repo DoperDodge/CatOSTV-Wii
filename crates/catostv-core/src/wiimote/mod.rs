@@ -20,6 +20,7 @@
 //! | [`pad`]      | The controller games see |
 //! | [`pairing`]  | Finding and connecting a new remote |
 //! | [`status`]   | Messages between the service and the shell |
+//! | [`theme`]    | The hand as the pointer of the whole system |
 //!
 //! See `docs/WII-REMOTE-ARCHITECTURE.md` for how it fits together.
 
@@ -38,3 +39,4 @@ pub mod seat;
 #[cfg(test)]
 pub(crate) mod sim;
 pub mod status;
+pub mod theme;

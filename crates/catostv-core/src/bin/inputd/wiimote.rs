@@ -2194,14 +2194,14 @@ mod tests {
         rig.run(0.6);
         let about = |r: &Rig| {
             let r = &r.status().remotes[0];
-            (r.profile.clone(), r.switched)
+            (r.profile.clone(), r.switched, r.switched_anywhere)
         };
-        assert_eq!(about(&rig), ("standard".into(), false));
+        assert_eq!(about(&rig), ("standard".into(), false, false));
         rig.button(1, Button::One, true);
         rig.button(1, Button::One, false);
-        rig.until("switched", |r| about(r) == ("tv".into(), true));
+        rig.until("switched", |r| about(r) == ("tv".into(), true, true));
         rig.control(Control::Unpick);
-        rig.until("back", |r| about(r) == ("standard".into(), false));
+        rig.until("back", |r| about(r) == ("standard".into(), false, false));
     }
 
     #[test]

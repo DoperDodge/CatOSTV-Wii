@@ -431,9 +431,9 @@ pub struct Tracker {
     /// ([`Self::give_way`]).
     lamp: bool,
     lost_at: f64,
-    /// The lights of the bar, also while one is out of view, and whether they
-    /// were at rest when there was one in view last.
+    /// The lights of the bar, also while they are out of view.
     lights: [Option<Light>; 2],
+    /// They were at rest when the last one went out.
     lies: bool,
     gravity: Gravity,
     /// What the accelerometer's roll is off by, learned from the bar.
@@ -554,6 +554,7 @@ impl Tracker {
             if self.tracked {
                 self.tracked = false;
                 self.lost_at = now;
+                self.lies = self.at_rest(now);
             }
             return;
         };
@@ -566,9 +567,8 @@ impl Tracker {
                 (light, seen) => *light = seen.map(|at| Light::new(at, now)),
             }
         }
-        self.lies = self.lights.iter().flatten().all(|l| l.rests(now));
-        if self.lies {
-            // So does the hand, also when they were out of view meanwhile.
+        if self.at_rest(now) {
+            // So is the hand, also when they were out of view meanwhile.
             self.tracked = true;
             return;
         }
@@ -640,6 +640,11 @@ impl Tracker {
     pub fn gyro_gone(&mut self) {
         self.gyro = Gyro::default();
         self.gyro_at = None;
+    }
+
+    /// All the lights that were seen have been in their places for a while.
+    fn at_rest(&self, now: f64) -> bool {
+        self.lights.iter().flatten().all(|l| l.rests(now))
     }
 
     /// Something else says where the hand is: when the lights are back, that
@@ -1114,7 +1119,7 @@ impl Tracker {
         (self.camera.dots().count(), self.tracked)
     }
 
-    /// The remote lay still when it saw a light last.
+    /// The remote lay still when it lost sight of the bar.
     pub fn lies(&self) -> bool {
         self.lies
     }

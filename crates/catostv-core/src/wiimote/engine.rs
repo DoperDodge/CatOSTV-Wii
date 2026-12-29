@@ -2096,6 +2096,51 @@ mod tests {
     }
 
     #[test]
+    fn somebody_who_walks_past_brings_no_pointer_over_a_film() {
+        let mut rig = Rig::new(Config::default(), in_app("firefox", true));
+        let walks_past = |rig: &mut Rig| {
+            rig.room.off = true;
+            rig.run(1.0);
+            rig.room.off = false;
+            rig.all()
+        };
+        rig.point(0.5, 0.5);
+        // It lies on the table, in a picture that is perfectly still.
+        rig.run(10.0);
+        assert_eq!(walks_past(&mut rig).last(), Some(&Out::Park));
+        rig.run(10.0);
+        assert_eq!(rig.all(), vec![]);
+        // Whoever holds it sees the hand again.
+        rig.point(0.4, 0.5);
+        assert!(rig.e.hand().is_some());
+        walks_past(&mut rig);
+        rig.run(0.1);
+        assert!(rig.e.hand().is_some());
+    }
+
+    #[test]
+    fn a_press_after_a_long_rest_shows_the_hand_in_an_app() {
+        let mut rig = Rig::new(Config::default(), in_app("firefox", true));
+        rig.point(0.3, 0.5);
+        // It was out of view before.
+        rig.run(10.0);
+        rig.room.off = true;
+        rig.run(1.0);
+        rig.room.off = false;
+        rig.point(0.5, 0.5);
+        rig.run(REST_SECS + 1.0);
+        assert!(rig.e.hand().is_some() && !rig.e.camera_wanted(rig.now));
+        rig.e.part_gone(Node::Ir, rig.now);
+        rig.wait(1.0);
+        assert!(rig.e.hand().is_none());
+        // Somebody is there, without having moved it.
+        rig.tap(Button::Plus);
+        assert!(rig.e.camera_wanted(rig.now));
+        rig.run(0.1);
+        assert!(rig.e.hand().is_some());
+    }
+
+    #[test]
     fn a_game_controllers_buttons_navigate_catostv() {
         let mut rig = Rig::new(with_profile(Builtin::Game), in_shell());
         // Held sideways, the D-pad is under the left thumb: its right end is

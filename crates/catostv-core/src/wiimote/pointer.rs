@@ -1042,7 +1042,7 @@ fn stretch(y: f64, first: f64, last: f64, centred: bool) -> f64 {
             from = from.max(0.5f64.min(last - SHORTEST));
         }
         let runs = last < 1.0 && last > STRETCH && y > from;
-        runs.then(|| from + (y - from) * (1.0 - from) / (last - from))
+        runs.then_some(from + (y - from) * (1.0 - from) / (last - from))
     };
     ahead(y, last)
         .or_else(|| Some(1.0 - ahead(1.0 - y, 1.0 - first)?))

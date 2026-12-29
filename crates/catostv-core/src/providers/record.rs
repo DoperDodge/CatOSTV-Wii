@@ -198,7 +198,7 @@ impl Test {
             if value.is_empty() {
                 continue;
             }
-            check_public(value).map_err(&bad)?;
+            check_public(value).map_err(bad)?;
             if key == "service" {
                 t.service = value.into();
             } else if key == "way" {

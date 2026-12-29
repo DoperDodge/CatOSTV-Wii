@@ -179,8 +179,9 @@ turns the compositor's cursor off meanwhile: there is never a second one. Everyw
 else the compositor draws the same hand from the cursor theme `CatosTV-Wii`
 (`wiimote/theme.rs`): while a Wii Remote is connected, one line more in labwc's
 `environment` file names that theme, and taking it out again brings back what was
-there. The hand is about a tenth of the screen's height, as on the Wii, and follows
-the display's scale.
+there. With HDR on, labwc goes by a copy of that file, which gets the line as well.
+The hand is about a tenth of the screen's height, as on the Wii, and follows the
+display's scale.
 
 **Without a sensor bar** the D-pad moves the selection as with every remote. A stick
 can move the hand, and *Point without a sensor bar* moves it by turning the remote

@@ -13,7 +13,7 @@
 //! what it launches ([`for_apps`]).
 
 use crate::process::{Cmd, Runner};
-use crate::{Result, key_mapper, keyboard};
+use crate::{Result, env, key_mapper, keyboard};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -56,27 +56,42 @@ pub fn installed() -> bool {
 }
 
 /// The compositor's `environment` file.
-pub fn environment() -> PathBuf {
+fn environment() -> PathBuf {
     let home = std::env::var_os("HOME").unwrap_or_default();
     keyboard::environment_path(Path::new(&home))
 }
 
+/// That file, and the copy the compositor goes by while HDR is on
+/// (`catostv-session`).
+pub fn environments() -> [PathBuf; 2] {
+    let copy = env::runtime_dir().join("catostv-labwc-hdr/environment");
+    [environment(), copy]
+}
+
 /// Make the hand the system's pointer, or no longer. Does nothing when it is
 /// that way already.
-pub fn show(r: &mut dyn Runner, environment: &Path, hand: bool) -> Result<()> {
-    let old = match std::fs::read_to_string(environment) {
-        Ok(text) => text,
-        // Not a session of ours.
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
-    if (named(&old) == Some(HAND)) == hand {
+pub fn show(r: &mut dyn Runner, environments: &[PathBuf], hand: bool) -> Result<()> {
+    let mut before = Vec::new();
+    for file in environments {
+        let old = match std::fs::read_to_string(file) {
+            Ok(text) => text,
+            // No HDR, or not a session of ours.
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if (named(&old) == Some(HAND)) != hand {
+            key_mapper::write_atomic(file, &with(&old, hand), 0o644)?;
+            before.push((file, old));
+        }
+    }
+    if before.is_empty() {
         return Ok(());
     }
-    key_mapper::write_atomic(environment, &with(&old, hand), 0o644)?;
     if let Err(e) = r.run_ok(&Cmd::new("labwc").arg("--reconfigure")) {
         // What the file says is what is on the screen.
-        key_mapper::write_atomic(environment, &old, 0o644)?;
+        for (file, old) in before {
+            key_mapper::write_atomic(file, &old, 0o644)?;
+        }
         return Err(e);
     }
     // GTK programs go by the desktop settings. Where there are none, they
@@ -115,11 +130,13 @@ mod tests {
     fn the_hand_comes_and_goes_and_leaves_no_trace() {
         let dir = TempDir::new("wii-theme");
         let file = dir.write("labwc/environment", TV);
+        let files = [file.clone(), dir.path().join("hdr/environment")];
         let mut r = FakeRunner::new();
-        show(&mut r, &file, false).unwrap();
+        show(&mut r, &files, false).unwrap();
         assert!(r.seen.is_empty(), "nothing to do");
 
-        show(&mut r, &file, true).unwrap();
+        show(&mut r, &files, true).unwrap();
+        assert!(!files[1].exists(), "no HDR");
         let text = std::fs::read_to_string(&file).unwrap();
         assert_eq!(text, format!("{TV}XCURSOR_THEME=CatosTV-Wii\n"));
         assert_eq!(named(&text), Some(HAND));
@@ -130,10 +147,10 @@ mod tests {
                 "gsettings set org.gnome.desktop.interface cursor-theme CatosTV-Wii",
             ]
         );
-        show(&mut r, &file, true).unwrap();
+        show(&mut r, &files, true).unwrap();
         assert_eq!(r.seen.len(), 2, "once is enough");
 
-        show(&mut r, &file, false).unwrap();
+        show(&mut r, &files, false).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), TV);
         assert_eq!(
             commands(&r)[2..],
@@ -142,6 +159,36 @@ mod tests {
                 "gsettings reset org.gnome.desktop.interface cursor-theme",
             ]
         );
+    }
+
+    #[test]
+    fn with_hdr_the_compositor_has_a_copy() {
+        let dir = TempDir::new("wii-theme-hdr");
+        let files = [
+            dir.write("labwc/environment", TV),
+            dir.write("hdr/environment", TV),
+        ];
+        let both = || {
+            files
+                .each_ref()
+                .map(|f| std::fs::read_to_string(f).unwrap())
+        };
+        let hand = format!("{TV}XCURSOR_THEME=CatosTV-Wii\n");
+        let mut r = FakeRunner::new();
+        show(&mut r, &files, true).unwrap();
+        assert_eq!(both(), [&*hand, &*hand]);
+        assert_eq!(r.seen.len(), 2, "told once");
+        // HDR was switched on just now, with a copy from before the hand.
+        std::fs::write(&files[1], TV).unwrap();
+        show(&mut r, &files, true).unwrap();
+        assert_eq!(both(), [&*hand, &*hand]);
+        assert_eq!(r.seen.len(), 4);
+        // It didn't work: neither says so.
+        r.push(crate::process::Output::failed(1, "LABWC_PID not set"));
+        assert!(show(&mut r, &files, false).is_err());
+        assert_eq!(both(), [&*hand, &*hand]);
+        show(&mut r, &files, false).unwrap();
+        assert_eq!(both(), [TV, TV]);
     }
 
     #[test]
@@ -209,7 +256,7 @@ mod tests {
         let dir = TempDir::new("wii-no-theme");
         let mut r = FakeRunner::new();
         let file = dir.path().join("labwc/environment");
-        show(&mut r, &file, true).unwrap();
+        show(&mut r, std::slice::from_ref(&file), true).unwrap();
         assert!(!file.exists() && r.seen.is_empty());
     }
 
@@ -219,12 +266,13 @@ mod tests {
         let file = dir.write("environment", TV);
         let mut r = FakeRunner::new();
         r.push(crate::process::Output::failed(1, "LABWC_PID not set"));
-        assert!(show(&mut r, &file, true).is_err());
+        let files = std::slice::from_ref(&file);
+        assert!(show(&mut r, files, true).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), TV);
         // It is tried again, and the settings GTK reads may be missing.
         r.push(crate::process::Output::ok(""));
         r.push(crate::process::Output::failed(1, "No such schema"));
-        show(&mut r, &file, true).unwrap();
+        show(&mut r, files, true).unwrap();
         assert_eq!(named(&std::fs::read_to_string(&file).unwrap()), Some(HAND));
     }
 }

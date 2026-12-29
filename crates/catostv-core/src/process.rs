@@ -207,7 +207,16 @@ impl Runner for SystemRunner {
 
 /// Spawn `cmd`, capture stdout/stderr, kill it if it exceeds its timeout.
 pub fn run_with_timeout(cmd: &Cmd) -> Result<Output> {
-    let mut child = Command::new(&cmd.program)
+    let mut command = Command::new(&cmd.program);
+    if cmd.program == "labwc"
+        && let Some(pid) = crate::wayland::compositor_pid()
+    {
+        // `labwc --reconfigure` goes by this. A program that is older than
+        // the compositor (it crashed, or HDR was switched) knows the one
+        // before, and nobody would hear it.
+        command.env("LABWC_PID", pid.to_string());
+    }
+    let mut child = command
         .args(&cmd.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

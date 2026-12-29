@@ -69,14 +69,17 @@ fn acts(rx: Receiver<Act>) {
             }
             Act::Note(profile) => notify("Wii Remote", &profile),
             Act::SwitchOff(address) => {
-                if bluetooth::disconnect(&mut SystemRunner, &address).is_err() {
-                    log("could not switch the Wii Remote off");
-                }
+                // BlueZ takes its time, and Home on another remote must not.
+                let _ = std::thread::Builder::new().spawn(move || {
+                    if bluetooth::disconnect(&mut SystemRunner, &address).is_err() {
+                        log("could not switch the Wii Remote off");
+                    }
+                });
             }
             // (The installer's session has no hand.)
             Act::Dress(true) if !theme::installed() => {}
             Act::Dress(hand) => {
-                if let Err(e) = theme::show(&mut SystemRunner, &theme::environment(), hand) {
+                if let Err(e) = theme::show(&mut SystemRunner, &theme::environments(), hand) {
                     log(&format!("the pointer's look: {e}"));
                 }
             }

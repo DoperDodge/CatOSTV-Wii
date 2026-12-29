@@ -230,6 +230,35 @@ pub(crate) fn connect() -> Result<UnixStream> {
     UnixStream::connect(&p).map_err(|e| Error::msg(format!("{}: {e}", p.display())))
 }
 
+/// The compositor that runs now.
+pub(crate) fn compositor_pid() -> Option<i32> {
+    listener(&connect().ok()?)
+}
+
+/// The process that listens at the socket `s` is connected to.
+fn listener(s: &UnixStream) -> Option<i32> {
+    use std::os::fd::AsRawFd;
+    const SOL_SOCKET: i32 = 1;
+    const SO_PEERCRED: i32 = 17;
+    unsafe extern "C" {
+        fn getsockopt(fd: i32, level: i32, name: i32, value: *mut i32, len: *mut u32) -> i32;
+    }
+    // struct ucred: process, user, group.
+    let mut who = [0i32; 3];
+    let mut len = size_of_val(&who) as u32;
+    // SAFETY: the kernel writes at most `len` bytes, all of `who`.
+    let r = unsafe {
+        getsockopt(
+            s.as_raw_fd(),
+            SOL_SOCKET,
+            SO_PEERCRED,
+            who.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    (r == 0 && who[0] > 0).then_some(who[0])
+}
+
 /// The other end of a socket pair, for tests: a scripted compositor.
 #[cfg(test)]
 pub(crate) mod fake {
@@ -321,6 +350,15 @@ mod tests {
         assert_eq!(c.read_msg().unwrap().0, 5);
         drop(fake);
         assert!(c.pending().is_err(), "the compositor is gone");
+    }
+
+    #[test]
+    fn who_listens_is_known() {
+        let dir = crate::testutil::TempDir::new("wayland-listener");
+        let path = dir.path().join("wayland-0");
+        let _listens = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let s = UnixStream::connect(&path).unwrap();
+        assert_eq!(listener(&s), Some(std::process::id() as i32));
     }
 
     #[test]

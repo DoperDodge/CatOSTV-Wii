@@ -1204,7 +1204,6 @@ impl<S: Sink> Service<S> {
         if let Some(c) = &self.control {
             fds.push((c.as_raw_fd(), From::Control));
         }
-        fds.push((self.wake.as_raw_fd(), From::Wake));
         if let Some(fd) = self.sink.fd() {
             fds.push((fd, From::Sink));
         }
@@ -1213,6 +1212,9 @@ impl<S: Sink> Service<S> {
                 fds.push((p.file.as_raw_fd(), From::Part(r.serial, p.reader.node())));
             }
         }
+        // After the remotes: one that has just said something is there, even
+        // if the driver gave up on it.
+        fds.push((self.wake.as_raw_fd(), From::Wake));
         let before = self.now();
         // Never less than a moment: whatever is overdue cannot spin.
         let timeout = self.deadline(before).map(|t| (t - before).max(0.001));
@@ -1928,32 +1930,38 @@ mod tests {
     /// still in the queue then.
     #[test]
     fn a_moment_without_us_is_no_silence() {
-        let mut rig = Rig::new("slow-screen");
-        *rig.screen.borrow_mut() = screen(Front::App, Some("cattube"), false);
-        rig.write("hid/a/power_supply/wiimote_battery_x/capacity", "80\n");
-        rig.remote(1, "a");
-        rig.until("battery", |r| {
-            r.s.remotes.first().is_some_and(|r| r.answers)
-        });
-        nobody_answers_for(&rig, 4);
-        let up = Out::Key {
-            code: catostv_core::cursor::KEY_DOWN,
-            down: false,
-        };
-        rig.button(1, Button::Down, true);
-        rig.until("asked", |r| r.s.remotes[0].waits.is_some());
-        let pipe = rig.pipes[&1].try_clone().unwrap();
-        rig.log.borrow_mut().meanwhile = Some(Box::new(move || {
-            std::thread::sleep(NO_ANSWER + Duration::from_millis(200));
-            say(&pipe, &[(EV_KEY, Button::One.key().1, 1)]);
-        }));
-        rig.button(1, Button::Right, true);
-        let start = Instant::now();
-        rig.until("busy", |r| r.log.borrow().meanwhile.is_none());
-        assert!(start.elapsed() > NO_ANSWER);
-        rig.run(0.3);
-        assert!(!rig.did(&up), "it goes on talking");
-        rig.until("silent", |r| r.did(&up));
+        // The driver is still waiting then, or has given up meanwhile.
+        for secs in [4, 1] {
+            let mut rig = Rig::new(&format!("slow-screen-{secs}"));
+            *rig.screen.borrow_mut() = screen(Front::App, Some("cattube"), false);
+            rig.write("hid/a/power_supply/wiimote_battery_x/capacity", "80\n");
+            rig.remote(1, "a");
+            rig.until("battery", |r| {
+                r.s.remotes.first().is_some_and(|r| r.answers)
+            });
+            rig.node(11, "", "bb");
+            rig.until("two", |r| r.s.remotes.len() == 2);
+            nobody_answers_for(&rig, secs);
+            let up = Out::Key {
+                code: catostv_core::cursor::KEY_DOWN,
+                down: false,
+            };
+            rig.button(1, Button::Down, true);
+            rig.until("asked", |r| r.s.remotes[0].waits.is_some());
+            let pipe = rig.pipes[&1].try_clone().unwrap();
+            rig.log.borrow_mut().meanwhile = Some(Box::new(move || {
+                std::thread::sleep(NO_ANSWER + Duration::from_millis(300));
+                say(&pipe, &[(EV_KEY, Button::One.key().1, 1)]);
+            }));
+            // (A button on the other one is no sign of life from this one.)
+            rig.button(11, Button::Right, true);
+            let start = Instant::now();
+            rig.until("busy", |r| r.log.borrow().meanwhile.is_none());
+            assert!(start.elapsed() > NO_ANSWER);
+            rig.run(0.3);
+            assert!(!rig.did(&up), "it goes on talking ({secs} s)");
+            rig.until("silent", |r| r.did(&up));
+        }
     }
 
     #[test]

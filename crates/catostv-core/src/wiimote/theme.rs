@@ -13,7 +13,7 @@
 //! what it launches ([`for_apps`]).
 
 use crate::process::{Cmd, Runner};
-use crate::{Result, env, key_mapper, keyboard};
+use crate::{Result, key_mapper, keyboard};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -55,17 +55,10 @@ pub fn installed() -> bool {
     Path::new(INDEX).is_file()
 }
 
-/// The compositor's `environment` file.
-fn environment() -> PathBuf {
-    let home = std::env::var_os("HOME").unwrap_or_default();
-    keyboard::environment_path(Path::new(&home))
-}
-
-/// That file, and the copy the compositor goes by while HDR is on
-/// (`catostv-session`).
+/// The compositor's `environment` files.
 pub fn environments() -> [PathBuf; 2] {
-    let copy = env::runtime_dir().join("catostv-labwc-hdr/environment");
-    [environment(), copy]
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    keyboard::environment_paths(Path::new(&home))
 }
 
 /// Make the hand the system's pointer, or no longer. Does nothing when it is
@@ -106,7 +99,7 @@ pub fn show(r: &mut dyn Runner, environments: &[PathBuf], hand: bool) -> Result<
 
 /// The theme for a program that is about to start.
 pub fn for_apps() -> Option<String> {
-    let text = std::fs::read_to_string(environment()).ok()?;
+    let text = std::fs::read_to_string(&environments()[0]).ok()?;
     named(&text).map(Into::into)
 }
 

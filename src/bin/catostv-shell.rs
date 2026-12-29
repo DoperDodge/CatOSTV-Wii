@@ -2987,8 +2987,8 @@ impl ShellApp {
                 Msg::DebugSsh(mode, result.map_err(|e| e.to_string()))
             }),
             Effect::SetKeyboardLayout(layout) => {
-                let path = keyboard::environment_path(&self.home);
-                self.job(move |r| keyboard::apply_layout(r, &path, layout));
+                let paths = keyboard::environment_paths(&self.home);
+                self.job(move |r| keyboard::apply_layout(r, &paths, layout));
             }
             Effect::DebugPassword(pw) => self.jobs.spawn(move || {
                 use catostv_core::debug;

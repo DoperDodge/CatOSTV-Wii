@@ -13,7 +13,7 @@
 use catostv::canvas::Canvas;
 use catostv::hand::Hand;
 use catostv::images::Images;
-use catostv::pointer::{Hover, Pointer};
+use catostv::pointer::{Hover, Pointer, PutDown};
 use catostv::ui::shell::{self as view, ShellView};
 use catostv::{catfyn, config, jobs::Jobs, keys, theme};
 use catostv_core::apps::{AppEntry, AppSource};
@@ -983,6 +983,8 @@ struct ShellApp {
     /// The screensaver while it shows, the last weather and when it came,
     /// and the last key, click or app change (for the idle start).
     saver: Option<catostv::saver::Slideshow>,
+    /// What started it, if somebody did.
+    put_down: PutDown,
     /// Pictures behind the interface, and which kind (Settings →
     /// Customization → Home background).
     home_bg: Option<(String, catostv::saver::Slideshow)>,
@@ -1334,6 +1336,7 @@ impl ShellApp {
             volume_until: None,
             volume_since: Instant::now(),
             saver: None,
+            put_down: PutDown::default(),
             weather: None,
             saver_fetching: false,
             home_bg: None,
@@ -3218,6 +3221,7 @@ impl ShellApp {
                 self.leave_to_shell = true;
                 self.shell.go_home();
                 self.start_saver();
+                self.put_down.begin(Instant::now());
             }
             Effect::SetFinAutoplay(on) => {
                 self.prefs.fin_autoplay = on;
@@ -5634,6 +5638,7 @@ impl eframe::App for ShellApp {
             self.keep_volume_panel();
         }
         let mut p = self.pointer.collect(&ctx);
+        self.pointer_at = p.moved_to.or(self.pointer_at);
         if self.hand.moves_pointer(mono) {
             self.pointer.hide(&ctx);
             if let Some(pos) = p.moved_to {
@@ -5644,9 +5649,17 @@ impl eframe::App for ShellApp {
             p = Default::default();
             self.pending_nav.clear();
         }
+        if self.saver.is_some() {
+            // Nobody points at what is behind it.
+            p.moved_to = None;
+            p.moves = p.moves && self.put_down.is_back(Instant::now());
+            if !p.moves {
+                self.pointer.hide(&ctx);
+            }
+        }
         let touched = !actions.is_empty()
             || !self.pending_nav.is_empty()
-            || p.moved_to.is_some()
+            || p.moves
             || p.click.is_some()
             || p.back
             || p.wheel != 0;
@@ -5725,7 +5738,6 @@ impl eframe::App for ShellApp {
             // is OK on it.
             let now = Instant::now();
             if let Some(pos) = p.moved_to {
-                self.pointer_at = Some(pos);
                 let over = view::hit_test(&self.hits, pos).map(Target::whole);
                 let settled = ctx.input(|i| i.time) > 1.5;
                 if let Some(t) = self.hover.moved(pos, over, settled) {

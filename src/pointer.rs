@@ -14,14 +14,20 @@ const HIDE_AFTER: Duration = Duration::from_secs(3);
 const POINTS_PER_STEP: f32 = 60.0;
 /// A pointer that moved less than this rests.
 const RESTS: f32 = 2.0;
+/// Whatever started the screensaver has been put down when the pointer has
+/// rested this long.
+const PUT_DOWN: Duration = Duration::from_secs(10);
 /// How long the pointer has to stay on a tab before its page opens. It is
 /// there for less when it only passes over it.
 const STAYS: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Frame {
-    /// Pointer position if it moved this frame.
+    /// Pointer position if it was reported this frame.
     pub moved_to: Option<Pos2>,
+    /// It is somewhere else than before. (The compositor reports a resting
+    /// pointer too, when it comes back from an app or its picture changes.)
+    pub moves: bool,
     /// Primary button released (a click) at this position.
     pub click: Option<Pos2>,
     /// Secondary (right) button released.
@@ -108,7 +114,34 @@ impl<T: Copy + PartialEq> Hover<T> {
     }
 }
 
+/// The mouse or the Wii Remote that started the screensaver: it is still in
+/// somebody's hand, and what it does until it is put down is no wish to have
+/// the TV back.
+#[derive(Debug, Default)]
+pub struct PutDown {
+    /// It moved last, and has not rested since.
+    moved: Option<Instant>,
+}
+
+impl PutDown {
+    /// The screensaver was started by hand.
+    pub fn begin(&mut self, now: Instant) {
+        self.moved = Some(now);
+    }
+
+    /// The pointer moves: has it rested before, so that somebody is back?
+    pub fn is_back(&mut self, now: Instant) -> bool {
+        let rested = self
+            .moved
+            .is_none_or(|t| now.saturating_duration_since(t) >= PUT_DOWN);
+        self.moved = (!rested).then_some(now);
+        rested
+    }
+}
+
 pub struct Pointer {
+    /// Where it was when it moved last.
+    at: Option<Pos2>,
     last_move: Option<Instant>,
     wheel_acc: f32,
 }
@@ -122,6 +155,7 @@ impl Default for Pointer {
 impl Pointer {
     pub fn new() -> Self {
         Self {
+            at: None,
             last_move: None,
             wheel_acc: 0.0,
         }
@@ -159,7 +193,13 @@ impl Pointer {
         let steps = self.wheel_acc.trunc();
         self.wheel_acc -= steps;
         f.wheel = steps as i32;
-        if f.moved_to.is_some() || f.click.is_some() {
+        if let Some(pos) = f.moved_to
+            && self.at.is_none_or(|at| (at - pos).length() > RESTS)
+        {
+            self.at = Some(pos);
+            f.moves = true;
+        }
+        if f.moves || f.click.is_some() {
             self.last_move = Some(Instant::now());
         }
         if f.key {
@@ -271,6 +311,58 @@ mod tests {
         h.left();
         assert_eq!(h.due(), None);
         assert_eq!(h.stayed(start + Duration::from_secs(5)), None);
+    }
+
+    /// A frame with these places of the pointer; and whether it shows then.
+    fn frame(p: &mut Pointer, ctx: &egui::Context, places: &[f32]) -> (Frame, bool) {
+        let input = egui::RawInput {
+            events: (places.iter())
+                .map(|&x| Event::PointerMoved(pos2(x, 300.0)))
+                .collect(),
+            ..Default::default()
+        };
+        let mut f = Frame::default();
+        let mut out = ctx.run_ui(input, |ui| f = p.collect(ui.ctx()));
+        out.textures_delta.clear();
+        (f, out.platform_output.cursor_icon != egui::CursorIcon::None)
+    }
+
+    #[test]
+    fn a_pointer_that_is_only_reported_again_has_not_moved() {
+        let ctx = egui::Context::default();
+        let mut p = Pointer::new();
+        let (f, shows) = frame(&mut p, &ctx, &[480.0, 500.0]);
+        assert!(f.moves && shows);
+        // The Wii Remote was switched off. Later the compositor changes its
+        // cursors, and says once more where the pointer is.
+        p.hide(&ctx);
+        let (f, shows) = frame(&mut p, &ctx, &[500.0]);
+        assert_eq!(f.moved_to, Some(pos2(500.0, 300.0)));
+        assert!(!f.moves && !shows);
+        // Nor does a mouse that trembles, but a slow one does.
+        for x in [501.0, 499.0, 501.5] {
+            assert!(!frame(&mut p, &ctx, &[x]).0.moves, "{x}");
+        }
+        assert!(!frame(&mut p, &ctx, &[]).0.moves);
+        let (f, shows) = frame(&mut p, &ctx, &[502.5]);
+        assert!(f.moves && shows);
+    }
+
+    #[test]
+    fn whoever_starts_the_screensaver_may_put_the_remote_down() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut d = PutDown::default();
+        // It came by itself: whatever moves is somebody.
+        assert!(d.is_back(at(0)));
+        // The remote that started it is still in the hand.
+        d.begin(at(100));
+        for secs in [100, 101, 105, 114, 123] {
+            assert!(!d.is_back(at(secs)), "{secs}");
+        }
+        // They want the TV back.
+        assert!(d.is_back(at(133)));
+        assert!(d.is_back(at(134)));
     }
 
     #[test]

@@ -1,0 +1,52 @@
+# Builds the installer ISO on request, for whoever has no Arch Linux at hand:
+# Actions → iso → Run workflow. The ISO is at the bottom of the finished run's
+# page. A push that changes the recipe only tries whether it still works.
+name: iso
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/iso.yml
+      - scripts/build-iso.sh
+
+permissions:
+  contents: read
+
+jobs:
+  iso:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+      # mkarchiso mounts file systems while it puts the live system together.
+      options: --privileged
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Tools (the ones the README names)
+        run: |
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Syu --noconfirm --needed base-devel git rustup libevdev archiso grub reflector ttf-dejavu freetype2
+      - uses: actions/checkout@v4
+      - name: Build (as an ordinary user, as build-iso.sh wants it)
+        run: |
+          df -h .
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          chown -R builder .
+          sudo -H -u builder bash -ec 'rustup default stable && ./scripts/build-iso.sh'
+          df -h .
+      - name: Size and checksum
+        run: |
+          cd out
+          ls -l *.iso
+          sha256sum *.iso | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: catostv-iso
+          path: out/*.iso
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error

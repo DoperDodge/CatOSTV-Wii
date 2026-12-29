@@ -88,7 +88,7 @@ connection and a USB stick of **8 GB or more**. A 64 GB disk gives Android
 apps and games more room.
 
 1. Get the ISO. This edition has no release to download yet, so
-   [build it](#build-from-source). The
+   [build it](#build-from-source), or let GitHub do it. The
    [original's ISO](https://github.com/CatosTV/CatOSTV/releases/latest)
    installs CatosTV without Wii Remotes and the list of services.
 2. Write the ISO to USB, then boot the PC from it.
@@ -127,7 +127,7 @@ updates use it) and publish what `scripts/make-update.sh` makes.
 On Arch Linux:
 
 ```sh
-sudo pacman -S --needed base-devel git rustup archiso grub reflector ttf-dejavu freetype2
+sudo pacman -S --needed base-devel git rustup libevdev archiso grub reflector ttf-dejavu freetype2
 rustup default stable
 git clone https://github.com/DoperDodge/CatOSTV-Wii.git
 cd CatOSTV-Wii
@@ -135,6 +135,10 @@ cd CatOSTV-Wii
 ```
 
 The ISO is written to `out/`.
+
+Without Arch Linux, GitHub can build it for you. On the page of this repository, or of
+your fork, open **Actions → iso → Run workflow**. When the run has finished, the ISO is
+at the bottom of its page, for two weeks. You have to be signed in.
 
 ## Credits and licence
 

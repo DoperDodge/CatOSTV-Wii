@@ -1737,6 +1737,11 @@ impl ShellApp {
                     .find(|a| a.id == f)
             })
             .map(|a| a.name.clone())
+            // CatosTV's own players are apps without an entry.
+            .or_else(|| {
+                let player = catostv_core::playback::Source::from_window;
+                Some(player(self.foreground.as_deref()?)?.label().into())
+            })
             .or_else(|| self.foreground.clone())
             .unwrap_or_else(|| "App".into());
         // Offered as chosen, showing whether it is on right now.

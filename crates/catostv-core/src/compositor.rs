@@ -219,7 +219,7 @@ mod tests {
         // does not return it: a keyboard did nothing on Home until the first
         // app had been opened. So the last thing its own rule does is Focus.
         let rc = include_str!("../../../target-root/home/catostv/.config/labwc/rc.xml");
-        let start = rc.find("<windowRule identifier=\"catostv-*\"").unwrap();
+        let start = rc.find("<windowRule identifier=\"catostv-shell\"").unwrap();
         let rule = &rc[start..start + rc[start..].find("</windowRule>").unwrap()];
         let home = rule
             .find("<action name=\"SendToDesktop\" to=\"1\" follow=\"yes\" />")
@@ -231,6 +231,23 @@ mod tests {
                 .unwrap()
                 < start
         );
+    }
+
+    #[test]
+    fn only_its_own_window_is_on_catostvs_desktop() {
+        // Home leads to that desktop, so an app that sits on it cannot be
+        // left with Home, and disappears behind Quick settings. A film opened
+        // in Files did both: its window is called catostv-files-player, and
+        // the rule was for `catostv-*`.
+        let rc = include_str!("../../../target-root/home/catostv/.config/labwc/rc.xml");
+        let at_home: Vec<&str> = rc
+            .split("<windowRule ")
+            .skip(1)
+            .filter_map(|r| r.split_once("</windowRule>").map(|(rule, _)| rule))
+            .filter(|rule| rule.contains("<action name=\"SendToDesktop\" to=\"1\""))
+            .filter_map(|rule| rule.split('"').nth(1))
+            .collect();
+        assert_eq!(at_home, ["catostv-shell"]);
     }
 
     #[test]

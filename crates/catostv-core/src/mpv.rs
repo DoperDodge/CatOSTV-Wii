@@ -15,9 +15,9 @@
 //! * `--ytdl=no`: casted URLs are direct media; never hand hostile pages to
 //!   yt-dlp. mpv's default `--load-unsafe-playlists=no` stops network
 //!   playlists from pulling in local files.
-//! * The Wayland app-id deliberately does **not** start with `catostv-`: the
-//!   labwc rule `identifier="catostv-*"` would put the window on the CatosTV
-//!   desktop. With `tv.catostv.cast` the catch-all rule sends it to the App
+//! * The Wayland app-id must not be CatosTV's own, `catostv-shell`: labwc has a
+//!   rule that keeps that window on the CatosTV desktop. With
+//!   `tv.catostv.cast` the catch-all rule sends it to the App
 //!   desktop, maximized, and follows it there (unit-tested below).
 //! * The child runs in its own process group with stdin closed; output goes
 //!   to `~/.local/state/catostv/cast-mpv.log`.
@@ -794,15 +794,15 @@ mod tests {
 
     #[test]
     fn app_id_is_not_caught_by_the_shell_window_rule() {
-        // rc.xml sends `catostv-*` windows to the CatosTV desktop; the cast
+        // rc.xml keeps CatosTV's own window on the CatosTV desktop; the cast
         // window must land on the App desktop instead.
         let rc = std::fs::read_to_string(format!(
             "{}/../../target-root/home/catostv/.config/labwc/rc.xml",
             env!("CARGO_MANIFEST_DIR")
         ))
         .unwrap();
-        assert!(rc.contains("identifier=\"catostv-*\""));
-        assert!(!APP_ID.to_ascii_lowercase().starts_with("catostv-"));
+        assert!(rc.contains("<windowRule identifier=\"catostv-shell\""));
+        assert!(!APP_ID.eq_ignore_ascii_case("catostv-shell"));
     }
 
     #[test]

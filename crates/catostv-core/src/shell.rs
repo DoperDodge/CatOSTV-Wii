@@ -1146,6 +1146,8 @@ pub enum Target {
     SearchHit(usize),
     SettingsCat(usize),
     SettingsRow(usize),
+    /// A place on the slider of that row, 0 to 100 (see [`can_be_set`]).
+    SettingsLevel(usize, u8),
     /// Recents: card `i` (an index into the running apps) …
     RecentCard(usize),
     /// … its close (X) button …
@@ -1169,6 +1171,27 @@ pub enum Target {
     /// Home's media rows: tile `col` of row `row`.
     HomeMedia(usize, usize),
     NowPlaying(crate::playback::Source),
+}
+
+impl Target {
+    /// The thing it belongs to, wherever on it the pointer is.
+    pub fn whole(self) -> Self {
+        match self {
+            Self::SettingsLevel(i, _) => Self::SettingsRow(i),
+            t => t,
+        }
+    }
+}
+
+/// A click on the slider of this row sets it. (Others show how far
+/// something is.)
+pub fn can_be_set(row: &settings::Row) -> bool {
+    let level = match row.id {
+        RowId::Volume | RowId::PictureFit => true,
+        RowId::Wii(id) => id.is_level(),
+        _ => false,
+    };
+    level && !row.disabled && matches!(row.kind, RowKind::Slider(_))
 }
 
 /// Side effects requested by the state machine. The GUI performs them.
@@ -2415,6 +2438,12 @@ impl Shell {
         }
         if target == Target::Outside {
             self.handle(Action::Back, ctx)
+        } else if let Target::SettingsLevel(i, percent) = target {
+            self.settings_editing = None;
+            match self.settings_rows(ctx).get(i) {
+                Some(row) if can_be_set(row) => self.set_row(row.id, percent, ctx),
+                _ => vec![],
+            }
         } else if let Target::SettingsRow(i) = target
             && let Some(row) = self.settings_rows(ctx).get(i)
             && row.kind == RowKind::Choice
@@ -2593,7 +2622,7 @@ impl Shell {
                 self.settings_editing = None;
                 true
             }
-            Target::SettingsRow(i)
+            Target::SettingsRow(i) | Target::SettingsLevel(i, _)
                 if self.page == Page::Settings
                     && self
                         .settings_rows(ctx)
@@ -3156,6 +3185,30 @@ impl Shell {
             }),
             RowId::Wii(id) => Some(self.adjust_wii(id, delta, ctx)),
             _ => None,
+        }
+    }
+
+    /// A click on a slider: bring the row to this place (0 to 100).
+    fn set_row(&self, id: RowId, percent: u8, ctx: &ShellContext) -> Vec<Effect> {
+        let percent = percent.min(100);
+        match id {
+            RowId::Volume => match ctx.sys.volume {
+                Some(v) if v.percent != percent => {
+                    vec![Effect::VolumeStep(percent as i8 - v.percent as i8)]
+                }
+                _ => vec![],
+            },
+            RowId::PictureFit => {
+                let most = u32::from(display::MAX_SAFE_AREA_PCT);
+                let new = ((u32::from(percent) * most + 50) / 100) as u8;
+                if new == ctx.display.safe_area_pct {
+                    vec![]
+                } else {
+                    vec![Effect::SetSafeArea(new)]
+                }
+            }
+            RowId::Wii(id) => wii::set_level(id, percent, ctx),
+            _ => vec![],
         }
     }
 

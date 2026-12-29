@@ -2645,6 +2645,20 @@ fn draw_settings(c: &C, v: &ShellView) {
         }
         if y > top - row_h * 0.5 && y < top + visible as f32 * step - row_h * 0.5 {
             c.hit(rect, Target::SettingsRow(k));
+            if shell::can_be_set(row) {
+                // A click on the track brings it there. The ends reach a
+                // little further: nobody aims at the last pixel.
+                const STEPS: u8 = 20;
+                let (left, length) = widgets::slider_track(368.0, 836.0);
+                let one = length / f32::from(STEPS);
+                for n in 0..=STEPS {
+                    let from = left + (f32::from(n) - 0.5) * one;
+                    let from = if n == 0 { from - 12.0 } else { from };
+                    let more = if n == 0 || n == STEPS { 12.0 } else { 0.0 };
+                    let place = list.r(from, y, one + more, row_h);
+                    c.hit(place, Target::SettingsLevel(k, n * (100 / STEPS)));
+                }
+            }
         }
     }
     // Updates: the release notes as one box under the buttons.

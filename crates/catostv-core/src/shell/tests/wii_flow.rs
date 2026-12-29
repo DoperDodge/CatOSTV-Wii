@@ -158,6 +158,11 @@ fn has(s: &Shell, f: &Fixture, id: WiiRow) -> bool {
     rows.iter().any(|r| r.id == RowId::Wii(id))
 }
 
+fn at(s: &Shell, f: &Fixture, id: WiiRow) -> usize {
+    let rows = s.settings_rows(&f.ctx());
+    rows.iter().position(|r| r.id == RowId::Wii(id)).unwrap()
+}
+
 /// The remote's buttons, one after the other.
 fn tap(s: &mut Shell, f: &mut Fixture, buttons: &[Button]) -> Vec<Effect> {
     let mut rest = Vec::new();
@@ -695,13 +700,46 @@ fn pointer_settings() {
     let p = &f.sys.wii.config.pointer;
     assert!(p.invert_x && p.invert_y && p.motion && !p.feedback);
 
+    // A click on a slider sets it to that place; hovering only selects it.
+    let i = at(&s, &f, WiiRow::Speed);
+    assert!(can_be_set(&s.settings_rows(&f.ctx())[i]));
+    let e = s.pointer(Target::SettingsLevel(i, 85), false, &f.ctx());
+    assert!(e.is_empty());
+    assert_eq!(s.settings_row, i);
+    let e = s.pointer(Target::SettingsLevel(i, 85), true, &f.ctx());
+    apply(&mut f, e);
+    assert_eq!(f.sys.wii.config.pointer.sensitivity, 85);
+    assert_eq!((s.settings_row, s.settings_editing), (i, None));
+    let e = s.pointer(Target::SettingsLevel(i, 85), true, &f.ctx());
+    assert!(e.is_empty(), "nothing to save");
+    // The arrows go on from there.
+    ok_on(&mut s, &mut f, WiiRow::Speed);
+    go(&mut s, &mut f, &[Left, Ok]);
+    assert_eq!(f.sys.wii.config.pointer.sensitivity, 80);
+    for (id, get) in [
+        (
+            WiiRow::Smoothing,
+            (|c: &Config| c.pointer.smoothing) as fn(&Config) -> u8,
+        ),
+        (WiiRow::Jitter, |c| c.pointer.jitter),
+        (WiiRow::DeadZone, |c| c.pointer.dead_zone),
+        (WiiRow::Acceleration, |c| c.pointer.acceleration),
+    ] {
+        for to in [0, 100, 35] {
+            let e = s.pointer(Target::SettingsLevel(at(&s, &f, id), to), true, &f.ctx());
+            apply(&mut f, e);
+            assert_eq!(get(&f.sys.wii.config), to, "{id:?}");
+        }
+    }
+    // Other rows have no such places.
+    let i = at(&s, &f, WiiRow::InvertX);
+    assert!(!can_be_set(&s.settings_rows(&f.ctx())[i]));
+    let before = f.sys.wii.config.clone();
+    let e = s.pointer(Target::SettingsLevel(i, 50), true, &f.ctx());
+    assert!(e.is_empty());
+    assert_eq!(f.sys.wii.config, before);
+
     // The mouse (and the hand) steps a choice on.
-    let at = |s: &Shell, f: &Fixture, id| {
-        s.settings_rows(&f.ctx())
-            .iter()
-            .position(|r| r.id == RowId::Wii(id))
-            .unwrap()
-    };
     let i = at(&s, &f, WiiRow::Look);
     let e = s.pointer(Target::SettingsRow(i), true, &f.ctx());
     apply(&mut f, e);
@@ -720,6 +758,10 @@ fn pointer_settings() {
     ok_on(&mut s, &mut f, WiiRow::Enabled);
     assert!(!f.sys.wii.config.pointer.enabled);
     assert!(row(&s, &f, WiiRow::Speed).disabled);
+    assert!(!can_be_set(&row(&s, &f, WiiRow::Speed)));
+    let i = at(&s, &f, WiiRow::Speed);
+    let e = s.pointer(Target::SettingsLevel(i, 10), true, &f.ctx());
+    assert!(e.is_empty());
     assert!(!row(&s, &f, WiiRow::Enabled).disabled);
     // Reset asks first.
     ok_on(&mut s, &mut f, WiiRow::ResetPointer);

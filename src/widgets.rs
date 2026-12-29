@@ -742,6 +742,12 @@ pub fn level<H: Copy>(
     }
 }
 
+/// Where the track of a slider row lies in a row at `x` that is `w` wide: its
+/// left end and its length.
+pub fn slider_track(x: f32, w: f32) -> (f32, f32) {
+    (x + w - 218.0, 130.0)
+}
+
 /// A row in a vertical list (settings rows, Wi-Fi networks, disks...).
 pub struct ListRow<'a> {
     pub title: &'a str,
@@ -890,12 +896,13 @@ fn list_row_focus<H: Copy>(c: &Canvas<H>, rect: Rect, row: &ListRow, t: f32, own
         Some(RowKind::Toggle(on)) => toggle(c, row.title, rx - 44.0, cy - 13.0, on),
         Some(RowKind::Slider(v)) => {
             value_text(c, rx, theme::text2());
+            let (left, length) = slider_track(x, w);
             level(
                 c,
                 row.title,
-                rx - 200.0,
+                left,
                 cy - 3.0,
-                130.0,
+                length,
                 v as f32 / 100.0,
                 theme::accent(),
             );

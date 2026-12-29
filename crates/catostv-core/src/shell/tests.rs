@@ -1547,6 +1547,56 @@ fn quick_settings_volume_row() {
 }
 
 #[test]
+fn a_click_on_a_slider_sets_it() {
+    let click = |f: &Fixture, page: Category, id: RowId, percent: u8| {
+        let mut s = Shell::new();
+        open_settings(&mut s, f, page);
+        let rows = s.settings_rows(&f.ctx());
+        let i = rows.iter().position(|r| r.id == id).unwrap();
+        assert_eq!(s.settings_row, 0);
+        // Another one was being changed with the arrows.
+        s.settings_editing = Some((s.settings_cat, 0));
+        let effects = s.pointer(Target::SettingsLevel(i, percent), true, &f.ctx());
+        assert_eq!((s.settings_row, s.settings_editing), (i, None));
+        effects
+    };
+    let mut f = Fixture::new();
+    // From 40 %.
+    let volume = |f: &Fixture, percent| click(f, Category::Sound, RowId::Volume, percent);
+    assert_eq!(volume(&f, 65), [Effect::VolumeStep(25)]);
+    assert_eq!(volume(&f, 0), [Effect::VolumeStep(-40)]);
+    assert_eq!(volume(&f, 100), [Effect::VolumeStep(60)]);
+    assert_eq!(volume(&f, 40), []);
+    f.sys.volume = None;
+    assert_eq!(volume(&f, 65), []);
+    // The picture shrinks by up to 10 %.
+    let fit = |f: &Fixture, percent| click(f, Category::Display, RowId::PictureFit, percent);
+    assert_eq!(fit(&f, 30), [Effect::SetSafeArea(3)]);
+    assert_eq!(fit(&f, 95), [Effect::SetSafeArea(10)]);
+    assert_eq!(fit(&f, 0), []);
+    // The bar of a setup that is running only shows something.
+    f.sys.appliance = true;
+    f.sys.android.installed = true;
+    f.sys.android_setup = Some(crate::android::SetupState {
+        step: 2,
+        total: 6,
+        ..Default::default()
+    });
+    let mut s = Shell::new();
+    open_settings(&mut s, &f, Category::Android);
+    let rows = s.settings_rows(&f.ctx());
+    let i = rows.iter().position(|r| r.id == RowId::AndroidState);
+    let i = i.unwrap();
+    assert!(matches!(rows[i].kind, RowKind::Slider(_)));
+    assert!(!can_be_set(&rows[i]));
+    let e = s.pointer(Target::SettingsLevel(i, 90), true, &f.ctx());
+    assert_eq!(e, []);
+    // Along the bar the hand stays on the same thing.
+    assert_eq!(Target::SettingsLevel(i, 90).whole(), Target::SettingsRow(i));
+    assert_eq!(Target::SettingsRow(i).whole(), Target::SettingsRow(i));
+}
+
+#[test]
 fn recents_resume_close_and_close_all() {
     let mut f = Fixture::new();
     f.apps[1].running = true;

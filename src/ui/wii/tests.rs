@@ -8,6 +8,7 @@ use crate::i18n::trial;
 use crate::images::Images;
 use crate::ui::preview::Stage;
 use crate::ui::shell::{self as screen, ShellView};
+use crate::widgets;
 use catostv_core::apps::{AppEntry, AppSource};
 use catostv_core::bluetooth::{BluetoothStatus, Device, DeviceInfo};
 use catostv_core::display::DisplayPrefs;
@@ -700,6 +701,43 @@ fn the_picture_does_what_the_remote_is_asked_to() {
     w.remote().lights = false;
     let w = w.choose(WiiChoice::Rumble).choose(WiiChoice::Lights);
     assert_eq!(look(&mut stage, &w, 0.1), rests);
+}
+
+/// A click on the bar of a slider brings it to that place.
+#[test]
+fn a_slider_is_set_where_it_is_clicked() {
+    let mut stage = Stage::new();
+    let mut w = World::connected().open().ok_on(WiiRow::Pointer);
+    let k = w.at(WiiRow::Speed);
+    let (left, length) = widgets::slider_track(368.0, 836.0);
+    let mut place = |w: &World, share: f32| {
+        let y = 120.0 + 70.0 * k as f32 + 30.0;
+        let mut at = eframe::egui::Pos2::ZERO;
+        let hits = stage.play(0.5, |c, now| {
+            at = c.r(left + length * share, y, 0.0, 0.0).min;
+            w.view(now, |v| screen::draw(c, v));
+        });
+        screen::hit_test(&hits, at)
+    };
+    // A little beside its ends counts as well.
+    for (share, percent) in [
+        (-0.08, 0),
+        (0.0, 0),
+        (0.24, 25),
+        (0.5, 50),
+        (0.98, 100),
+        (1.08, 100),
+    ] {
+        let want = Target::SettingsLevel(k, percent);
+        assert_eq!(place(&w, share), Some(want), "{share}");
+    }
+    let row = Some(Target::SettingsRow(k));
+    for beside in [-0.2, 1.2] {
+        assert_eq!(place(&w, beside), row, "{beside}");
+    }
+    // Nor does one do anything that can't be set now.
+    w.sys.wii.config.pointer.enabled = false;
+    assert_eq!(place(&w, 0.5), row);
 }
 
 #[test]

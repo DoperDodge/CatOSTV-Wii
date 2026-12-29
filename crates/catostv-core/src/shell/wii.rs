@@ -371,6 +371,11 @@ pub enum WiiRow {
 }
 
 impl WiiRow {
+    /// Its slider goes from 0 to 100.
+    pub(super) fn is_level(self) -> bool {
+        level(&mut PointerSettings::default(), self).is_some()
+    }
+
     pub fn icon(self) -> Option<&'static str> {
         Some(match self {
             Self::Open | Self::Remote(_) | Self::Profile(_) | Self::Use => "remote",
@@ -397,6 +402,27 @@ impl WiiRow {
             Self::Heading(_) => return None,
         })
     }
+}
+
+/// What the slider of a row sets.
+fn level(p: &mut PointerSettings, id: WiiRow) -> Option<&mut u8> {
+    Some(match id {
+        WiiRow::Speed => &mut p.sensitivity,
+        WiiRow::Smoothing => &mut p.smoothing,
+        WiiRow::Jitter => &mut p.jitter,
+        WiiRow::DeadZone => &mut p.dead_zone,
+        WiiRow::Acceleration => &mut p.acceleration,
+        _ => return None,
+    })
+}
+
+/// A click on a slider.
+pub(super) fn set_level(id: WiiRow, percent: u8, ctx: &ShellContext) -> Vec<Effect> {
+    change(ctx, |c| {
+        if let Some(n) = level(&mut c.pointer, id) {
+            *n = percent;
+        }
+    })
 }
 
 /// The rows of a page, in the interface language.
@@ -1430,20 +1456,18 @@ impl Shell {
     /// Left/Right on a row that is being changed.
     pub(super) fn adjust_wii(&self, id: WiiRow, delta: i32, ctx: &ShellContext) -> Vec<Effect> {
         let d = delta.signum();
-        let step = |n: &mut u8| *n = (i32::from(*n) + d * AMOUNT_STEP).clamp(0, 100) as u8;
         let here = match self.wii_page() {
             Some(WiiPage::Profile(id)) => id.as_str(),
             _ => "",
         };
         change(ctx, |c| {
             let p = &mut c.pointer;
+            if let Some(n) = level(p, id) {
+                *n = (i32::from(*n) + d * AMOUNT_STEP).clamp(0, 100) as u8;
+                return;
+            }
             match id {
                 WiiRow::OffAfter => c.off_after = next(&OFF_AFTER, &c.off_after, d),
-                WiiRow::Speed => step(&mut p.sensitivity),
-                WiiRow::Smoothing => step(&mut p.smoothing),
-                WiiRow::Jitter => step(&mut p.jitter),
-                WiiRow::DeadZone => step(&mut p.dead_zone),
-                WiiRow::Acceleration => step(&mut p.acceleration),
                 WiiRow::Look => p.look = p.look.cycle(d),
                 WiiRow::Bar => {
                     p.bar = p.bar.other();

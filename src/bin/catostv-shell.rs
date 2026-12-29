@@ -5725,7 +5725,7 @@ impl eframe::App for ShellApp {
             let now = Instant::now();
             if let Some(pos) = p.moved_to {
                 self.pointer_at = Some(pos);
-                let over = view::hit_test(&self.hits, pos);
+                let over = view::hit_test(&self.hits, pos).map(Target::whole);
                 let settled = ctx.input(|i| i.time) > 1.5;
                 if let Some(t) = self.hover.moved(pos, over, settled) {
                     if self.shell.turns_page(t) {

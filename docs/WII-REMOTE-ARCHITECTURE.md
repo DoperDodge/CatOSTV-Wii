@@ -197,6 +197,11 @@ was seen within the last minute and the D-pad was not used since. That is decide
 the app comes to the front, and once more when the bar comes into view, so that the
 arrows don't change their meaning in the middle of an app.
 
+The same goes for a profile that shows the hand in apps. In *Pointer and mouse* the
+D-pad scrolls up and down; without a bar it moves the pointer all four ways, and holding
+B scrolls. In Android, which is made for arrows, it does so only in a profile without
+them.
+
 **The settings page** says "IR signal detected" or "No IR signal detected", never
 "sensor bar connected": the bar is nothing but two lights.
 

@@ -239,7 +239,7 @@ a tab or category also opens when the hand rests on it. In an app it only appear
 when you want it, so that it never lies on a film: switch **Mouse** on in Quick
 settings while the app is open (and off again there), or give the app the
 profile *Pointer and mouse*. Without a sensor bar the D-pad moves the pointer, as
-on every other remote, and B switches *Mouse* off.
+on every other remote: A shows it, and B switches *Mouse* off.
 
 Android apps have no *Mouse* switch, so there it takes the profile, and you see
 Android's own arrow instead of the hand.

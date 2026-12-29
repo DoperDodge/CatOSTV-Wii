@@ -847,18 +847,12 @@ impl Engine {
             Holding::Mouse(button)
         };
         let steering = self.steering();
+        if let Some(d) = self.arrow(a).filter(|_| steering) {
+            let (dx, dy) = self.steer.press(d, now);
+            self.steer_by(dx, dy);
+            return Holding::Steer(d);
+        }
         match a {
-            Action::Up | Action::Down | Action::Left | Action::Right if steering => {
-                let d = match a {
-                    Action::Up => Dir::Up,
-                    Action::Down => Dir::Down,
-                    Action::Left => Dir::Left,
-                    _ => Dir::Right,
-                };
-                let (dx, dy) = self.steer.press(d, now);
-                self.steer_by(dx, dy);
-                Holding::Steer(d)
-            }
             Action::Select
             | Action::Options
             | Action::Click
@@ -1196,9 +1190,30 @@ impl Engine {
     }
 
     /// In mouse mode, with a remote that doesn't point at a sensor bar, the
-    /// arrows move the pointer, like those of every other remote.
+    /// arrows move the pointer, like those of every other remote. Android is
+    /// made for arrows: there only if the profile has none anyway.
     fn steering(&self) -> bool {
-        self.screen.front == Front::App && self.hand_allowed() && !self.points()
+        let here = match self.screen.front {
+            Front::Shell => false,
+            Front::App => true,
+            Front::Android => !(self.profile.has(&Action::Up) && self.profile.has(&Action::Down)),
+        };
+        here && self.hand_allowed() && !self.points()
+    }
+
+    /// Where this moves the pointer then. With a D-pad that scrolls up and
+    /// down ("Pointer and mouse") it would only get to the sides, so that
+    /// counts too: B and the D-pad together still scroll.
+    fn arrow(&self, a: &Action) -> Option<Dir> {
+        Some(match a {
+            Action::Up => Dir::Up,
+            Action::Down => Dir::Down,
+            Action::Left => Dir::Left,
+            Action::Right => Dir::Right,
+            Action::ScrollUp if !self.profile.has(&Action::Up) => Dir::Up,
+            Action::ScrollDown if !self.profile.has(&Action::Down) => Dir::Down,
+            _ => return None,
+        })
     }
 
     /// Mouse mode's own steps are in pixels of a 1080p screen.
@@ -2092,6 +2107,64 @@ mod tests {
         assert_eq!(rig.all(), vec![Out::Move { x: 0.5, y: 0.5 }]);
         rig.tap(Button::A);
         assert_eq!(rig.did(), click(MouseButton::Left));
+    }
+
+    #[test]
+    fn pointer_and_mouse_is_complete_without_a_sensor_bar() {
+        for screen in [in_app("firefox", false), on_android()] {
+            let about = format!("{:?}", screen.front);
+            let mut rig = Rig::new(with_profile(Builtin::Pointer), screen);
+            rig.room.off = true;
+            rig.run(0.5);
+            assert_eq!(rig.all(), vec![]);
+            rig.tap(Button::A);
+            assert_eq!(rig.all(), vec![Out::Move { x: 0.5, y: 0.5 }], "{about}");
+            // All of the D-pad moves it: with half of it scrolling there
+            // would be no way up.
+            the_d_pad_moves_the_pointer(&mut rig, &about);
+            rig.all();
+            rig.tap(Button::A);
+            assert_eq!(rig.did(), click(MouseButton::Left));
+            rig.tap(Button::Two);
+            assert_eq!(rig.did(), click(MouseButton::Right));
+            // The page is scrolled with B, like by hand.
+            rig.down(Button::B);
+            rig.down(Button::Up);
+            rig.run(0.5);
+            rig.up(Button::Up);
+            rig.up(Button::B);
+            let did = rig.did();
+            assert!(
+                (did.iter()).any(|o| matches!(o, Out::Drag { dy, .. } if *dy < 0.0)),
+                "{did:?}"
+            );
+            assert_eq!(did.last(), Some(&Out::DragEnd));
+            assert_eq!(still_down(&did), Vec::<String>::new());
+            // With a bar in view the D-pad scrolls.
+            rig.room.off = false;
+            rig.point(0.5, 0.5);
+            rig.all();
+            rig.tap(Button::Up);
+            assert_eq!(rig.did(), vec![Out::Wheel(1)]);
+        }
+    }
+
+    /// Android's own screens are made for a D-pad: it is only taken for the
+    /// pointer where the profile leaves no other use for it.
+    #[test]
+    fn a_d_pad_that_navigates_does_so_on_android() {
+        let mut c = Config::default();
+        c.get_mut("standard").unwrap().hand = Hand::Always;
+        let mut rig = Rig::new(c, on_android());
+        rig.room.off = true;
+        rig.run(0.5);
+        rig.tap(Button::Up);
+        rig.tap(Button::B);
+        rig.tap(Button::A);
+        let did = rig.did();
+        assert_eq!(did[..2], key(KEY_UP));
+        assert_eq!(did.len(), 6);
+        assert!(did.iter().all(|o| matches!(o, Out::Key { .. })), "{did:?}");
     }
 
     #[test]

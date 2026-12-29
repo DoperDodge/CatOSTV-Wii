@@ -1007,7 +1007,8 @@ impl Fin {
                 series,
             }) => {
                 if row == 0 && col < seasons.items().len() {
-                    // Focus only; the click's OK loads the season.
+                    // Focus only; the click's OK loads the season, or
+                    // `load_focused` where the pointer stays on it.
                     let _ = series;
                     *in_episodes = false;
                     if *season != col {
@@ -1047,6 +1048,26 @@ impl Fin {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Focusing (row, col) replaces the episodes shown: it is another season.
+    pub fn is_other_season(&self, row: usize, col: usize) -> bool {
+        matches!(self.screen(), Some(Screen::Series { season, .. }) if row == 0 && *season != col)
+    }
+
+    /// The pointer focused another season: its episodes, as with the keys.
+    pub fn load_focused(&mut self) -> Vec<FinEffect> {
+        match self.stack.last_mut() {
+            Some(Screen::Series {
+                series,
+                seasons,
+                season,
+                episodes: episodes @ Scan::Idle,
+                index,
+                ..
+            }) => load_season(series, seasons, *season, episodes, index),
+            _ => vec![],
         }
     }
 

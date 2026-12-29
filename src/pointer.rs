@@ -14,6 +14,9 @@ const HIDE_AFTER: Duration = Duration::from_secs(3);
 const POINTS_PER_STEP: f32 = 60.0;
 /// A pointer that moved less than this rests.
 const RESTS: f32 = 2.0;
+/// How long the pointer has to stay on a tab before its page opens. It is
+/// there for less when it only passes over it.
+const STAYS: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Frame {
@@ -40,6 +43,8 @@ pub struct Hover<T> {
     /// pointer that creeps onto a button would never pick it.
     from: Option<Pos2>,
     over: Option<T>,
+    /// When it will have stayed on `over` for long enough (see `wait`).
+    due: Option<Instant>,
 }
 
 impl<T> Default for Hover<T> {
@@ -47,6 +52,7 @@ impl<T> Default for Hover<T> {
         Self {
             from: None,
             over: None,
+            due: None,
         }
     }
 }
@@ -68,12 +74,37 @@ impl<T: Copy + PartialEq> Hover<T> {
             return None;
         }
         self.over = over;
+        self.due = None;
         over
+    }
+
+    /// Pick what the pointer just came onto only if it stays there: a tab
+    /// would open its page, and the pointer may be on its way elsewhere.
+    pub fn wait(&mut self, now: Instant) {
+        self.due = Some(now + STAYS);
+    }
+
+    /// When to ask `stayed` again.
+    pub fn due(&self) -> Option<Instant> {
+        self.due
+    }
+
+    /// What the pointer has stayed on since `wait`, once.
+    pub fn stayed(&mut self, now: Instant) -> Option<T> {
+        self.due.take_if(|due| *due <= now)?;
+        self.over
+    }
+
+    /// A key or a click came first: what the pointer rests on is not picked
+    /// any more.
+    pub fn forget(&mut self) {
+        self.due = None;
     }
 
     /// The pointer went away: whatever it comes onto next is new.
     pub fn left(&mut self) {
         self.over = None;
+        self.due = None;
     }
 }
 
@@ -185,6 +216,61 @@ mod tests {
             })
             .collect();
         assert_eq!(picked, [6]);
+    }
+
+    #[test]
+    fn a_pointer_that_passes_over_a_tab_does_not_open_it() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut h = Hover::default();
+        h.moved(pos2(0.0, 0.0), None, true);
+        // Over one tab onto the next, and on.
+        assert_eq!(h.moved(pos2(10.0, 0.0), Some('a'), true), Some('a'));
+        h.wait(at(0));
+        assert_eq!(h.stayed(at(120)), None);
+        assert_eq!(h.moved(pos2(20.0, 0.0), Some('b'), true), Some('b'));
+        h.wait(at(120));
+        assert_eq!(h.stayed(at(300)), None, "neither the first nor the second");
+        // A button is picked at once and doesn't wait.
+        assert_eq!(h.moved(pos2(30.0, 0.0), Some('c'), true), Some('c'));
+        assert_eq!(h.stayed(at(900)), None);
+        assert_eq!(h.due(), None);
+    }
+
+    #[test]
+    fn a_pointer_that_stays_on_a_tab_opens_it() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut h = Hover::default();
+        h.moved(pos2(0.0, 0.0), None, true);
+        h.moved(pos2(10.0, 0.0), Some('a'), true);
+        h.wait(at(0));
+        // Moving on the tab is staying, too.
+        assert_eq!(h.moved(pos2(15.0, 0.0), Some('a'), true), None);
+        let due = h.due().unwrap();
+        assert_eq!(h.stayed(due - Duration::from_millis(1)), None);
+        assert_eq!(h.stayed(due), Some('a'));
+        assert_eq!(h.stayed(at(5000)), None, "only once");
+        assert_eq!(h.due(), None);
+    }
+
+    #[test]
+    fn a_key_or_a_click_comes_before_a_pointer_that_waits() {
+        let start = Instant::now();
+        let mut h = Hover::default();
+        h.moved(pos2(0.0, 0.0), None, true);
+        h.moved(pos2(10.0, 0.0), Some('a'), true);
+        h.wait(start);
+        h.forget();
+        assert_eq!(h.stayed(start + Duration::from_secs(5)), None);
+        // Nor is it picked again as long as it is there.
+        assert_eq!(h.moved(pos2(15.0, 0.0), Some('a'), true), None);
+        // The hand went away in between.
+        h.moved(pos2(20.0, 0.0), Some('b'), true);
+        h.wait(start);
+        h.left();
+        assert_eq!(h.due(), None);
+        assert_eq!(h.stayed(start + Duration::from_secs(5)), None);
     }
 
     #[test]

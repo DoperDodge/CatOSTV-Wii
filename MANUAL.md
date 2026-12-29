@@ -232,7 +232,8 @@ it to the game, hold it for a moment.
 
 ### The hand in apps
 
-In CatosTV the hand is always there when you point. In an app it only appears
+In CatosTV the hand is always there when you point: A presses what it is on, and
+a tab or category also opens when the hand rests on it. In an app it only appears
 when you want it, so that it never lies on a film: switch **Mouse** on in Quick
 settings while the app is open (B switches it off again), or give the app the
 profile *Pointer and mouse*. Android apps have no *Mouse* switch, so there it

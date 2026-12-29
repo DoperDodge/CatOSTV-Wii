@@ -1427,6 +1427,104 @@ fn pointer_hover_focuses_and_click_activates() {
     assert_eq!(s.search_osk.text(), "q");
 }
 
+/// The pointer passes over tabs and categories on the way to other things.
+#[test]
+fn what_turns_the_page_is_known_beforehand() {
+    let f = Fixture::new();
+    let mut s = Shell::new();
+    // Home is open. The Control Center only opens with a click.
+    let tabs: Vec<bool> = (0..TOP_ITEMS.len())
+        .map(|i| s.turns_page(Target::Top(i)))
+        .collect();
+    assert_eq!(tabs, [false, true, true, true, true, false]);
+    assert!(!s.turns_page(Target::Top(99)));
+    assert!(!s.turns_page(Target::Rail(1)));
+
+    s.pointer(Target::Top(3), true, &f.ctx());
+    assert_eq!(s.page, Page::Store);
+    assert!(!s.turns_page(Target::StoreCat(0)));
+    assert!(s.turns_page(Target::StoreCat(2)));
+    s.pointer(Target::StoreCat(2), false, &f.ctx());
+    assert!(!s.turns_page(Target::StoreCat(2)));
+    assert!(!s.turns_page(Target::StoreItem(1)));
+
+    open_settings(&mut s, &f, Category::Display);
+    assert!(!s.turns_page(Target::SettingsCat(cat_index(Category::Display))));
+    assert!(s.turns_page(Target::SettingsCat(cat_index(Category::Sound))));
+    assert!(!s.turns_page(Target::SettingsRow(1)));
+}
+
+fn place(name: &str) -> crate::files::Entry {
+    crate::files::Entry {
+        name: name.into(),
+        path: format!("/{name}"),
+        kind: crate::files::Kind::Folder,
+        size: 0,
+    }
+}
+
+#[test]
+fn a_place_under_the_pointer_shows_its_files() {
+    let f = Fixture::new();
+    let mut s = Shell::new();
+    let (files, _) = crate::files::Files::open(vec![place("Home"), place("USB")]);
+    s.files = Some(files);
+    assert!(!s.turns_page(Target::FilesPlace(0)));
+    assert!(s.turns_page(Target::FilesPlace(1)));
+    let list = Effect::Files(crate::files::FilesEffect::List("/USB".into()));
+    assert_eq!(
+        s.pointer(Target::FilesPlace(1), false, &f.ctx()),
+        vec![list.clone()],
+        "asked for at once, not with the next key"
+    );
+    assert!(s.pointer(Target::FilesPlace(1), false, &f.ctx()).is_empty());
+    // A click on another one asks once as well.
+    s.pointer(Target::FilesPlace(0), false, &f.ctx());
+    let clicked = s.pointer(Target::FilesPlace(1), true, &f.ctx());
+    assert_eq!(clicked.iter().filter(|e| **e == list).count(), 1);
+}
+
+#[test]
+fn a_season_under_the_pointer_shows_its_episodes() {
+    use crate::fin::{Fin, FinEffect};
+    let item = |id: &str, kind: &str| crate::jellyfin::Item {
+        id: id.into(),
+        kind_raw: kind.into(),
+        name: id.into(),
+        ..Default::default()
+    };
+    let f = Fixture::new();
+    let mut s = Shell::new();
+    let (mut fin, _) = Fin::open(&crate::jellyfin::Accounts::default());
+    fin.open_series(item("show", "Series"));
+    fin.on_seasons(
+        "show",
+        Result::Ok(vec![item("s1", "Season"), item("s2", "Season")]),
+    );
+    let episodes = vec![item("e1", "Episode"), item("e2", "Episode")];
+    fin.on_episodes("s1", Result::Ok(episodes));
+    s.fin = Some(fin);
+    let load = |id: &str| {
+        vec![Effect::Fin(FinEffect::LoadEpisodes {
+            series: "show".into(),
+            season: id.into(),
+        })]
+    };
+    assert!(!s.turns_page(Target::Fin(0, 0)));
+    assert!(!s.turns_page(Target::Fin(1, 1)), "an episode");
+    assert!(s.turns_page(Target::Fin(0, 1)));
+    assert_eq!(s.pointer(Target::Fin(0, 1), false, &f.ctx()), load("s2"));
+    // Once, and a click on another season asks once as well.
+    assert!(s.pointer(Target::Fin(0, 1), false, &f.ctx()).is_empty());
+    assert_eq!(s.pointer(Target::Fin(0, 0), true, &f.ctx()), load("s1"));
+    // Back on the season that is shown: its episodes stay.
+    if let Some(fin) = s.fin.as_mut() {
+        fin.on_episodes("s1", Result::Ok(vec![item("e1", "Episode")]));
+    }
+    assert!(s.pointer(Target::Fin(1, 0), false, &f.ctx()).is_empty());
+    assert!(s.pointer(Target::Fin(0, 0), false, &f.ctx()).is_empty());
+}
+
 #[test]
 fn escape_gesture_maps_to_leave_app() {
     let mut s = Shell::new();

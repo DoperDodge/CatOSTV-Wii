@@ -4370,6 +4370,7 @@ impl ShellApp {
             }
             Msg::Ipc(cmd, _) => {
                 self.mapper.reset();
+                self.hover.forget();
                 // Home, the power key and the like have already taken the
                 // window back to the CatosTV desktop (rc.xml).
                 self.over_app = None;
@@ -5701,6 +5702,11 @@ impl eframe::App for ShellApp {
                 media: &media,
             };
             let nav = std::mem::take(&mut self.pending_nav);
+            let pressed = !actions.is_empty()
+                || !nav.is_empty()
+                || p.click.is_some()
+                || p.back
+                || p.wheel != 0;
             for action in actions.into_iter().chain(nav) {
                 effects.extend(self.shell.handle(action, &sctx));
             }
@@ -5709,19 +5715,34 @@ impl eframe::App for ShellApp {
             // the pointer over a list made it scroll by itself.
             // Hit rects are from the previous frame.
             // The pointer moving onto something focuses it (a tab shows its
-            // page), as in the rest of CatosTV a click is OK on it.
+            // page once the pointer stays), as in the rest of CatosTV a click
+            // is OK on it.
+            let now = Instant::now();
             if let Some(pos) = p.moved_to {
                 self.pointer_at = Some(pos);
                 let over = view::hit_test(&self.hits, pos);
                 let settled = ctx.input(|i| i.time) > 1.5;
                 if let Some(t) = self.hover.moved(pos, over, settled) {
-                    effects.extend(self.shell.pointer(t, false, &sctx));
+                    if self.shell.turns_page(t) {
+                        self.hover.wait(now);
+                    } else {
+                        effects.extend(self.shell.pointer(t, false, &sctx));
+                    }
                     // The remote ticks when the hand comes onto a button
                     // (the service knows whether it should).
                     if self.hand.is_here() && self.is_button(t) {
                         let _ = Control::Hover.send();
                     }
                 }
+            }
+            if let Some(t) = self.hover.stayed(now) {
+                effects.extend(self.shell.pointer(t, false, &sctx));
+            }
+            if pressed {
+                self.hover.forget();
+            }
+            if let Some(due) = self.hover.due() {
+                ctx.request_repaint_after(due.saturating_duration_since(now));
             }
             if let Some(pos) = p.click
                 && let Some(t) = view::hit_test(&self.hits, pos)

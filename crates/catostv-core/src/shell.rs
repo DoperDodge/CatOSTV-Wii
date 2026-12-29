@@ -1450,7 +1450,7 @@ pub struct Shell {
     pub files: Option<crate::files::Files>,
     /// Catfyn results for the Search page: (query, results).
     pub search_media: (String, Vec<crate::jellyfin::Item>),
-    /// Listings asked for by pointer moves (drained by `handle`).
+    /// Listings asked for by pointer moves (a click leaves them to `handle`).
     files_pending: Vec<crate::files::FilesEffect>,
     /// Home: focus is in the media rows under the apps: (row, column).
     pub home_media: Option<(usize, usize)>,
@@ -2364,6 +2364,26 @@ impl Shell {
         vec![]
     }
 
+    /// Focusing `target` shows something else at once: a tab its page, a
+    /// category, a place or a season what is in it. The pointer also passes
+    /// over these on the way to other things, so it has to stay there first.
+    pub fn turns_page(&self, target: Target) -> bool {
+        match target {
+            Target::Top(i) => {
+                let page = TOP_ITEMS.get(i).and_then(|t| t.page());
+                page.is_some_and(|p| p != self.page)
+            }
+            Target::StoreCat(i) => i != self.store_cat,
+            Target::SettingsCat(i) => i != self.settings_cat,
+            Target::FilesPlace(i) => self.files.as_ref().is_some_and(|f| f.place != i),
+            Target::Fin(row, col) => self
+                .fin
+                .as_ref()
+                .is_some_and(|f| f.is_other_season(row, col)),
+            _ => false,
+        }
+    }
+
     /// Pointer hover (`click == false`) or click on a registered target.
     pub fn pointer(&mut self, target: Target, click: bool, ctx: &ShellContext) -> Vec<Effect> {
         self.clamp(ctx);
@@ -2371,9 +2391,18 @@ impl Shell {
         if !click && matches!(target, Target::SettingsCat(_)) && !self.wii_pages.is_empty() {
             return vec![];
         }
-        let focused = self.focus_target(target, ctx);
-        if !click || !focused {
+        if !self.focus_target(target, ctx) {
             return vec![];
+        }
+        if !click {
+            // What a place or a season holds (a click's OK asks for it).
+            let files = std::mem::take(&mut self.files_pending);
+            let episodes = self.fin.as_mut().map(|f| f.load_focused());
+            return files
+                .into_iter()
+                .map(Effect::Files)
+                .chain(episodes.into_iter().flatten().map(Effect::Fin))
+                .collect();
         }
         if target == Target::Outside {
             self.handle(Action::Back, ctx)
@@ -2479,7 +2508,7 @@ impl Shell {
             _ if overlay_open => false,
             Target::Top(i) if i < TOP_ITEMS.len() && self.page != Page::Settings => {
                 // A tab shows its page as soon as the pointer rests on it
-                // the Control Center pill waits for the click.
+                // (`turns_page`); the Control Center pill waits for the click.
                 if let Some(p) = TOP_ITEMS[i].page()
                     && p != self.page
                 {

@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# CatosTV: the names programs know the Wii hand's pictures by.
+#
+# The cursor theme comes with three pictures (assets/wii-hand/draw.py); every
+# other name is a link to one of them. The links are made here because neither
+# the repository nor an update package carries any. Shapes that are not named
+# here come from the theme it inherits (index.theme).
+#
+# Run by post-install and scripts/deploy.sh; any number of times.
+set -euo pipefail
+cd "${1:-/usr/share/icons/CatosTV-Wii/cursors}"
+
+names() {
+  local picture="$1" name
+  shift
+  [[ -f "$picture" && ! -L "$picture" ]] || { echo "wii-cursors: no $picture" >&2; exit 1; }
+  for name in "$@"; do ln -sfn "$picture" "$name"; done
+}
+
+# The pointing hand: over nothing, over text and over what can be pressed. It
+# stays while a page loads.
+names default left_ptr arrow top_left_arrow pointer hand hand1 hand2 pointing_hand \
+  text xterm ibeam vertical-text context-menu progress left_ptr_watch half-busy
+# The open hand: something that can be moved.
+names grab openhand all-scroll fleur
+# The closed one: it is being moved.
+names grabbing closedhand move dnd-move

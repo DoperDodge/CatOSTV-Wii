@@ -153,6 +153,7 @@ if [ "$OVERLAY" = 1 ]; then
   fi
   sudo systemctl daemon-reload
   command -v dconf >/dev/null && sudo dconf update || true
+  sudo /usr/local/lib/catostv/wii-cursors || true
   sudo udevadm control --reload || true
   # Virtual keyboard for the remotes (70-catostv-uinput.rules).
   sudo modprobe uinput 2>/dev/null || true

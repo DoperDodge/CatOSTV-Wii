@@ -11,6 +11,8 @@ set -uo pipefail
 systemctl enable catostv-android-watch.service catostv-debug-boot.service 2>/dev/null || true
 # GTK / libadwaita TV defaults (/etc/dconf/db/local.d).
 dconf update 2>/dev/null || true
+# The names of the Wii hand's cursors (/usr/share/icons/CatosTV-Wii).
+/usr/local/lib/catostv/wii-cursors || true
 # Remote OK and Settings buttons (/etc/udev/hwdb.d/70-catostv-remotes.hwdb).
 systemd-hwdb update 2>/dev/null || true
 # Kernel parameters this version wants on the boot entry of a TV installed

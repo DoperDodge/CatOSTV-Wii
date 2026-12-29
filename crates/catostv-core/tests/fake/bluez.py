@@ -105,8 +105,9 @@ def discovery():
     """What the search turns up."""
     later(50, add, SPEAKER, Name="Speaker", RSSI=-40)
     if SCENARIO == "known":
-        # Paired long ago, and now in pairing mode.
-        later(100, change, REMOTE, RSSI=-50)
+        # Paired long ago, and now in pairing mode. Once forgotten, only the
+        # next search finds it.
+        later(100, again, REMOTE, Class=0x002504, RSSI=-50)
     elif SCENARIO == "in-use":
         later(100, change, REMOTE, RSSI=-50)
     elif SCENARIO == "named":
@@ -154,9 +155,6 @@ def on_adapter(_c, _s, _p, _i, method, params, inv):
             "InterfacesRemoved",
             GLib.Variant("(oas)", (args[0], ["org.bluez.Device1"])),
         )
-        # The search is still running and finds it again.
-        if args[0] == REMOTE:
-            later(100, add, args[0], Class=0x002504, RSSI=-50)
 
 
 NAMES = {REMOTE: "Nintendo RVL-CNT-01-TR" if SCENARIO == "plus" else "Nintendo RVL-CNT-01", JOYSTICK: "Joystick"}

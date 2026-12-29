@@ -147,9 +147,11 @@ class Finder:
             return
         elif known:
             # It is in pairing mode although this TV knows it: it was used
-            # elsewhere, and the old pairing is void. Forget that one; the
-            # running search finds the remote again as a new device.
+            # elsewhere, and the old pairing is void. Forget that one, and
+            # find the remote as a new device. A search tells of each device
+            # once, so that takes a new one.
             self.forget(path)
+            self.search_again()
             return
         self.found = path
         self.loop.quit()

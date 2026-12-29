@@ -168,14 +168,15 @@ fn wii_pair_finds_pairs_and_connects() {
         named.swap(2, 3);
         connected("named", named);
         // An old pairing is void once the remote is in pairing mode again.
+        // The search that is under way does not find it a second time.
+        let again = ["StopDiscovery", "StartDiscovery"];
         let forget = format!("RemoveDevice /org/bluez/hci0/{DEVICE}");
-        connected("known", calls(&[&forget], 1, 1));
+        connected("known", calls(&[&[&*forget], &again[..]].concat(), 1, 1));
         // Another joystick in pairing mode: never trusted, not kept, not
         // asked again, and no reason to stop looking.
         const JOYSTICK: &str = "dev_66_55_44_33_22_11";
         let pair = format!("Pair {JOYSTICK}");
         let forget = format!("RemoveDevice /org/bluez/hci0/{JOYSTICK}");
-        let again = ["StopDiscovery", "StartDiscovery"];
         let once = [&[&*pair, &*forget], &again[..]].concat();
         connected("joystick-refuses", calls(&once, 1, 1));
         // (That one shows up a round later still.)

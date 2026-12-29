@@ -13,6 +13,7 @@
 //! | [`bindings`] | Presses, long presses and chords → actions |
 //! | [`profile`]  | Named sets of bindings, conflicts, the way Home |
 //! | [`config`]   | `wiimote.conf`: settings and profiles on disk |
+//! | [`pointer`]  | Infrared dots (or motion, or a stick) → the hand |
 //!
 //! See `docs/WII-REMOTE-ARCHITECTURE.md` for how it fits together.
 
@@ -21,4 +22,7 @@ pub mod bindings;
 pub mod button;
 pub mod config;
 pub mod device;
+pub mod pointer;
 pub mod profile;
+#[cfg(test)]
+pub(crate) mod sim;

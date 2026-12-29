@@ -1,0 +1,1474 @@
+//! From the remote's infrared camera to the hand on the screen.
+//!
+//! The camera in the front of the remote sees the sensor bar's two lights as
+//! dots. Where they are says where the remote points:
+//!
+//! 1. **Dots → bar.** The pair of dots that looks most like the bar: level
+//!    (the accelerometer knows which way is down), where it was a moment ago,
+//!    and as wide. One dot is enough while the other is out of view.
+//! 2. **Bar → aim.** The middle of the bar, turned back by how far the remote
+//!    is rolled, so that right is right however it is held.
+//! 3. **Aim → screen.** The part of the view that is the screen: from
+//!    calibration, or a sensible guess from where the bar is.
+//! 4. **Screen → hand.** Smoothing that follows quicker the further the hand
+//!    is behind, then a small radius the aim can wander in without moving
+//!    the hand at all.
+//!
+//! Without a sensor bar the hand can be moved with a stick or the D-pad
+//! ([`Tracker::nudge`]) and, when the user turned it on, by turning the
+//! remote (MotionPlus) or tilting it (accelerometer). That is a stand-in, not
+//! the same thing: motion drifts, and cannot know where the screen is.
+//!
+//! Directions: x to the right, y **down**, roll clockwise as the user sees
+//! it. Camera positions are shares of its width (1024) from the middle.
+//! Screen positions run from 0 to 1.
+
+use super::config::{Bar, Bounds, PointerSettings};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+/// The camera's resolution (what the kernel reports).
+const CAM_W: f64 = 1024.0;
+const CAM_H: f64 = 768.0;
+/// The camera's horizontal field of view in degrees (Dolphin's measured
+/// value). Only the motion fallback needs it, to turn as far as pointing
+/// would.
+const FOV_DEG: f64 = 42.0;
+
+/// How much of the camera's width the screen takes without calibration: a
+/// 50" TV from 2.5 m. The bar stays in view up to every corner.
+const SCREEN_W: f64 = 0.56;
+const SCREEN_H: f64 = SCREEN_W * 9.0 / 16.0;
+/// How far the bar is beyond the edge of the screen (same units).
+const BAR_GAP: f64 = 0.018;
+/// The furthest from the middle of its view the camera can follow the bar
+/// (across: one of its lights is enough).
+const VIEW: P = (0.48, 0.355);
+
+/// The hand stays this long after the last dot is gone (seconds): a hand in
+/// front of the lights, a turn of the wrist.
+pub const LOST_SECS: f64 = 0.25;
+/// Pointing further beside the screen than this share of it is pointing
+/// away. More without calibration: a TV close by is larger than the guess.
+const MARGIN: f64 = 0.25;
+const MARGIN_GUESS: f64 = 0.5;
+/// No bar for this long: motion takes over, when it is allowed to.
+const MOTION_AFTER: f64 = 1.0;
+/// The next step when no new input comes (seconds). A little longer than the
+/// remote's own rate (100 a second), so usually its input sets the pace.
+const STEP: f64 = 0.012;
+
+/// MotionPlus units per degree per second (8192 × 9 / 440, as the kernel
+/// scales the slow range).
+const GYRO_UNITS: f64 = 8192.0 * 9.0 / 440.0;
+
+/// What moves the hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Infrared,
+    /// MotionPlus: turning the remote.
+    Gyro,
+    /// Accelerometer: tilting it.
+    Tilt,
+    Stick,
+}
+
+impl Source {
+    pub const ALL: [Source; 4] = [Self::Infrared, Self::Gyro, Self::Tilt, Self::Stick];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Infrared => "infrared",
+            Self::Gyro => "gyro",
+            Self::Tilt => "tilt",
+            Self::Stick => "stick",
+        }
+    }
+}
+
+/// The hand: where on the screen (0..=1), how far it is turned (radians,
+/// clockwise) and what moves it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pose {
+    pub x: f64,
+    pub y: f64,
+    pub roll: f64,
+    pub source: Source,
+}
+
+/// Where the remote points, before the screen comes into it (for
+/// calibration and the test page).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Aim {
+    pub x: f64,
+    pub y: f64,
+}
+
+type P = (f64, f64);
+
+fn add(a: P, b: P) -> P {
+    (a.0 + b.0, a.1 + b.1)
+}
+fn sub(a: P, b: P) -> P {
+    (a.0 - b.0, a.1 - b.1)
+}
+fn scale(a: P, k: f64) -> P {
+    (a.0 * k, a.1 * k)
+}
+fn len(a: P) -> f64 {
+    a.0.hypot(a.1)
+}
+/// Turn what a remote rolled by `r` sees level again.
+fn level(p: P, r: f64) -> P {
+    let (s, c) = r.sin_cos();
+    (c * p.0 - s * p.1, s * p.0 + c * p.1)
+}
+/// The shortest way from one angle to another, -π..=π.
+fn turn(from: f64, to: f64) -> f64 {
+    let d = (to - from).rem_euclid(TAU);
+    if d > PI { d - TAU } else { d }
+}
+
+/// The camera's four dots as the kernel reports them: x to the right in the
+/// picture, y upward, 1023 / 1023 for none.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Camera {
+    raw: [[i32; 2]; 4],
+}
+
+impl Camera {
+    /// An `ABS_HAT*` value of the IR device (`0x10` = first dot's x, `0x11`
+    /// its y, and so on).
+    pub fn set(&mut self, code: u16, value: i32) {
+        if let 0x10..=0x17 = code {
+            let i = usize::from(code - 0x10);
+            self.raw[i / 2][i % 2] = value;
+        }
+    }
+
+    /// The dots that are there, in the camera's own coordinates.
+    pub fn dots(&self) -> impl Iterator<Item = (i32, i32)> {
+        self.raw
+            .into_iter()
+            .map(|[x, y]| (x, y))
+            // 0/0 is a device that has not reported yet.
+            .filter(|&(x, y)| (0..1024).contains(&x) && (0..768).contains(&y) && (x, y) != (0, 0))
+    }
+
+    /// The dots as the hand moves: pointing right moves them right, pointing
+    /// up moves them up (y down), from the middle of the picture.
+    fn seen(&self) -> Vec<P> {
+        self.dots()
+            .map(|(x, y)| {
+                (
+                    (CAM_W - 1.0) / 2.0 - f64::from(x),
+                    f64::from(y) - (CAM_H - 1.0) / 2.0,
+                )
+            })
+            .collect()
+    }
+}
+
+/// The sensor bar as last seen.
+#[derive(Debug, Clone, Copy)]
+struct Seen {
+    /// Its two lights, in pointing direction order.
+    ends: [P; 2],
+    roll: f64,
+    at: f64,
+    /// Both ends were seen (not worked out from one).
+    both: bool,
+}
+
+impl Seen {
+    fn centre(&self) -> P {
+        scale(add(self.ends[0], self.ends[1]), 0.5)
+    }
+    fn width(&self) -> f64 {
+        len(sub(self.ends[1], self.ends[0]))
+    }
+}
+
+/// Follows a value: slowly when it is close, at once when it is far away.
+#[derive(Debug, Clone, Copy)]
+struct Follow {
+    /// Cut-off frequency at no distance (Hz).
+    slow: f64,
+    /// Distance at which it follows at full speed.
+    reach: f64,
+}
+
+/// Cut-off frequency at full speed (Hz).
+const FAST: f64 = 25.0;
+
+impl Follow {
+    /// The share of the way to go in `dt` seconds.
+    fn share(self, distance: f64, dt: f64) -> f64 {
+        let near = (distance / self.reach).min(1.0);
+        let cutoff = self.slow + (FAST - self.slow).max(0.0) * near;
+        1.0 - (-TAU * cutoff * dt.clamp(0.0, 0.1)).exp()
+    }
+}
+
+/// Which way is down.
+#[derive(Debug, Default, Clone, Copy)]
+struct Gravity {
+    v: Option<[f64; 3]>,
+    at: f64,
+}
+
+impl Gravity {
+    /// New accelerometer values (raw counts; one g is about 100). Movement
+    /// is not gravity: samples far from one g count little.
+    fn feed(&mut self, raw: [f64; 3], now: f64) {
+        let g = raw.iter().map(|a| a * a).sum::<f64>().sqrt();
+        if !(20.0..400.0).contains(&g) {
+            return;
+        }
+        let Some(v) = &mut self.v else {
+            self.v = Some(raw);
+            self.at = now;
+            return;
+        };
+        let steady = (len3(*v) - g).abs() < 25.0;
+        let tau = if steady { 0.08 } else { 0.6 };
+        let k = 1.0 - (-(now - self.at).clamp(0.0, 0.1) / tau).exp();
+        self.at = now;
+        for (v, r) in v.iter_mut().zip(raw) {
+            *v += (r - *v) * k;
+        }
+    }
+
+    /// How far the remote is rolled; `None` while it points straight up or
+    /// down, where rolling it changes nothing for gravity.
+    fn roll(&self) -> Option<f64> {
+        let v = self.v?;
+        (v[0].hypot(v[2]) > 0.35 * len3(v)).then(|| v[0].atan2(v[2]))
+    }
+
+    /// How far it points up.
+    fn pitch(&self) -> Option<f64> {
+        let v = self.v?;
+        Some((-v[1]).atan2(v[0].hypot(v[2])))
+    }
+}
+
+fn len3(v: [f64; 3]) -> f64 {
+    v.iter().map(|a| a * a).sum::<f64>().sqrt()
+}
+
+/// MotionPlus: turning rates, with the sensor's own drift taken out.
+#[derive(Debug, Default, Clone)]
+struct Gyro {
+    /// Yaw, roll, pitch at rest, in degrees a second.
+    zero: Option<[f64; 3]>,
+    quiet: Option<Quiet>,
+    last: Option<f64>,
+}
+
+/// A stretch of readings that hardly differ.
+#[derive(Debug, Clone, Copy)]
+struct Quiet {
+    since: f64,
+    sum: [f64; 3],
+    count: f64,
+    low: [f64; 3],
+    high: [f64; 3],
+}
+
+impl Gyro {
+    /// Rest this long to learn the zero point (seconds).
+    const REST: f64 = 0.5;
+    /// Rates that vary less than this are rest (degrees a second).
+    const QUIET: f64 = 2.5;
+
+    /// Rates in degrees a second since the last sample, and how long that
+    /// was. Nothing until the remote was held still once.
+    fn feed(&mut self, raw: [f64; 3], now: f64) -> Option<([f64; 3], f64)> {
+        let rate = raw.map(|r| r / GYRO_UNITS);
+        let mut q = self.quiet.take().unwrap_or(Quiet {
+            since: now,
+            sum: [0.0; 3],
+            count: 0.0,
+            low: rate,
+            high: rate,
+        });
+        for (i, r) in rate.into_iter().enumerate() {
+            q.sum[i] += r;
+            q.low[i] = q.low[i].min(r);
+            q.high[i] = q.high[i].max(r);
+        }
+        q.count += 1.0;
+        if (0..3).all(|i| q.high[i] - q.low[i] < Self::QUIET) {
+            if now - q.since >= Self::REST {
+                self.zero = Some(q.sum.map(|s| s / q.count));
+            } else {
+                self.quiet = Some(q);
+            }
+        }
+        let dt = self.last.map_or(0.0, |l| (now - l).clamp(0.0, 0.05));
+        self.last = Some(now);
+        let zero = self.zero?;
+        Some((std::array::from_fn(|i| rate[i] - zero[i]), dt))
+    }
+}
+
+/// Turns one remote's sensors into one hand.
+#[derive(Debug, Clone)]
+pub struct Tracker {
+    settings: PointerSettings,
+    /// Screen width divided by its height.
+    aspect: f64,
+
+    camera: Camera,
+    bar: Option<Seen>,
+    /// The bar is in view right now.
+    tracked: bool,
+    lost_at: f64,
+    gravity: Gravity,
+    /// What the accelerometer's roll is off by, learned from the bar.
+    roll_error: f64,
+    gyro: Gyro,
+    /// When the MotionPlus last reported.
+    gyro_at: Option<f64>,
+
+    /// How wide the bar was when both ends were last in view.
+    width: f64,
+
+    /// Roll of the hand, smoothed.
+    roll: f64,
+    roll_at: Option<f64>,
+    /// Steadied aim and when it was last updated, for calibration.
+    aim: Option<(P, f64)>,
+
+    /// Where the hand should be.
+    target: P,
+    source: Source,
+    /// What is left of a jump that is being hidden.
+    blend: P,
+    /// Smoothed, and what the hand shows.
+    smooth: P,
+    hand: P,
+    /// Hand speed (screen widths a second), to loosen the still radius.
+    speed: f64,
+    stepped_at: f64,
+    /// Since when the aim is too far beside the screen.
+    away_since: Option<f64>,
+    shown: bool,
+    /// Moves the screen under the aim ([`Self::recenter`]).
+    offset: P,
+    /// Roll and pitch when tilting last moved the hand.
+    tilt: Option<P>,
+}
+
+impl Tracker {
+    pub fn new(settings: &PointerSettings, aspect: f64) -> Self {
+        Self {
+            settings: settings.clone(),
+            aspect,
+            camera: Camera::default(),
+            bar: None,
+            tracked: false,
+            lost_at: f64::NEG_INFINITY,
+            gravity: Gravity::default(),
+            roll_error: 0.0,
+            gyro: Gyro::default(),
+            gyro_at: None,
+            width: 0.0,
+            roll: 0.0,
+            roll_at: None,
+            aim: None,
+            target: (0.5, 0.5),
+            source: Source::Infrared,
+            blend: (0.0, 0.0),
+            smooth: (0.5, 0.5),
+            hand: (0.5, 0.5),
+            speed: 0.0,
+            stepped_at: 0.0,
+            away_since: None,
+            shown: false,
+            offset: (0.0, 0.0),
+            tilt: None,
+        }
+    }
+
+    /// Settings or the screen's shape changed. Where the pointer was moved
+    /// to by hand is kept unless the screen itself was set up anew.
+    pub fn configure(&mut self, settings: &PointerSettings, aspect: f64) {
+        if self.settings.bar != settings.bar || self.settings.bounds != settings.bounds {
+            self.offset = (0.0, 0.0);
+        }
+        self.settings = settings.clone();
+        self.aspect = aspect;
+        if self.tracked {
+            self.aim_at_screen();
+        }
+    }
+
+    // -------------------------------------------------------- input
+
+    /// One value of the IR device; [`Self::camera_frame`] ends a report.
+    pub fn camera_axis(&mut self, code: u16, value: i32) {
+        self.camera.set(code, value);
+    }
+
+    pub fn camera(&self) -> &Camera {
+        &self.camera
+    }
+
+    /// The camera's report is complete.
+    pub fn camera_frame(&mut self, now: f64) {
+        let dots = self.camera.seen();
+        let Some(bar) = self.find_bar(&dots, now) else {
+            if self.tracked {
+                self.tracked = false;
+                self.lost_at = now;
+            }
+            return;
+        };
+        let guessing = self.tracked && self.bar.is_some_and(|b| b.both != bar.both);
+        self.bar = Some(bar);
+        self.steer_roll(bar.roll, now);
+        let c = level(bar.centre(), self.roll);
+        let aim = (c.0 / CAM_W, c.1 / CAM_W);
+        // Calibration wants a steady reading; the hand has its own filter.
+        let steady = match self.aim {
+            Some((a, at)) if self.tracked => {
+                let k = 1.0 - (-(now - at) / 0.06).exp();
+                add(a, scale(sub(aim, a), k))
+            }
+            _ => aim,
+        };
+        self.aim = Some((steady, now));
+        let before = self.target;
+        let came_back = !self.tracked;
+        let was = self.source;
+        self.tracked = true;
+        self.source = Source::Infrared;
+        self.target = self.on_screen(aim);
+        if !self.shown {
+            // It was not on the screen: it appears where the remote points.
+            self.land();
+        } else if guessing || (came_back && was != Source::Infrared) {
+            self.blend = add(self.blend, sub(before, self.target));
+        }
+    }
+
+    /// Accelerometer (raw counts: +x left, +y back, +z up).
+    pub fn accel(&mut self, raw: [i32; 3], now: f64) {
+        self.gravity.feed(raw.map(f64::from), now);
+        if let Some(r) = self.gravity.roll()
+            && !self.tracked
+        {
+            self.steer_roll(r + self.roll_error, now);
+        }
+        self.move_by_tilt(now);
+    }
+
+    /// MotionPlus (raw: yaw left, roll left, pitch down are positive).
+    pub fn gyro(&mut self, raw: [i32; 3], now: f64) {
+        self.gyro_at = Some(now);
+        let Some((rate, dt)) = self.gyro.feed(raw.map(f64::from), now) else {
+            return;
+        };
+        if !self.by_motion(now) {
+            return;
+        }
+        // What the hand holds is turned against the room by the roll.
+        let (right, up) = (-rate[0], -rate[2]);
+        let (s, c) = self.roll.sin_cos();
+        let v = (right * c + up * s, right * s - up * c);
+        let dead = 0.5 + f64::from(self.settings.dead_zone) / 100.0 * 4.0;
+        let speed = len(v);
+        if speed <= dead {
+            return;
+        }
+        let v = scale(v, (speed - dead) / speed);
+        let faster = 1.0 + f64::from(self.settings.acceleration) / 100.0 * (speed / 90.0).min(1.5);
+        let b = self.bounds();
+        self.relative(
+            v.0 * dt * faster / ((b.right - b.left) * FOV_DEG),
+            v.1 * dt * faster / ((b.bottom - b.top) * FOV_DEG),
+            Source::Gyro,
+        );
+    }
+
+    /// The MotionPlus or an extension was unplugged.
+    pub fn gyro_gone(&mut self) {
+        self.gyro = Gyro::default();
+        self.gyro_at = None;
+    }
+
+    /// The camera was switched off or the remote is gone.
+    pub fn camera_gone(&mut self, now: f64) {
+        self.camera = Camera::default();
+        self.aim = None;
+        if self.tracked {
+            self.tracked = false;
+            self.lost_at = now;
+        }
+    }
+
+    /// Move the hand by a share of the screen (stick, D-pad). Does nothing
+    /// while the sensor bar says where it is.
+    pub fn nudge(&mut self, dx: f64, dy: f64) {
+        if !self.tracked {
+            self.relative(dx, dy, Source::Stick);
+        }
+    }
+
+    // ------------------------------------------------------- the bar
+
+    /// The sensor bar among the dots.
+    fn find_bar(&mut self, dots: &[P], now: f64) -> Option<Seen> {
+        let down = self.gravity.roll().map(|r| r + self.roll_error);
+        let recent = self.bar.filter(|b| self.tracked || now - b.at < 3.0);
+        let expected = down.or(recent.map(|b| b.roll)).unwrap_or(0.0);
+
+        let mut best: Option<(f64, Seen)> = None;
+        for (i, &a) in dots.iter().enumerate() {
+            for &b in &dots[i + 1..] {
+                let d = sub(b, a);
+                let width = len(d);
+                if width < 8.0 {
+                    continue;
+                }
+                // The line gives the roll but not which end is up.
+                let line = (-d.1).atan2(d.0);
+                let (roll, ends) = if turn(expected, line).abs() <= FRAC_PI_2 {
+                    (line, [a, b])
+                } else {
+                    (line + PI, [b, a])
+                };
+                let slant = turn(expected, roll).abs();
+                if slant > 0.7 && down.is_some() {
+                    continue; // 40° off level: a lamp, not the bar
+                }
+                let seen = Seen {
+                    ends,
+                    roll,
+                    at: now,
+                    both: true,
+                };
+                // Level, and as wide as a bar a few steps away looks (its
+                // own lights close by, or a lamp across the room, are not).
+                let mut cost = slant / 0.35 + 0.5 * (width / 130.0).ln().abs();
+                if let Some(b) = recent {
+                    cost += len(sub(seen.centre(), b.centre())) / 100.0
+                        + (width / b.width().max(8.0)).ln().abs();
+                }
+                // Of the bar and its reflection in a shiny shelf, the upper.
+                cost -= level(seen.centre(), roll).1 / 500.0;
+                if best.is_none_or(|(c, _)| cost < c) {
+                    best = Some((cost, seen));
+                }
+            }
+        }
+        if let Some((_, seen)) = best {
+            self.width = seen.width();
+            if let Some(r) = self.gravity.roll() {
+                // Accelerometers are a few degrees off; the bar is level.
+                let error = turn(r, seen.roll);
+                if error.abs() < 0.4 {
+                    self.roll_error += turn(self.roll_error, error) * 0.02;
+                }
+            }
+            return Some(seen);
+        }
+        self.one_light(dots, recent, expected, now)
+    }
+
+    /// Only one end is in view: the other is where it has to be.
+    fn one_light(&self, dots: &[P], recent: Option<Seen>, roll: f64, now: f64) -> Option<Seen> {
+        // From the first end to the second, as the remote is held now
+        // (nothing when both were never seen: the dot is the best guess).
+        let along = level((self.width, 0.0), -roll);
+        let near = recent.and_then(|bar| {
+            dots.iter()
+                .flat_map(|&d| [0, 1].map(|end| (d, end, len(sub(d, bar.ends[end])))))
+                .min_by(|a, b| a.2.total_cmp(&b.2))
+                .filter(|(_, _, far)| *far < 0.45 * self.width.max(60.0))
+        });
+        let (dot, end) = match near {
+            Some((dot, end, _)) => (dot, Some(end)),
+            None => {
+                // Not where either end was: the other one must be outside
+                // the picture.
+                let dot = *dots.first()?;
+                let outside = |p: P| p.0.abs() > CAM_W / 2.0 || p.1.abs() > CAM_H / 2.0;
+                let end = match (outside(add(dot, along)), outside(sub(dot, along))) {
+                    (true, false) => Some(0),
+                    (false, true) => Some(1),
+                    _ => None,
+                };
+                (dot, end)
+            }
+        };
+        let ends = match end {
+            Some(0) => [dot, add(dot, along)],
+            Some(_) => [sub(dot, along), dot],
+            None => {
+                let half = scale(along, 0.5);
+                [sub(dot, half), add(dot, half)]
+            }
+        };
+        Some(Seen {
+            ends,
+            roll,
+            at: now,
+            both: false,
+        })
+    }
+
+    /// Follow the remote's roll: calm while it is held still (the bar is
+    /// small in the picture, so its angle is noisy), quick when it turns.
+    fn steer_roll(&mut self, to: f64, now: f64) {
+        let d = turn(self.roll, to);
+        let k = self.roll_at.map_or(1.0, |at| {
+            Follow {
+                slow: 1.5,
+                reach: 0.25,
+            }
+            .share(d.abs(), now - at)
+        });
+        self.roll = turn(0.0, self.roll + d * k);
+        self.roll_at = Some(now);
+    }
+
+    // ---------------------------------------------------- the screen
+
+    /// The part of the camera's view that is the screen.
+    pub fn bounds(&self) -> Bounds {
+        let s = &self.settings;
+        let b = s.bounds.unwrap_or_else(|| {
+            let y = SCREEN_H / 2.0 + BAR_GAP;
+            // The bar above the middle of the screen is lower than the aim.
+            let y = match s.bar {
+                Bar::Above => y,
+                Bar::Below => -y,
+            };
+            Bounds {
+                left: -SCREEN_W / 2.0,
+                right: SCREEN_W / 2.0,
+                top: y - SCREEN_H / 2.0,
+                bottom: y + SCREEN_H / 2.0,
+            }
+        });
+        // 50 = as it is, 100 = twice as far for the same movement.
+        let k = 2f64.powf((50.0 - f64::from(s.sensitivity)) / 50.0) / 2.0;
+        let (cx, cy) = ((b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0);
+        let (w, h) = ((b.right - b.left) * k, (b.bottom - b.top) * k);
+        Bounds {
+            left: cx - w + self.offset.0,
+            right: cx + w + self.offset.0,
+            top: cy - h + self.offset.1,
+            bottom: cy + h + self.offset.1,
+        }
+    }
+
+    fn on_screen(&self, aim: P) -> P {
+        let b = self.bounds();
+        let mut x = place(aim.0, b.left, b.right, VIEW.0);
+        let mut y = place(aim.1, b.top, b.bottom, VIEW.1);
+        if self.settings.invert_x {
+            x = 1.0 - x;
+        }
+        if self.settings.invert_y {
+            y = 1.0 - y;
+        }
+        (x, y)
+    }
+
+    fn aim_at_screen(&mut self) {
+        if let Some(b) = self.bar {
+            let c = level(b.centre(), self.roll);
+            self.target = self.on_screen((c.0 / CAM_W, c.1 / CAM_W));
+        }
+    }
+
+    /// Where the remote points now is the middle of the screen from now on
+    /// (until the bar or the calibration changes, or the remote is gone).
+    pub fn recenter(&mut self) {
+        if self.tracked
+            && let Some(b) = self.bar
+        {
+            let c = level(b.centre(), self.roll);
+            let s = self.bounds();
+            self.offset = add(
+                self.offset,
+                (
+                    c.0 / CAM_W - (s.left + s.right) / 2.0,
+                    c.1 / CAM_W - (s.top + s.bottom) / 2.0,
+                ),
+            );
+        }
+        self.target = (0.5, 0.5);
+        self.tilt = None;
+        self.land();
+    }
+
+    /// Put the hand on its target at once.
+    fn land(&mut self) {
+        self.blend = (0.0, 0.0);
+        self.smooth = inside(self.target);
+        self.hand = self.smooth;
+        self.speed = 0.0;
+    }
+
+    // -------------------------------------------- without the bar
+
+    /// Motion moves the hand now: allowed, and the bar has been gone for a
+    /// while.
+    fn by_motion(&self, now: f64) -> bool {
+        self.settings.motion && !self.tracked && now - self.lost_at > MOTION_AFTER
+    }
+
+    fn move_by_tilt(&mut self, now: f64) {
+        let turning = self.gyro_at.is_some_and(|t| now - t < 1.0) && self.gyro.zero.is_some();
+        if !self.by_motion(now) || turning {
+            self.tilt = None;
+            return;
+        }
+        let (Some(roll), Some(pitch)) = (self.gravity.roll(), self.gravity.pitch()) else {
+            return;
+        };
+        let Some(from) = self.tilt else {
+            self.tilt = Some((roll, pitch));
+            return;
+        };
+        let d = (turn(from.0, roll), pitch - from.1);
+        // One step of the accelerometer is half a degree: wait for more
+        // than noise.
+        let dead = (0.3 + f64::from(self.settings.dead_zone) / 100.0 * 2.0).to_radians();
+        if len(d) < dead {
+            return;
+        }
+        let k = 2f64.powf((f64::from(self.settings.sensitivity) - 50.0) / 50.0);
+        // Slip along behind the movement, so it does not come in steps.
+        let part = scale(d, (len(d) - dead) / len(d));
+        self.tilt = Some(add(from, part));
+        self.relative(
+            part.0.to_degrees() / 60.0 * k,
+            -part.1.to_degrees() / 40.0 * k,
+            Source::Tilt,
+        );
+    }
+
+    fn relative(&mut self, dx: f64, dy: f64, source: Source) {
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        let (dx, dy) = match source {
+            // Inverting is about where the remote points.
+            Source::Stick => (dx, dy),
+            _ => (
+                if self.settings.invert_x { -dx } else { dx },
+                if self.settings.invert_y { -dy } else { dy },
+            ),
+        };
+        if self.source == Source::Infrared {
+            // Go on from what is on the screen, not from beside it.
+            self.target = self.hand;
+            self.blend = (0.0, 0.0);
+        }
+        self.source = source;
+        self.target = inside(add(self.target, (dx, dy)));
+    }
+
+    // -------------------------------------------------------- output
+
+    /// Move the hand on to `now`; `None` while it is not on the screen.
+    pub fn tick(&mut self, now: f64) -> Option<Pose> {
+        let dt = (now - self.stepped_at).max(0.0);
+        self.stepped_at = now;
+        self.shown = self.on_the_screen(now);
+        if !self.shown {
+            self.speed = 0.0;
+            return None;
+        }
+        self.blend = scale(self.blend, (-dt / 0.07).exp());
+        if self.across(self.blend) < 1e-4 {
+            self.blend = (0.0, 0.0);
+        }
+        let to = inside(add(self.target, self.blend));
+        let d = sub(to, self.smooth);
+        let s = f64::from(self.settings.smoothing) / 100.0;
+        let k = Follow {
+            slow: 5.0 * (-3.0 * s).exp(),
+            reach: 0.02 + 0.1 * s,
+        }
+        .share(self.across(d), dt);
+        let step = scale(d, k);
+        self.smooth = add(self.smooth, step);
+        if self.across(sub(to, self.smooth)) < 5e-5 {
+            self.smooth = to;
+        }
+        if dt > 0.0 {
+            let v = self.across(step) / dt;
+            self.speed += (v - self.speed) * (1.0 - (-dt / 0.05).exp());
+        }
+        // The hand hangs on the aim by a short thread: slack, it rests. The
+        // faster it goes, the shorter the thread.
+        let slack = f64::from(self.settings.jitter) / 100.0 * 0.01 / (1.0 + self.speed * 6.0);
+        let pull = sub(self.smooth, self.hand);
+        let far = self.across(pull);
+        // The edges can always be reached.
+        let edge = |v: f64| v <= 0.0 || v >= 1.0;
+        if far > slack || edge(self.smooth.0) || edge(self.smooth.1) {
+            let share = if far > slack && far > 0.0 {
+                (far - slack) / far
+            } else {
+                0.0
+            };
+            self.hand = add(self.hand, scale(pull, share));
+            for (h, s) in [
+                (&mut self.hand.0, self.smooth.0),
+                (&mut self.hand.1, self.smooth.1),
+            ] {
+                if edge(s) {
+                    *h = s;
+                }
+            }
+        }
+        Some(self.pose())
+    }
+
+    fn pose(&self) -> Pose {
+        Pose {
+            x: self.hand.0,
+            y: self.hand.1,
+            roll: self.roll,
+            source: self.source,
+        }
+    }
+
+    /// A distance on the screen, as a share of its width.
+    fn across(&self, d: P) -> f64 {
+        d.0.hypot(d.1 / self.aspect)
+    }
+
+    fn on_the_screen(&mut self, now: f64) -> bool {
+        match self.source {
+            Source::Infrared => {
+                let margin = match self.settings.bounds {
+                    Some(_) => MARGIN,
+                    None => MARGIN_GUESS,
+                };
+                let beside = |v: f64| !(-margin..=1.0 + margin).contains(&v);
+                if self.tracked && (beside(self.target.0) || beside(self.target.1)) {
+                    let since = *self.away_since.get_or_insert(now);
+                    return self.shown && now - since < LOST_SECS;
+                }
+                self.away_since = None;
+                self.tracked || (self.shown && now - self.lost_at < LOST_SECS)
+            }
+            Source::Gyro | Source::Tilt => self.settings.motion,
+            Source::Stick => true,
+        }
+    }
+
+    /// When [`Self::tick`] is needed next without new input: while the hand
+    /// is on its way, or about to disappear.
+    pub fn next_deadline(&self) -> Option<f64> {
+        if !self.shown {
+            return None;
+        }
+        let leaving = !self.tracked && self.source == Source::Infrared || self.away_since.is_some();
+        let moving = self.smooth != inside(add(self.target, self.blend)) || self.speed > 0.01;
+        (leaving || moving).then_some(self.stepped_at + STEP)
+    }
+
+    /// Dots in view (0 to 4) and whether the bar was found among them.
+    pub fn signal(&self) -> (usize, bool) {
+        (self.camera.dots().count(), self.tracked)
+    }
+
+    /// Where the remote points, steadied, for calibration.
+    pub fn aim(&self) -> Option<Aim> {
+        self.aim
+            .filter(|_| self.tracked)
+            .map(|((x, y), _)| Aim { x, y })
+    }
+
+    pub fn roll(&self) -> f64 {
+        self.roll
+    }
+
+    pub fn shown(&self) -> bool {
+        self.shown
+    }
+}
+
+fn inside(p: P) -> P {
+    (p.0.clamp(0.0, 1.0), p.1.clamp(0.0, 1.0))
+}
+
+/// Where on the screen the two calibration targets are: top left, then
+/// bottom right. They keep away from the edge opposite the bar, where the
+/// camera would lose the bar on a large TV close by.
+pub fn targets(bar: Bar) -> [(f64, f64); 2] {
+    match bar {
+        Bar::Above => [(0.2, 0.15), (0.8, 0.65)],
+        Bar::Below => [(0.2, 0.35), (0.8, 0.85)],
+    }
+}
+
+/// The screen, from aiming at the two [`targets`]. `None` when that cannot
+/// be a screen (the same spot twice, the targets swapped).
+pub fn calibrate(bar: Bar, top_left: Aim, bottom_right: Aim) -> Option<Bounds> {
+    let [a, b] = targets(bar);
+    let w = (bottom_right.x - top_left.x) / (b.0 - a.0);
+    let h = (bottom_right.y - top_left.y) / (b.1 - a.1);
+    let (left, top) = (top_left.x - w * a.0, top_left.y - h * a.1);
+    Bounds::new(left, top, left + w, top + h)
+}
+
+/// A place on the screen from the aim, along one side (0..=1 is on it).
+///
+/// Exactly where the remote points, except when the camera would lose the
+/// bar before an edge is reached (`view`: the furthest aim it can follow, a
+/// large TV close by): then the hand runs ahead over the last stretch, so
+/// that every edge can be reached.
+fn place(aim: f64, from: f64, to: f64, view: f64) -> f64 {
+    let at = |v: f64| (v - from) / (to - from);
+    let (first, last) = (at(-view), at(view));
+    let y = at(aim);
+    const STRETCH: f64 = 0.35;
+    if last < 1.0 && last > STRETCH && y > last - STRETCH {
+        let s = last - STRETCH;
+        s + (y - s) * (1.0 - s) / STRETCH
+    } else if first > 0.0 && first < 1.0 - STRETCH && y < first + STRETCH {
+        let s = first + STRETCH;
+        s - (s - y) * s / STRETCH
+    } else {
+        y
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::sim::{Remote, Room};
+    use super::*;
+
+    const DT: f64 = 0.01;
+
+    /// A tracker, the room it is in and the clock.
+    struct Rig {
+        t: Tracker,
+        room: Room,
+        r: Remote,
+        now: f64,
+    }
+
+    impl Rig {
+        fn new(settings: PointerSettings) -> Self {
+            let room = Room {
+                bar: settings.bar,
+                ..Room::default()
+            };
+            Self {
+                t: Tracker::new(&settings, 16.0 / 9.0),
+                room,
+                r: Remote::default(),
+                now: 1.0,
+            }
+        }
+
+        /// One report of the remote (100 a second).
+        fn report(&mut self) -> Option<Pose> {
+            self.now += DT;
+            self.t.accel(self.r.accel(), self.now);
+            let dots = self.r.dots(&self.room);
+            for (i, (x, y)) in dots.into_iter().enumerate() {
+                let code = 0x10 + 2 * i as u16;
+                self.t.camera_axis(code, x);
+                self.t.camera_axis(code + 1, y);
+            }
+            self.t.camera_frame(self.now);
+            self.t.tick(self.now)
+        }
+
+        fn hold(&mut self, secs: f64) -> Option<Pose> {
+            let mut p = None;
+            for _ in 0..(secs / DT).round() as usize {
+                p = self.report();
+            }
+            p
+        }
+
+        /// Point at a place on the screen and wait until the hand is there.
+        fn point(&mut self, x: f64, y: f64) -> Pose {
+            self.r.aim_at(&self.room, x, y);
+            self.hold(0.6).expect("the hand is on the screen")
+        }
+
+        /// Set up like the calibration page does.
+        fn calibrate(&mut self) {
+            let mut s = self.t.settings.clone();
+            let [a, b] = targets(s.bar).map(|(x, y)| {
+                self.r.aim_at(&self.room, x, y);
+                self.hold(0.6);
+                self.t.aim().expect("the bar is in view")
+            });
+            s.bounds = Some(calibrate(s.bar, a, b).expect("a screen"));
+            self.t.configure(&s, 16.0 / 9.0);
+        }
+    }
+
+    fn settings(bar: Bar) -> PointerSettings {
+        PointerSettings {
+            bar,
+            ..PointerSettings::default()
+        }
+    }
+
+    #[test]
+    fn the_hand_goes_where_the_remote_goes_however_it_is_held() {
+        for bar in [Bar::Above, Bar::Below] {
+            for roll in (-180..180).step_by(15) {
+                let mut rig = Rig::new(settings(bar));
+                rig.r.roll = f64::from(roll).to_radians();
+                let mid = rig.point(0.5, 0.5);
+                let right = rig.point(0.7, 0.5);
+                let down = rig.point(0.5, 0.7);
+                let note = format!("bar {bar:?}, rolled {roll}: {mid:?} {right:?} {down:?}");
+                assert!(right.x > mid.x + 0.1, "{note}");
+                assert!((right.y - mid.y).abs() < 0.04, "{note}");
+                assert!(down.y > mid.y + 0.1, "{note}");
+                assert!((down.x - mid.x).abs() < 0.04, "{note}");
+                assert!(turn(mid.roll, rig.r.roll).abs() < 0.05, "{note}");
+            }
+        }
+    }
+
+    #[test]
+    fn without_calibration_the_middle_is_about_the_middle() {
+        for bar in [Bar::Above, Bar::Below] {
+            let mut rig = Rig::new(settings(bar));
+            let p = rig.point(0.5, 0.5);
+            assert!((p.x - 0.5).abs() < 0.03 && (p.y - 0.5).abs() < 0.1, "{p:?}");
+            // And every corner can be reached.
+            for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                rig.r
+                    .aim_at(&rig.room, (x - 0.5) * 1.1 + 0.5, (y - 0.5) * 1.1 + 0.5);
+                let p = rig.hold(0.8).unwrap();
+                assert!(
+                    (p.x - x).abs() < 0.02 && (p.y - y).abs() < 0.02,
+                    "{bar:?} {p:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn calibrated_the_hand_is_where_the_remote_points() {
+        for (bar, seat, roll) in [
+            (Bar::Below, [0.0, 0.0, 2.5], 0.0),
+            (Bar::Above, [0.0, 0.1, 2.6], 0.35),
+            (Bar::Below, [0.5, -0.1, 3.5], -0.8),
+            (Bar::Above, [-0.4, 0.2, 2.8], PI),
+        ] {
+            let mut rig = Rig::new(settings(bar));
+            rig.r.at = seat;
+            rig.r.roll = roll;
+            rig.calibrate();
+            for (x, y) in [
+                (0.1, 0.1),
+                (0.5, 0.5),
+                (0.9, 0.2),
+                (0.25, 0.8),
+                (0.95, 0.95),
+            ] {
+                let p = rig.point(x, y);
+                // 3 cm on a 50" TV, across the room and with the
+                // remote turned in the hand.
+                assert!(
+                    (p.x - x).abs() < 0.03 && (p.y - y).abs() < 0.05,
+                    "{bar:?} from {seat:?}: {x} {y} -> {p:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn close_to_a_large_tv_every_edge_can_still_be_reached() {
+        for bar in [Bar::Above, Bar::Below] {
+            let mut rig = Rig::new(settings(bar));
+            rig.r.at = [0.0, 0.0, 1.6];
+            rig.calibrate();
+            // On the bar's side the hand is where the remote points.
+            let y = if bar == Bar::Above { 0.2 } else { 0.8 };
+            let p = rig.point(0.5, y);
+            assert!((p.x - 0.5).abs() < 0.03 && (p.y - y).abs() < 0.03, "{p:?}");
+            // As far as the camera still sees the bar.
+            let far = 370.0 / 1333.8 * 1.6;
+            let y = match bar {
+                Bar::Above => 0.5 + (far - rig.room.bar_y()) / rig.room.screen.1,
+                Bar::Below => 0.5 - (far + rig.room.bar_y()) / rig.room.screen.1,
+            };
+            rig.r.aim_at(&rig.room, 0.5, y);
+            let p = rig.hold(0.6).unwrap();
+            let edge = if bar == Bar::Above { 1.0 } else { 0.0 };
+            assert_eq!(p.y, edge, "{bar:?}: aiming at {y}");
+        }
+    }
+
+    #[test]
+    fn a_still_remote_leaves_the_hand_still() {
+        let mut rig = Rig::new(PointerSettings::default());
+        rig.r.noise = 1;
+        rig.point(0.4, 0.6);
+        let was = rig.report().unwrap();
+        for _ in 0..1000 {
+            let p = rig.report().unwrap();
+            assert_eq!((p.x, p.y), (was.x, was.y));
+        }
+        // Without noise the kernel stops reporting; so does the tracker.
+        rig.r.noise = 0;
+        rig.hold(1.0);
+        assert_eq!(rig.t.next_deadline(), None);
+        assert!(rig.t.tick(rig.now + 60.0).is_some(), "no news is no loss");
+    }
+
+    #[test]
+    fn it_is_quick_and_does_not_overshoot() {
+        let mut rig = Rig::new(PointerSettings::default());
+        let from = rig.point(0.2, 0.5).x;
+        rig.r.aim_at(&rig.room, 0.8, 0.5);
+        let mut last = from;
+        let mut took = None;
+        for i in 1..=60 {
+            let x = rig.report().unwrap().x;
+            assert!(x + 1e-9 >= last, "went back");
+            last = x;
+            if took.is_none() && x > from + 0.95 * (rig.t.target.0 - from) {
+                took = Some(f64::from(i) * DT);
+            }
+        }
+        assert!(took.unwrap() <= 0.08, "{took:?}");
+        assert!(last <= rig.t.target.0 + 1e-9);
+    }
+
+    #[test]
+    fn one_light_is_enough() {
+        let mut rig = Rig::new(settings(Bar::Below));
+        rig.r.roll = 0.3;
+        let both = rig.point(0.45, 0.5);
+        for covered in [0, 1] {
+            rig.room.covered = Some(covered);
+            for _ in 0..100 {
+                let p = rig.report().unwrap();
+                assert!(
+                    (p.x - both.x).abs() < 0.01 && (p.y - both.y).abs() < 0.015,
+                    "light {covered}: {both:?} {p:?}"
+                );
+            }
+            rig.room.covered = None;
+            rig.hold(0.5);
+        }
+    }
+
+    #[test]
+    fn sweeping_past_the_edge_of_the_view_has_no_jumps() {
+        // Close to the TV the bar leaves the camera's view one light at a
+        // time.
+        let mut rig = Rig::new(PointerSettings {
+            smoothing: 0,
+            jitter: 0,
+            ..settings(Bar::Below)
+        });
+        rig.r.at = [0.0, 0.0, 1.2];
+        for turn in [1.0, -1.0] {
+            rig.r.yaw = 0.0;
+            rig.r.pitch = -0.1;
+            rig.hold(0.5);
+            let mut last = rig.t.target.0;
+            let mut lights = [false; 3];
+            while rig.t.tracked {
+                rig.r.yaw += turn * 0.004;
+                rig.report();
+                let x = rig.t.target.0;
+                if rig.t.tracked {
+                    assert!((x - last).abs() < 0.05, "{last} -> {x} at {}", rig.r.yaw);
+                    last = x;
+                }
+                lights[rig.t.signal().0] = true;
+            }
+            assert_eq!(lights, [true; 3]);
+        }
+    }
+
+    #[test]
+    fn lamps_and_reflections_are_not_the_bar() {
+        for bar in [Bar::Above, Bar::Below] {
+            let mut rig = Rig::new(settings(bar));
+            let clean = rig.point(0.55, 0.45);
+            let bar_y = rig.room.bar_y();
+            for others in [
+                // The bar mirrored in the shelf below it.
+                vec![[-0.1, bar_y - 0.12, 0.05], [0.1, bar_y - 0.12, 0.05]],
+                // A lamp beside the TV, and a candle on the shelf.
+                vec![[0.75, bar_y + 0.35, 0.0]],
+                vec![[-0.35, bar_y - 0.1, 0.1]],
+            ] {
+                let mut rig = Rig::new(settings(bar));
+                rig.room.others = others;
+                let p = rig.point(0.55, 0.45);
+                assert!(
+                    (p.x - clean.x).abs() < 0.01 && (p.y - clean.y).abs() < 0.01,
+                    "{bar:?} {:?}: {clean:?} {p:?}",
+                    rig.room.others
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn it_disappears_when_the_bar_does_and_comes_back_in_the_right_place() {
+        let mut rig = Rig::new(PointerSettings::default());
+        let at = rig.point(0.3, 0.3);
+        rig.room.off = true;
+        rig.report();
+        let lost = rig.now;
+        // Still there for a moment, where it was.
+        let p = rig.t.tick(lost + 0.2).unwrap();
+        assert!((p.x - at.x).abs() < 0.001 && (p.y - at.y).abs() < 0.001);
+        assert!(rig.t.next_deadline().is_some());
+        assert_eq!(rig.t.tick(lost + LOST_SECS + 0.01), None);
+        assert_eq!(rig.t.next_deadline(), None);
+        assert_eq!(rig.t.aim(), None);
+        assert_eq!(rig.t.signal(), (0, false));
+        rig.now = lost + 5.0;
+        rig.room.off = false;
+        rig.r.aim_at(&rig.room, 0.8, 0.7);
+        let first = rig.report().unwrap();
+        let settled = rig.hold(0.5).unwrap();
+        assert!(
+            (first.x - settled.x).abs() < 0.03 && (first.y - settled.y).abs() < 0.03,
+            "it must not glide in from the old place: {first:?} {settled:?}"
+        );
+    }
+
+    #[test]
+    fn a_blink_of_the_bar_is_not_seen() {
+        let mut rig = Rig::new(PointerSettings::default());
+        let at = rig.point(0.3, 0.3);
+        rig.room.off = true;
+        for _ in 0..20 {
+            assert!(rig.report().is_some());
+        }
+        rig.room.off = false;
+        let p = rig.report().unwrap();
+        assert!((p.x - at.x).abs() < 0.005 && (p.y - at.y).abs() < 0.005);
+    }
+
+    #[test]
+    fn pointing_far_beside_the_screen_is_pointing_away() {
+        // A TV far away: the camera still sees the bar well beside it.
+        let mut rig = Rig::new(PointerSettings::default());
+        rig.r.at = [0.0, 0.0, 4.5];
+        rig.calibrate();
+        // Just beside it the hand waits at the edge.
+        rig.r.aim_at(&rig.room, 1.1, 0.5);
+        assert_eq!(rig.hold(1.0).unwrap().x, 1.0);
+        rig.r.aim_at(&rig.room, 1.6, 0.5);
+        assert_eq!(rig.hold(1.0), None);
+        assert_eq!(rig.t.signal(), (2, true));
+        assert!((rig.point(0.5, 0.5).x - 0.5).abs() < 0.03);
+    }
+
+    #[test]
+    fn settings_do_what_they_say() {
+        let travel = |s: PointerSettings| {
+            let mut rig = Rig::new(s);
+            let a = rig.point(0.45, 0.45);
+            let b = rig.point(0.55, 0.55);
+            (b.x - a.x, b.y - a.y)
+        };
+        let plain = travel(PointerSettings::default());
+        let fast = travel(PointerSettings {
+            sensitivity: 100,
+            ..PointerSettings::default()
+        });
+        assert!((fast.0 / plain.0 - 2.0).abs() < 0.15, "{fast:?} {plain:?}");
+        let slow = travel(PointerSettings {
+            sensitivity: 0,
+            ..PointerSettings::default()
+        });
+        assert!((plain.0 / slow.0 - 2.0).abs() < 0.25, "{slow:?} {plain:?}");
+        let flipped = travel(PointerSettings {
+            invert_x: true,
+            ..PointerSettings::default()
+        });
+        assert!(flipped.0 < -0.05 && flipped.1 > 0.05, "{flipped:?}");
+        let flipped = travel(PointerSettings {
+            invert_y: true,
+            ..PointerSettings::default()
+        });
+        assert!(flipped.0 > 0.05 && flipped.1 < -0.05, "{flipped:?}");
+    }
+
+    #[test]
+    fn recentring_makes_this_the_middle() {
+        let mut rig = Rig::new(PointerSettings::default());
+        rig.point(0.7, 0.3);
+        rig.t.recenter();
+        let p = rig.t.tick(rig.now).unwrap();
+        assert_eq!((p.x, p.y), (0.5, 0.5));
+        let p = rig.hold(0.3).unwrap();
+        assert!(
+            (p.x - 0.5).abs() < 0.01 && (p.y - 0.5).abs() < 0.01,
+            "{p:?}"
+        );
+        assert!(rig.point(0.8, 0.3).x > 0.55);
+        // Moving the bar starts over.
+        rig.t.configure(&settings(Bar::Above), 16.0 / 9.0);
+        assert_eq!(rig.t.offset, (0.0, 0.0));
+    }
+
+    #[test]
+    fn corners_make_a_screen_or_nothing() {
+        let aim = |x, y| Aim { x, y };
+        let c = |a, b| calibrate(Bar::Above, a, b);
+        let b = c(aim(-0.15, 0.1), aim(0.15, 0.2)).unwrap();
+        assert!((b.left + 0.25).abs() < 1e-9 && (b.right - 0.25).abs() < 1e-9);
+        assert!((b.top - 0.07).abs() < 1e-9 && (b.bottom - 0.27).abs() < 1e-9);
+        assert_eq!(c(aim(0.2, 0.1), aim(-0.2, 0.3)), None);
+        assert_eq!(c(aim(0.1, 0.1), aim(0.1, 0.1)), None);
+    }
+
+    // ------------------------------------------------ without the bar
+
+    /// Turn at a steady rate (degrees a second) for a while.
+    fn spin(rig: &mut Rig, yaw: f64, pitch: f64, secs: f64) -> Option<Pose> {
+        let mut p = None;
+        for _ in 0..(secs / DT).round() as usize {
+            rig.r.yaw += (yaw * DT).to_radians();
+            rig.r.pitch += (pitch * DT).to_radians();
+            rig.now += DT;
+            let g = rig.r.gyro(yaw, pitch);
+            rig.t.accel(rig.r.accel(), rig.now);
+            rig.t.gyro(g, rig.now);
+            p = rig.t.tick(rig.now);
+        }
+        p
+    }
+
+    fn motion() -> PointerSettings {
+        PointerSettings {
+            motion: true,
+            dead_zone: 0,
+            acceleration: 0,
+            ..PointerSettings::default()
+        }
+    }
+
+    #[test]
+    fn turning_moves_the_hand_without_a_bar_when_allowed() {
+        for roll in [0.0, 0.5, FRAC_PI_2, PI, -2.0] {
+            let mut rig = Rig::new(motion());
+            rig.r.roll = roll;
+            rig.r.gyro_zero = [3.0, -2.0, 1.0];
+            assert_eq!(spin(&mut rig, 0.0, 0.0, 1.0), None, "at rest nothing shows");
+            // 5 degrees to the right, a fifth of the screen.
+            let p = spin(&mut rig, 25.0, 0.0, 0.2).unwrap();
+            assert_eq!(p.source, Source::Gyro);
+            assert!((rig.t.target.0 - 0.5 - 5.0 / 25.2).abs() < 0.02, "{p:?}");
+            assert!((rig.t.target.1 - 0.5).abs() < 0.03, "{roll}: {p:?}");
+            let y = rig.t.target.1;
+            spin(&mut rig, 0.0, 20.0, 0.1);
+            assert!(rig.t.target.1 < y - 0.08, "up is up");
+            // At rest it stays: the sensor's drift is known.
+            let was = rig.t.target;
+            spin(&mut rig, 0.0, 0.0, 5.0);
+            assert!(len(sub(rig.t.target, was)) < 0.01);
+        }
+    }
+
+    #[test]
+    fn motion_is_off_unless_the_user_wants_it() {
+        let mut rig = Rig::new(PointerSettings::default());
+        spin(&mut rig, 0.0, 0.0, 1.0);
+        assert_eq!(spin(&mut rig, 40.0, 0.0, 0.5), None);
+        rig.r.roll = 0.6;
+        assert_eq!(spin(&mut rig, 0.0, 0.0, 0.5), None);
+    }
+
+    #[test]
+    fn tilting_moves_the_hand_without_motionplus() {
+        let mut rig = Rig::new(motion());
+        rig.room.off = true;
+        rig.hold(1.5);
+        rig.r.roll = 0.3;
+        let p = rig.hold(0.6).unwrap();
+        assert_eq!(p.source, Source::Tilt);
+        assert!(p.x > 0.7 && (p.y - 0.5).abs() < 0.05, "{p:?}");
+        rig.r.roll = 0.0;
+        rig.r.pitch = 0.2;
+        let p = rig.hold(0.6).unwrap();
+        assert!((p.x - 0.5).abs() < 0.05 && p.y < 0.3, "{p:?}");
+    }
+
+    #[test]
+    fn the_bar_takes_over_from_a_stick_without_a_jump() {
+        let mut rig = Rig::new(PointerSettings::default());
+        rig.t.nudge(0.2, 0.1);
+        rig.now += DT;
+        let p = rig.t.tick(rig.now).unwrap();
+        assert_eq!(p.source, Source::Stick);
+        rig.r.aim_at(&rig.room, 0.4, 0.5);
+        let mut last = p.x;
+        for _ in 0..60 {
+            let p = rig.report().unwrap();
+            assert!((p.x - last).abs() < 0.08, "{last} -> {}", p.x);
+            last = p.x;
+        }
+        assert!((last - rig.t.target.0).abs() < 0.01);
+        // While the bar is in view the stick does not argue with it.
+        rig.t.nudge(0.3, 0.0);
+        assert_eq!(rig.t.source, Source::Infrared);
+    }
+
+    #[test]
+    fn rubbish_in_never_gives_rubbish_out() {
+        let mut t = Tracker::new(&motion(), 16.0 / 9.0);
+        let mut seed = 1u32;
+        let mut rnd = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        let mut now = 0.0;
+        for _ in 0..20_000 {
+            now += f64::from(rnd(40)) / 1000.0;
+            match rnd(8) {
+                0 => t.accel(std::array::from_fn(|_| rnd(1000) as i32 - 500), now),
+                1 => t.gyro(std::array::from_fn(|_| rnd(32_000) as i32 - 16_000), now),
+                2 => t.camera_frame(now),
+                3 => t.nudge(f64::from(rnd(100)) / 50.0 - 1.0, 0.1),
+                4 if rnd(50) == 0 => t.recenter(),
+                _ => t.camera_axis(0x10 + rnd(8) as u16, rnd(1100) as i32 - 20),
+            }
+            if let Some(p) = t.tick(now) {
+                assert!((0.0..=1.0).contains(&p.x) && (0.0..=1.0).contains(&p.y));
+                assert!(p.roll.is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn the_last_stretch_has_no_gap_and_never_turns_back() {
+        for (from, to) in [(-0.05, 0.42), (-0.42, 0.05), (-0.17, 0.17), (0.0, 0.6)] {
+            let mut last = f64::NEG_INFINITY;
+            for i in -400..=400 {
+                let p = place(f64::from(i) / 1000.0, from, to, VIEW.1);
+                assert!(p > last, "{from}..{to} at {i}");
+                assert!(last.is_infinite() || p - last < 0.02, "{from}..{to} at {i}");
+                last = p;
+            }
+            // Both edges are inside the view.
+            assert!(place(-VIEW.1, from, to, VIEW.1) < 1e-9);
+            assert!(place(VIEW.1, from, to, VIEW.1) > 1.0 - 1e-9);
+        }
+        // Everything in view: exactly where the remote points.
+        assert!((place(0.1, 0.0, 0.3, VIEW.1) - 1.0 / 3.0).abs() < 1e-12);
+    }
+}

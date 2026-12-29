@@ -14,6 +14,7 @@ SCENARIO = sys.argv[1]
 ADAPTER = "/org/bluez/hci0"
 REMOTE = ADAPTER + "/dev_00_1F_32_AA_BB_CC"
 SPEAKER = ADAPTER + "/dev_11_22_33_44_55_66"
+JOYSTICK = ADAPTER + "/dev_66_55_44_33_22_11"
 XML = """
 <node>
   <interface name="org.freedesktop.DBus.ObjectManager">
@@ -47,6 +48,7 @@ loop = GLib.MainLoop()
 devices = {}
 registered = {}
 tries = {"Pair": 0, "Connect": 0}
+searches = 0
 
 
 def say(*words):
@@ -55,7 +57,9 @@ def say(*words):
 
 def variants(properties):
     kinds = {str: "s", bool: "b", int: "n"}
-    return {k: GLib.Variant(kinds[type(v)], v) for k, v in properties.items()}
+    return {
+        k: GLib.Variant("u" if k == "Class" else kinds[type(v)], v) for k, v in properties.items()
+    }
 
 
 def emit(path, iface, signal, args):
@@ -90,6 +94,13 @@ def later(ms, do, *args, **kw):
     GLib.timeout_add(ms, lambda: do(*args, **kw) and False)
 
 
+def again(path, **properties):
+    if path in devices:
+        change(path, **properties)
+    else:
+        add(path, **properties)
+
+
 def discovery():
     """What the search turns up."""
     later(50, add, SPEAKER, Name="Speaker", RSSI=-40)
@@ -98,10 +109,24 @@ def discovery():
         later(100, change, REMOTE, RSSI=-50)
     elif SCENARIO == "in-use":
         later(100, change, REMOTE, RSSI=-50)
-    elif SCENARIO != "nobody":
-        # Old devices are found first and tell their name later.
+    elif SCENARIO == "named":
+        # Its kind is not known; the name comes when the search is over.
         later(100, add, REMOTE, Alias="00-1F-32-AA-BB-CC", RSSI=-50)
         later(200, change, REMOTE, Name="Nintendo RVL-CNT-01-TR", Alias="Nintendo RVL-CNT-01-TR")
+    elif SCENARIO.startswith("joystick"):
+        # Something else of the same kind answers first, and every time. Once
+        # pairing it is called off BlueZ forgets to go on searching.
+        later(100, again, JOYSTICK, Class=0x002504, RSSI=-30)
+        if searches == (3 if SCENARIO == "joystick" else 2):
+            later(200, add, REMOTE, Class=0x002504, RSSI=-50)
+    elif SCENARIO == "away":
+        # It answers the search but not the call, and is there again later.
+        later(100, add, REMOTE, Class=0x002504, RSSI=-90)
+        later(600, change, REMOTE, RSSI=-50)
+    elif SCENARIO != "nobody":
+        # Old devices are found without a name. It comes with the connection.
+        kind = 0x000508 if SCENARIO == "plus" else 0x002504
+        later(100, add, REMOTE, Class=kind, Alias="00-1F-32-AA-BB-CC", RSSI=-50)
 
 
 def on_root(_c, _s, _p, _i, method, _params, inv):
@@ -114,10 +139,12 @@ def on_root(_c, _s, _p, _i, method, _params, inv):
 
 
 def on_adapter(_c, _s, _p, _i, method, params, inv):
+    global searches
     args = params.unpack()
     say(method, *[a if isinstance(a, str) else sorted(a.items()) for a in args])
     inv.return_value(None)
     if method == "StartDiscovery":
+        searches += 1
         discovery()
     elif method == "RemoveDevice":
         devices.pop(args[0])
@@ -128,10 +155,14 @@ def on_adapter(_c, _s, _p, _i, method, params, inv):
             GLib.Variant("(oas)", (args[0], ["org.bluez.Device1"])),
         )
         # The search is still running and finds it again.
-        later(100, add, args[0], Name="Nintendo RVL-CNT-01", RSSI=-50)
+        if args[0] == REMOTE:
+            later(100, add, args[0], Class=0x002504, RSSI=-50)
 
 
+NAMES = {REMOTE: "Nintendo RVL-CNT-01-TR" if SCENARIO == "plus" else "Nintendo RVL-CNT-01", JOYSTICK: "Joystick"}
 FAILURES = {
+    "joystick-refuses": {"Pair": 1},
+    "away": {"Pair": 1},
     "pairs-late": {"Pair": 1},
     "refuses": {"Pair": 99},
     "connects-late": {"Connect": 2},
@@ -139,13 +170,23 @@ FAILURES = {
 }
 
 
-def on_device(_c, _s, path, _i, method, _params, inv):
-    say(method, path.rsplit("/", 1)[1])
-    tries[method] += 1
-    if tries[method] <= FAILURES.get(SCENARIO, {}).get(method, 0):
+def answer(inv, fails):
+    if fails:
         inv.return_dbus_error("org.bluez.Error.AuthenticationFailed", "Authentication Failed")
     else:
         inv.return_value(None)
+
+
+def on_device(_c, _s, path, _i, method, _params, inv):
+    say(method, path.rsplit("/", 1)[1])
+    tries[method] += 1
+    fails = tries[method] <= FAILURES.get(SCENARIO, {}).get(method, 0)
+    # The connection brings the name, if it comes about at all.
+    if "Name" not in devices[path] and not (fails and SCENARIO == "away"):
+        change(path, Name=NAMES[path])
+    # (A joystick may wait for someone to confirm that it is the right one.)
+    if (path, SCENARIO) != (JOYSTICK, "joystick"):
+        later(100, answer, inv, fails)
 
 
 def on_set(_c, _s, path, _i, name, value):

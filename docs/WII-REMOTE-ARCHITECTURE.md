@@ -193,6 +193,12 @@ pairs, trusts and connects it. BlueZ's own `autopair` plugin answers with the PI
 there is no pairing agent and no Bluetooth code of our own. The TV itself never
 becomes visible. *Forget* asks first, then removes the pairing.
 
+BlueZ asks for a device's name only when a search of ten seconds is over, and the
+remote answers for no more than twenty. So the helper starts as soon as a device of a
+Wii Remote's kind answers (class `0x002504` or `0x000508`), and the connection brings
+the name. Only with the right one is the device trusted. Anything else is dropped and
+forgotten again, and the search goes on.
+
 **Settings** (`wiimote/config.rs`) are in `~/.config/catostv/wiimote.conf`: versioned
 text, written atomically, checked line by line when read. A damaged line costs only
 that line. Shipped profiles are written only when somebody changed them, so an update

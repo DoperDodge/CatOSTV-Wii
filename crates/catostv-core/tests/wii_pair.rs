@@ -76,7 +76,7 @@ fn run(python: &str, scenario: &str, closed_after: Option<Duration>) -> Outcome 
     let mut helper = Command::new(python)
         .arg("-I")
         .arg(repo("target-root/usr/local/lib/catostv/wii-pair"))
-        .arg("5")
+        .arg(if scenario == "joystick" { "20" } else { "5" })
         .env("DBUS_SYSTEM_BUS_ADDRESS", &address)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -146,21 +146,42 @@ fn wii_pair_finds_pairs_and_connects() {
                 assert_eq!(o.asked, asked, "{scenario}");
             });
         };
+        // It is trusted once it has said its name, which comes while the
+        // first pairing is under way.
         let calls = |before: &[&str], pairs: usize, connects: usize| -> Vec<String> {
             let mut v: Vec<String> = SEARCH.iter().chain(before).map(|s| s.to_string()).collect();
+            v.push(format!("Pair {DEVICE}"));
             v.push("Set Trusted True".into());
-            v.extend(vec![format!("Pair {DEVICE}"); pairs]);
+            v.extend(vec![format!("Pair {DEVICE}"); pairs - 1]);
             v.push("StopDiscovery".into());
             v.extend(vec![format!("Connect {DEVICE}"); connects]);
             v
         };
-        // The speaker found first is left alone; the name comes later.
+        // The speaker found first is left alone. A Wii Remote is known by
+        // the kind of device it is, long before the search has its name.
         connected("new", calls(&[], 1, 1));
+        connected("plus", calls(&[], 1, 1));
         connected("pairs-late", calls(&[], 2, 1));
         connected("connects-late", calls(&[], 1, 3));
+        // Or by its name, if that is what comes first.
+        let mut named = calls(&[], 1, 1);
+        named.swap(2, 3);
+        connected("named", named);
         // An old pairing is void once the remote is in pairing mode again.
         let forget = format!("RemoveDevice /org/bluez/hci0/{DEVICE}");
         connected("known", calls(&[&forget], 1, 1));
+        // Another joystick in pairing mode: never trusted, not kept, not
+        // asked again, and no reason to stop looking.
+        const JOYSTICK: &str = "dev_66_55_44_33_22_11";
+        let pair = format!("Pair {JOYSTICK}");
+        let forget = format!("RemoveDevice /org/bluez/hci0/{JOYSTICK}");
+        let again = ["StopDiscovery", "StartDiscovery"];
+        let once = [&[&*pair, &*forget], &again[..]].concat();
+        connected("joystick-refuses", calls(&once, 1, 1));
+        // (That one shows up a round later still.)
+        connected("joystick", calls(&[&once[..], &again].concat(), 1, 1));
+        // Out of reach before it could say its name: the next answer counts.
+        connected("away", calls(&[&format!("Pair {DEVICE}")], 1, 1));
 
         let failed = |scenario: &'static str, said: &'static [&'static str]| {
             s.spawn(move || {

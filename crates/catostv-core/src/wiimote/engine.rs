@@ -1344,12 +1344,20 @@ impl Engine {
 
     /// Bring the hand up to date.
     fn show(&mut self, now: f64, out: &mut Vec<Out>) {
-        let pose = self.tracker.tick(now).filter(|_| self.hand_wanted());
-        let Some(p) = pose else {
+        let seen = self.tracker.tick(now);
+        let Some(p) = seen.filter(|_| self.hand_wanted()) else {
             if self.pose.is_some() {
                 self.hide(out);
+                if seen.is_none() && self.tracker.lies() {
+                    // Nobody moved it. A bar that comes and goes would show
+                    // it there over and over again.
+                    self.waiting = Some(Waiting {
+                        anchor: Some(self.tracker.at()),
+                        far: IDLE,
+                    });
+                }
             }
-            if let Some(w) = &mut self.waiting {
+            if let Some(w) = self.waiting.as_mut().filter(|w| w.far >= ASIDE) {
                 w.anchor = None;
             }
             return;
@@ -1980,6 +1988,49 @@ mod tests {
         assert!(rig.e.camera_wanted(rig.now));
     }
 
+    /// One of the lights is at the edge of the camera's view, somebody walks
+    /// about in front of the bar, or the bar is as far away as can be seen.
+    #[test]
+    fn a_remote_is_not_in_use_because_lights_come_and_go() {
+        for one in [true, false] {
+            for (gone, there) in [(0.03, 0.3), (0.1, 5.0), (0.5, 0.5), (2.0, 2.0)] {
+                let note = format!("one: {one}, {gone} s of {}", gone + there);
+                let blinks = |rig: &mut Rig, secs: f64| {
+                    for _ in 0..(secs / (gone + there)) as usize {
+                        rig.room.covered = one.then_some(1);
+                        rig.room.off = !one;
+                        rig.run(gone);
+                        rig.room.covered = None;
+                        rig.room.off = false;
+                        rig.run(there);
+                    }
+                };
+                for screen in [in_shell(), in_app("firefox", true)] {
+                    let shell = screen.front == Front::Shell;
+                    let mut rig = Rig::new(Config::default(), screen);
+                    rig.r.noise = 1;
+                    rig.r.flicker = 40;
+                    rig.r.roll = 0.2;
+                    rig.point(0.8, 0.2);
+                    blinks(&mut rig, 30.0);
+                    // In an app it stays where it is as long as it can be
+                    // seen, but doesn't come and go over a film.
+                    let seen = one || gone < super::super::pointer::LOST_SECS;
+                    assert_eq!(rig.e.hand().is_some(), !shell && seen, "{note}");
+                    rig.all();
+                    blinks(&mut rig, 60.0);
+                    assert_eq!(rig.all(), vec![], "{note}");
+                    let off = rig.e.switch_off_at().expect("a time");
+                    assert!(off < rig.now + 900.0 - 60.0, "{note}");
+                    // Taken up again.
+                    rig.point(0.5, 0.5);
+                    let p = rig.e.hand().expect("a hand");
+                    assert!((p.x - 0.5).hypot(p.y - 0.5) < 0.02, "{note}: {p:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn an_unused_remote_is_switched_off() {
         let mut rig = Rig::new(Config::default(), in_shell());
@@ -2151,7 +2202,7 @@ mod tests {
         rig.r.yaw = 1.2;
         rig.run(1.0);
         assert_eq!(rig.did(), vec![Out::Park]);
-        rig.point(0.5, 0.5);
+        rig.point(0.4, 0.5);
         rig.all();
         rig.show(in_app("firefox", false));
         assert_eq!(rig.all(), vec![Out::Park]);

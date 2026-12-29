@@ -192,7 +192,8 @@ impl Camera {
 #[derive(Debug, Clone, Copy)]
 struct Light {
     at: P,
-    seen: f64,
+    /// When it was seen there; nothing while it is out of view.
+    seen: Option<f64>,
     /// Where it is on average, and the area that has been in since then.
     mean: P,
     area: (P, P),
@@ -203,29 +204,43 @@ impl Light {
     fn new(at: P, now: f64) -> Self {
         Self {
             at,
-            seen: now,
+            seen: Some(now),
             mean: at,
             area: (at, at),
             since: now,
         }
     }
 
-    fn goes_to(&self, at: P, now: f64) -> Self {
-        // Only changes are reported: until now it was where it was.
-        let k = 1.0 - (-(now - self.seen) / FLICKER_SECS).exp();
+    fn goes_to(&mut self, at: P, now: f64) {
+        self.stays(now);
+        self.at = at;
+        self.seen = Some(now);
+        // Nobody waits for the average when it goes far.
+        if len(sub(at, self.mean)) > 1.5 * FLICKER {
+            self.since = now;
+        }
+    }
+
+    /// Out of view. If it comes back where it was, it has not moved.
+    fn goes_out(&mut self, now: f64) {
+        self.stays(now);
+        self.seen = None;
+    }
+
+    /// Only changes are reported: until now it was where it was.
+    fn stays(&mut self, now: f64) {
+        let Some(seen) = self.seen else { return };
+        let k = 1.0 - (-(now - seen) / FLICKER_SECS).exp();
         let mean = add(self.mean, scale(sub(self.at, self.mean), k));
         let (from, to) = self.area;
-        let from = (from.0.min(mean.0), from.1.min(mean.1));
-        let to = (to.0.max(mean.0), to.1.max(mean.1));
-        let left = len(sub(to, from)) > FLICKER;
-        // Nobody waits for the average when it goes far.
-        let goes = left || len(sub(at, mean)) > 1.5 * FLICKER;
-        Self {
-            at,
-            seen: now,
-            mean,
-            area: if left { (mean, mean) } else { (from, to) },
-            since: if goes { now } else { self.since },
+        self.mean = mean;
+        self.area = (
+            (from.0.min(mean.0), from.1.min(mean.1)),
+            (to.0.max(mean.0), to.1.max(mean.1)),
+        );
+        if len(sub(self.area.1, self.area.0)) > FLICKER {
+            self.area = (mean, mean);
+            self.since = now;
         }
     }
 
@@ -416,8 +431,10 @@ pub struct Tracker {
     /// ([`Self::give_way`]).
     lamp: bool,
     lost_at: f64,
-    /// The lights of the bar that are in view.
+    /// The lights of the bar, also while one is out of view, and whether
+    /// those in view were at rest when they were last seen.
     lights: [Option<Light>; 2],
+    lies: bool,
     gravity: Gravity,
     /// What the accelerometer's roll is off by, learned from the bar.
     roll_error: f64,
@@ -469,6 +486,7 @@ impl Tracker {
             lamp: false,
             lost_at: f64::NEG_INFINITY,
             lights: [None; 2],
+            lies: false,
             gravity: Gravity::default(),
             roll_error: 0.0,
             gyro: Gyro::default(),
@@ -502,6 +520,8 @@ impl Tracker {
         self.aspect = aspect;
         if self.tracked {
             self.aim_at_screen();
+        } else {
+            self.forget_lights();
         }
     }
 
@@ -528,6 +548,9 @@ impl Tracker {
         self.settling = false;
         let dots = self.picture.seen();
         let Some(bar) = self.find_bar(&dots, now) else {
+            for light in self.lights.iter_mut().flatten() {
+                light.goes_out(now);
+            }
             if self.tracked {
                 self.tracked = false;
                 self.lost_at = now;
@@ -537,12 +560,17 @@ impl Tracker {
         let guessing = self.tracked && self.bar.is_some_and(|b| b.both() != bar.both());
         self.bar = Some(bar);
         for (light, seen) in self.lights.iter_mut().zip(bar.lights) {
-            *light = seen.map(|at| match light {
-                Some(light) => light.goes_to(at, now),
-                None => Light::new(at, now),
-            });
+            match (light, seen) {
+                (Some(light), Some(at)) => light.goes_to(at, now),
+                (Some(light), None) => light.goes_out(now),
+                (light, seen) => *light = seen.map(|at| Light::new(at, now)),
+            }
         }
-        if self.tracked && self.lights.iter().flatten().all(|l| l.rests(now)) {
+        let mut in_view = (self.lights.iter().flatten()).filter(|l| l.seen.is_some());
+        self.lies = in_view.all(|l| l.rests(now));
+        if self.lies {
+            // So does the hand, also when they were out of view meanwhile.
+            self.tracked = true;
             return;
         }
         self.steer_roll(bar.roll, now);
@@ -615,10 +643,18 @@ impl Tracker {
         self.gyro_at = None;
     }
 
+    /// Something else says where the hand is: when the lights are back, that
+    /// has to be worked out, even if they have not moved.
+    fn forget_lights(&mut self) {
+        self.lights = [None; 2];
+        self.lies = false;
+    }
+
     /// The camera was switched off or the remote is gone.
     pub fn camera_gone(&mut self, now: f64) {
         self.camera = Camera::default();
         self.aim = None;
+        self.forget_lights();
         if self.tracked {
             self.tracked = false;
             self.lost_at = now;
@@ -840,6 +876,8 @@ impl Tracker {
             let c = level(b.centre(), self.roll);
             let here = self.place((c.0 / CAM_W, c.1 / CAM_W));
             self.offset = add(self.offset, sub((0.5, 0.5), here));
+        } else {
+            self.forget_lights();
         }
         self.target = (0.5, 0.5);
         self.tilt = None;
@@ -856,6 +894,7 @@ impl Tracker {
         if !self.tracked {
             self.source = Source::Stick;
             self.target = (0.5, 0.5);
+            self.forget_lights();
             self.land();
         }
     }
@@ -942,6 +981,7 @@ impl Tracker {
         }
         self.source = source;
         self.target = inside(add(self.target, (dx, dy)));
+        self.forget_lights();
     }
 
     // -------------------------------------------------------- output
@@ -1073,6 +1113,11 @@ impl Tracker {
     /// Dots in view (0 to 4) and whether the bar was found among them.
     pub fn signal(&self) -> (usize, bool) {
         (self.camera.dots().count(), self.tracked)
+    }
+
+    /// The remote lay still when it saw a light last.
+    pub fn lies(&self) -> bool {
+        self.lies
     }
 
     /// The bar is in view: both ends, or one that both were seen with. Any
@@ -1539,17 +1584,61 @@ mod tests {
             // The next report puts it right; in between there is none.
             let now = 2.0 * f64::from(i);
             for (there, now) in [((104.0, 50.0), now), (at, now + DT)] {
-                light = light.goes_to(there, now);
+                light.goes_to(there, now);
                 assert!(light.rests(now), "{light:?}");
             }
         }
-        light = light.goes_to((105.0, 50.0), 30.0);
+        light.goes_to((105.0, 50.0), 30.0);
         assert!(!light.rests(30.0));
         // Where it stays it rests again.
         for i in 1..=(LIES_AFTER / DT) as u32 + 50 {
-            light = light.goes_to((105.0, 50.0), 30.0 + f64::from(i) * DT);
+            light.goes_to((105.0, 50.0), 30.0 + f64::from(i) * DT);
         }
         assert!(light.rests(30.5 + LIES_AFTER), "{light:?}");
+        // One that is out of view doesn't move either, whatever was seen of
+        // it last; but it can be back somewhere else.
+        for i in 40..60 {
+            light.goes_to((103.0 + f64::from(i % 5), 50.0), f64::from(i));
+            light.goes_out(f64::from(i) + DT);
+            assert!(light.rests(f64::from(i) + 0.5), "{light:?}");
+        }
+        light.goes_to((112.0, 50.0), 60.0);
+        assert!(!light.rests(60.0));
+    }
+
+    /// What moved the hand while the bar was out of view has no say when it
+    /// is back, however still the remote lay before.
+    #[test]
+    fn after_a_rest_the_bar_says_where_the_hand_is() {
+        type Happens = fn(&mut Rig);
+        let meanwhile: [(&str, Happens); 6] = [
+            ("nothing", |_| {}),
+            ("a stick", |r| r.t.nudge(0.2, 0.1)),
+            ("a press", |r| r.t.appear()),
+            ("the middle", |r| r.t.recenter()),
+            ("the camera was off", |r| r.t.camera_gone(r.now)),
+            ("other settings", |r| {
+                r.t.settings.sensitivity = 80;
+                r.t.configure(&r.t.settings.clone(), 16.0 / 9.0);
+            }),
+        ];
+        for (what, happens) in meanwhile {
+            let mut rig = Rig::new(PointerSettings::default());
+            rig.point(0.4, 0.6);
+            rig.hold(10.0);
+            rig.room.off = true;
+            rig.hold(1.0);
+            happens(&mut rig);
+            rig.hold(0.1);
+            rig.room.off = false;
+            let p = rig.hold(1.0).expect("a hand");
+            assert!(rig.t.aim().is_some(), "{what}");
+            // Like one that has seen nothing of all this.
+            let mut fresh = Rig::new(rig.t.settings.clone());
+            fresh.room.bar = rig.room.bar;
+            let q = fresh.point(0.4, 0.6);
+            assert!((p.x - q.x).hypot(p.y - q.y) < 0.002, "{what}: {p:?} {q:?}");
+        }
     }
 
     /// A slow movement is one, too: it is left behind by two pixels at most.

@@ -1431,3 +1431,117 @@ fn every_row_has_an_icon_or_is_a_heading_or_an_app() {
     }
     assert!(seen > 60, "{seen}");
 }
+
+/// Somebody presses anything anywhere on these pages, while remotes come and
+/// go. Nothing breaks, whatever is saved can be read again, and Back always
+/// leads out.
+#[test]
+fn whatever_is_pressed_on_these_pages() {
+    for evening in 1..=20u32 {
+        let mut seed = evening.wrapping_mul(2_654_435_769);
+        let mut any = move |n: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % n
+        };
+        let mut f = connected();
+        let mut s = open(&mut f);
+        let mut now = 1.0;
+        for _ in 0..500 {
+            match any(24) {
+                0..=3 => _ = go(&mut s, &mut f, &[Down]),
+                4 => _ = go(&mut s, &mut f, &[Up]),
+                5 | 6 => _ = go(&mut s, &mut f, &[Right]),
+                7 => _ = go(&mut s, &mut f, &[Left]),
+                8..=12 => _ = go(&mut s, &mut f, &[Ok]),
+                13 => _ = go(&mut s, &mut f, &[Back]),
+                14..=16 => {
+                    let i = any(24);
+                    let target = match any(6) {
+                        0 | 1 => Target::SettingsRow(i),
+                        2 => Target::SettingsLevel(i, any(101) as u8),
+                        3 => Target::OverlayKey(any(5), any(10)),
+                        4 if any(4) == 0 => Target::Outside,
+                        _ => Target::Item(i),
+                    };
+                    let effects = s.pointer(target, any(3) > 0, &f.ctx());
+                    apply(&mut f, effects);
+                    s.clamp(&f.ctx());
+                }
+                17 | 18 => {
+                    let b = Button::ALL[any(Button::ALL.len())];
+                    let both = [b, Button::ALL[any(11)]];
+                    _ = tap(&mut s, &mut f, &both[..any(2) + 1]);
+                }
+                19 => s.on_wii_pair(match any(4) {
+                    0 => PairEvent::Found,
+                    1 => PairEvent::Connected(MAC.into()),
+                    2 => PairEvent::Failed(PairError::NotFound),
+                    _ => PairEvent::Failed(PairError::NoDriver),
+                }),
+                20 => {
+                    // It is switched off, forgotten, or there again.
+                    let here = any(2) == 0;
+                    match any(3) {
+                        0 => (f.sys.bt_devices, f.sys.bt_details) = Default::default(),
+                        _ => paired(&mut f, here),
+                    }
+                    if let Some(s) = &mut f.sys.wii.status {
+                        s.remotes = if here { vec![remote()] } else { vec![] };
+                    }
+                }
+                21 => {
+                    if any(6) == 0 {
+                        f.sys.wii.status = match f.sys.wii.status {
+                            Some(_) => None,
+                            None => fixture().sys.wii.status,
+                        };
+                    }
+                }
+                _ => {
+                    now += [0.1, 1.0, 5.0][any(3)];
+                    let place = |n: usize| n as f64 / 10.0 - 0.5;
+                    let aim = (any(3) > 0).then(|| Aim {
+                        x: place(any(11)),
+                        y: place(any(11)),
+                    });
+                    let e = [Extension::None, Extension::Nunchuk, Extension::Classic][any(3)];
+                    let switched = any(3) == 0;
+                    if let Some(r) = (f.sys.wii.status.as_mut()).and_then(|s| s.remotes.first_mut())
+                    {
+                        r.bar = aim.is_some();
+                        r.aim = aim;
+                        r.extension = e;
+                        r.switched = switched;
+                        r.battery = [None, Some(0), Some(4)][any(3)];
+                    }
+                    s.on_wii_status(now, &f.sys);
+                }
+            }
+            if f.sys.wii.status.is_none() && any(3) == 0 {
+                f.sys.wii.status = fixture().sys.wii.status;
+            }
+            let ctx = f.ctx();
+            s.clamp(&ctx);
+            let rows = s.settings_rows(&ctx);
+            assert!(rows.is_empty() || s.settings_row < rows.len());
+            if let Some(Overlay::Wii(d)) = s.overlay() {
+                let choices = d.choices(&ctx);
+                assert!(!choices.is_empty() || s.wii_len(d, &ctx) > 0, "{d:?}");
+            }
+            if s.wii_page().is_none() && s.overlay().is_none() {
+                // Out of it, or on another page.
+                s = open(&mut f);
+            }
+        }
+        for _ in 0..60 {
+            go(&mut s, &mut f, &[Back]);
+            now += 2.0;
+            s.on_wii_status(now, &f.sys);
+        }
+        assert!(
+            s.overlay().is_none() && s.wii_page().is_none(),
+            "{:?}",
+            s.overlay()
+        );
+    }
+}

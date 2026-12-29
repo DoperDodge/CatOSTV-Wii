@@ -24,7 +24,7 @@ use catostv_core::display::{self, DisplayPrefs};
 use catostv_core::fin::{self, Fin, FinEffect};
 use catostv_core::first_party;
 use catostv_core::flatpak::{self, InstallPhase, InstallProgress};
-use catostv_core::input::{Action, InputMapper};
+use catostv_core::input::{Action, InputMapper, while_opening};
 use catostv_core::ipc::{self, ShellCommand};
 use catostv_core::jellyfin::{self as jf, Item};
 use catostv_core::key_mapper;
@@ -5628,18 +5628,7 @@ impl eframe::App for ShellApp {
             self.mapper
                 .map(&events, keys::now(&ctx), self.shell.text_mode())
         };
-        // Back or Home while the splash shows: it goes, nothing else happens.
         let mut actions = actions;
-        if self.launching.is_some()
-            && actions
-                .iter()
-                .chain(&self.pending_nav)
-                .any(|a| matches!(a, Action::Back | Action::Home))
-        {
-            actions.clear();
-            self.pending_nav.clear();
-            self.end_launch();
-        }
         if !actions.is_empty() || !self.pending_nav.is_empty() {
             self.keep_volume_panel();
         }
@@ -5677,6 +5666,16 @@ impl eframe::App for ShellApp {
             self.pending_nav.clear();
             p = Default::default();
             self.shell.go_home();
+        }
+        if self.launching.is_some() {
+            actions.append(&mut self.pending_nav);
+            if p.back {
+                actions.push(Action::Back);
+            }
+            p = Default::default();
+            if while_opening(&mut actions) {
+                self.end_launch();
+            }
         }
         if self.saver_due() {
             self.start_saver();

@@ -94,6 +94,17 @@ pub enum Action {
     Erase,
 }
 
+/// While an app's opening picture covers the page, nobody sees what a press
+/// would do there. Back and Home only end the picture, and Quick settings
+/// take its place; the rest is dropped. Returns whether the picture ends.
+pub fn while_opening(actions: &mut Vec<Action>) -> bool {
+    let ends = actions
+        .iter()
+        .any(|a| matches!(a, Action::Back | Action::Home | Action::Quick));
+    actions.retain(|a| *a == Action::Quick);
+    ends
+}
+
 /// Converts raw key events into actions and detects long presses.
 #[derive(Debug, Default, Clone)]
 pub struct InputMapper {
@@ -213,6 +224,27 @@ impl InputMapper {
 mod tests {
     use super::*;
     use RawKey::*;
+
+    #[test]
+    fn behind_an_opening_picture_nothing_is_pressed() {
+        let mut blind = vec![
+            Action::Right,
+            Action::Ok,
+            Action::OkLong,
+            Action::Options,
+            Action::Char('a'),
+        ];
+        assert!(!while_opening(&mut blind));
+        assert_eq!(blind, []);
+        for key in [Action::Back, Action::Home] {
+            let mut actions = vec![Action::Ok, key];
+            assert!(while_opening(&mut actions), "it goes");
+            assert_eq!(actions, [], "and nothing else happens");
+        }
+        let mut quick = vec![Action::Down, Action::Quick];
+        assert!(while_opening(&mut quick));
+        assert_eq!(quick, [Action::Quick]);
+    }
 
     fn tap(m: &mut InputMapper, key: RawKey, t: f64) -> Vec<Action> {
         m.map(

@@ -1130,6 +1130,43 @@ fn profiles_are_used_copied_renamed_and_deleted() {
 }
 
 #[test]
+fn a_copy_is_named_in_the_language_of_the_tv() {
+    let mut f = connected();
+    let mut s = open(&mut f);
+    s.tr = |text| match text {
+        "Pointer and mouse" => "指针和鼠标".into(),
+        t => t.into(),
+    };
+    ok_on(&mut s, &mut f, WiiRow::Buttons);
+    ok_on(&mut s, &mut f, WiiRow::Profile(2));
+    ok_on(&mut s, &mut f, WiiRow::Duplicate);
+    let WiiDialog::Name { osk, .. } = dialog(&s) else {
+        panic!()
+    };
+    assert_eq!(osk.text(), "指针和鼠标 2");
+    let saved = f.sys.wii.config.duplicate("pointer", "指针和鼠标 2");
+    s.handle(Back, &f.ctx());
+    ok_on(&mut s, &mut f, WiiRow::Duplicate);
+    let WiiDialog::Name { osk, .. } = dialog(&s) else {
+        panic!()
+    };
+    assert_eq!(osk.text(), "指针和鼠标 3");
+    // A profile of the user's own keeps the name they gave it.
+    s.handle(Back, &f.ctx());
+    s.handle(Back, &f.ctx());
+    f.sys
+        .wii
+        .config
+        .rename(&saved.unwrap(), "Pointer and mouse");
+    ok_on(&mut s, &mut f, WiiRow::Profile(5));
+    ok_on(&mut s, &mut f, WiiRow::Rename);
+    let WiiDialog::Name { osk, .. } = dialog(&s) else {
+        panic!()
+    };
+    assert_eq!(osk.text(), "Pointer and mouse");
+}
+
+#[test]
 fn hands_off_has_nothing_to_set_up() {
     let mut f = connected();
     // Buttons it was given by hand do nothing: they are not shown.

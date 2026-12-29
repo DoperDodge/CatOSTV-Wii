@@ -1242,7 +1242,7 @@ impl ShellApp {
         let mut app = Self {
             hidden_apps: Vec::new(),
             pin_attempts: Default::default(),
-            shell: Shell::new(),
+            shell: Shell::speaking(catostv::i18n::tr),
             restart_after_update: None,
             updates_checked_at: None,
             catos_apps_checked_at: None,

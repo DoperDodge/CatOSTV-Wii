@@ -69,7 +69,7 @@ impl World {
         })
         .collect();
         let mut w = Self {
-            shell: Shell::new(),
+            shell: Shell::speaking(crate::i18n::tr),
             apps,
             sys: SystemSnapshot {
                 appliance: true,
@@ -336,6 +336,8 @@ fn scenes(mut show: impl FnMut(&str, World)) {
     };
     show("page-buttons-switched", switched());
     show("page-profile-default", switched().ok_on(WiiRow::Profile(0)));
+    // A copy is named in the language of the screen.
+    show("name-of-a-copy", profile(2).ok_on(WiiRow::Duplicate));
     show(
         "page-apps",
         World::connected()

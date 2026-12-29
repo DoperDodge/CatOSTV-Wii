@@ -171,8 +171,8 @@ pub const WII_HELP: [(&str, &str); 7] = [
         "Nintendo's Wii Remote (RVL-CNT-01) and Wii Remote Plus (RVL-CNT-01-TR), with a Nunchuk, Classic Controller or MotionPlus. Many copies work partly or not at all. The Bluetooth adapter has to support Bluetooth Classic, not only Low Energy.",
     ),
     (
-        "The driver is missing",
-        "The kernel's hid-wiimote driver turns the remote into an input device. When this TV says it is missing, update CatosTV and restart.",
+        "Driver or service missing",
+        "The kernel's hid-wiimote driver turns the remote into an input device. When this TV says it is missing, update CatosTV and restart. The Wii Remote service passes on what the remote does. It starts by itself within seconds; if it stays \"Not running\", restart the TV.",
     ),
 ];
 const HELP_FIND: usize = 0;
@@ -1388,7 +1388,7 @@ impl Shell {
                 let copy = id == WiiRow::Duplicate;
                 let mut osk = Osk::new(false, "Save");
                 osk.set_text(&if copy {
-                    copy_name(config, &p.name)
+                    copy_name(config, &profile_text(p, &self.tr))
                 } else {
                     p.name.clone()
                 });

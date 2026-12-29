@@ -1479,6 +1479,9 @@ pub struct Shell {
     pub apk_stack: Vec<(String, usize)>,
     /// Remote key capture as last told to the backend (Key Mapper).
     key_capture: bool,
+    /// Puts an English text into the interface language, where one becomes
+    /// the user's own (the name of a copy).
+    pub tr: fn(&str) -> String,
 }
 
 impl Default for Shell {
@@ -1523,8 +1526,14 @@ pub fn grid_move(i: usize, action: Action, cols: usize, n: usize) -> Option<usiz
 }
 
 impl Shell {
+    /// One that speaks the language of `tr`.
+    pub fn speaking(tr: fn(&str) -> String) -> Self {
+        Self { tr, ..Self::new() }
+    }
+
     pub fn new() -> Self {
         Self {
+            tr: wii::english,
             page: Page::Home,
             top_focus: false,
             top_index: 0,

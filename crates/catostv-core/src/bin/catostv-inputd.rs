@@ -337,7 +337,7 @@ impl Mouse {
             notify(
                 "Mouse pointer on",
                 if points {
-                    "Point with the Wii Remote. The Control Center turns it off."
+                    "Point with the Wii Remote, OK clicks."
                 } else {
                     "Arrows move it, OK clicks, Back turns it off."
                 },

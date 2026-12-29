@@ -267,6 +267,16 @@ mod repo_consistency {
     }
 
     #[test]
+    fn a_release_says_which_edition_it_is() {
+        // A fork's TVs ask the original's server too, until it has its own.
+        // Without this line the next release there would replace the fork.
+        let conf = repo_file("target-root/etc/catostv/updates.conf");
+        assert_eq!(crate::updates::parse_edition(&conf), "wii");
+        assert!(crate::updates::parse_config(&conf).is_some());
+        assert!(repo_file("scripts/make-update.sh").contains("\"edition\": edition"));
+    }
+
+    #[test]
     fn session_daemons_are_supervised() {
         let autostart = repo_file("target-root/home/catostv/.config/labwc/autostart");
         for b in [

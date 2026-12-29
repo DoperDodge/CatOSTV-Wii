@@ -2322,7 +2322,7 @@ fn row_icon(id: settings::RowId) -> Option<&'static str> {
         R::RestartShell => "refresh",
         R::Reboot => "restart",
         R::PowerOff => "power",
-        R::UpdateStatus | R::UpdateCheck | R::UpdateInstall => "download",
+        R::UpdateStatus | R::UpdateCheck | R::UpdateInstall | R::UpdateOther => "download",
         R::Storage => "disk",
         R::ClockFormat => "clock",
         R::HomeBackground => "image",

@@ -163,6 +163,9 @@
 
 # ---- Updates（settings.rs update_rows + updates.rs 错误句）----
 "Updates aren't set up yet": "更新尚未配置"
+"No update for this edition": "此版本系列没有更新"
+"Another edition": "其他版本系列"
+"Installing it would replace this one and what it adds": "安装它会取代当前系列及其新增功能"
 "Check for updates": "检查更新"
 "Waits until nothing is playing; the TV restarts its interface": "等到没有内容播放时再安装；电视会重启界面"
 "Can't reach the update server": "无法连接更新服务器"

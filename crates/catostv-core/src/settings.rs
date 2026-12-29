@@ -347,6 +347,8 @@ pub enum RowId {
     UpdateStatus,
     UpdateCheck,
     UpdateInstall,
+    /// The newest release is of another edition.
+    UpdateOther,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1038,6 +1040,7 @@ fn update_rows(sys: &SystemSnapshot) -> Vec<Row> {
         (_, _, Some(Ok(Check::NotSetUp))) => "Updates aren't set up yet".into(),
         (_, _, Some(Ok(Check::UpToDate(_)))) => "Up to date".into(),
         (_, _, Some(Ok(Check::Available(m)))) => format!("Version {} is available", m.version),
+        (_, _, Some(Ok(Check::Other(_)))) => "No update for this edition".into(),
         (_, _, Some(Err(e))) => e.clone(),
         _ => String::new(),
     };
@@ -1057,6 +1060,17 @@ fn update_rows(sys: &SystemSnapshot) -> Vec<Row> {
             "Waits until nothing is playing; the TV restarts its interface",
             "",
             RowKind::Primary,
+        ));
+    }
+    if let Some(Ok(Check::Other(m))) = &u.check
+        && !running
+    {
+        v.push(row(
+            RowId::UpdateOther,
+            &format!("CatosTV {}", m.version),
+            "Installing it would replace this one and what it adds",
+            "Another edition",
+            RowKind::Info,
         ));
     }
     if !running {

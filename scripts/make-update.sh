@@ -8,8 +8,8 @@
 # scripts/publish-update.sh OUTDIR. GPG_PASSPHRASE (if set) unlocks the key.
 #
 # Writes to OUTDIR: catostv-<VERSION>.tar.zst (bin/ + root/, the files the
-# installer would copy), manifest.json (version, Arch Linux Archive day,
-# release notes, one per line of NOTES.txt, package URL and sha256) and
+# installer would copy), manifest.json (version, edition, Arch Linux Archive
+# day, release notes, one per line of NOTES.txt, package URL and sha256) and
 # manifest.json.sig (gpg --detach-sign with KEYID). Upload all three to
 # --base-url; TVs read <base-url>/manifest.json (/etc/catostv/updates.conf).
 # The archive day must be one the build was tested with: every TV moves to
@@ -38,6 +38,8 @@ curl -fsI "https://archive.archlinux.org/repos/$DATE/core/os/x86_64/" >/dev/null
   || { echo "no Arch Linux Archive snapshot for $DATE" >&2; exit 1; }
 
 VERSION="$(tr -d '[:space:]' < VERSION)"
+# TVs only take releases of their own edition (none for the original).
+EDITION="$(sed -n 's/^edition *= *//p' target-root/etc/catostv/updates.conf)"
 BINS=(catostv-shell catostv-ctl catostv-diag catostv-inputd catostv-cecd catostv-castd catostv-remoted catostv-wlfilter)
 CATOSTV_COMMIT="$(git rev-parse --short HEAD)" cargo build --release --workspace --bins
 
@@ -59,12 +61,13 @@ PKG="catostv-$VERSION-$(git rev-parse --short=8 HEAD).tar.zst"
 tar --zstd -cf "$OUT/$PKG" -C "$STAGE" --owner=0 --group=0 bin root
 SHA="$(sha256sum "$OUT/$PKG" | cut -d' ' -f1)"
 
-python3 -I - "$OUT/manifest.json" "$VERSION" "$DATE" "$NOTES" "$BASE/$PKG" "$SHA" <<'PY'
+python3 -I - "$OUT/manifest.json" "$VERSION" "$DATE" "$NOTES" "$BASE/$PKG" "$SHA" "$EDITION" <<'PY'
 import json, sys
-out, version, date, notes, url, sha = sys.argv[1:]
+out, version, date, notes, url, sha, edition = sys.argv[1:]
 lines = [l.strip() for l in open(notes) if l.strip()]
-json.dump({"version": version, "archive_date": date, "notes": lines,
-           "package": {"url": url, "sha256": sha}}, open(out, "w"), indent=2)
+json.dump({"version": version, "edition": edition, "archive_date": date,
+           "notes": lines, "package": {"url": url, "sha256": sha}},
+          open(out, "w"), indent=2)
 PY
 gpg --batch --yes ${GPG_PASSPHRASE:+--pinentry-mode loopback --passphrase-fd 3} --local-user "$KEY" --detach-sign -o "$OUT/manifest.json.sig" "$OUT/manifest.json" 3<<<"${GPG_PASSPHRASE:-}"
 echo "Made $OUT/$PKG, manifest.json, manifest.json.sig, upload them to $BASE/"

@@ -2006,6 +2006,28 @@ fn updates_page_offers_the_found_version() {
 }
 
 #[test]
+fn a_release_of_another_edition_is_said_but_not_offered() {
+    let mut f = Fixture::new();
+    f.sys.updates.check = Some(Result::Ok(crate::updates::Check::Other(
+        crate::updates::Manifest {
+            version: "9.0.0".into(),
+            ..Default::default()
+        },
+    )));
+    let rows = crate::settings::rows(Category::Updates, &f.ctx());
+    let ids: Vec<RowId> = rows.iter().map(|r| r.id).collect();
+    assert_eq!(
+        ids,
+        [RowId::UpdateStatus, RowId::UpdateOther, RowId::UpdateCheck]
+    );
+    assert_eq!(rows[0].value, "No update for this edition");
+    assert_eq!(rows[1].title, "CatosTV 9.0.0");
+    let mut s = Shell::new();
+    open_settings(&mut s, &f, Category::Updates);
+    assert_eq!(press(&mut s, &f, &[Down, Ok]), vec![]);
+}
+
+#[test]
 fn android_try_again_keeps_the_store() {
     // E: after a failed setup, "Try again" starts the setup again with the
     // store chosen before, instead of asking for the store again.

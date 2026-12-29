@@ -1140,7 +1140,7 @@ impl Engine {
         // (The last report may be old: a remote that lies still sends none.)
         self.look_for_bar(now);
         self.tracker.camera_frame(now);
-        self.bar_known |= self.tracker.both_ends();
+        self.bar_known |= self.sees_bar();
         self.look_for_bar(now);
         self.tick(now)
     }
@@ -1476,9 +1476,9 @@ impl Engine {
         self.pose.map(|p| p.source)
     }
 
-    /// It points at the bar (a remote that never saw one looks at a lamp).
+    /// It points at the bar (and not at a lamp).
     pub fn sees_bar(&self) -> bool {
-        self.bar_known && self.tracker.signal().1
+        self.tracker.sees_bar()
     }
 
     pub fn current_capture(&self) -> Capture {
@@ -2200,6 +2200,158 @@ mod tests {
         assert!(steers(&mut rig));
     }
 
+    /// The pointer goes where the arrows say, all four ways.
+    fn the_d_pad_moves_the_pointer(rig: &mut Rig, about: &str) {
+        for (b, x, y) in [
+            (Button::Right, 1.0, 0.0),
+            (Button::Up, 0.0, -1.0),
+            (Button::Left, -1.0, 0.0),
+            (Button::Down, 0.0, 1.0),
+        ] {
+            let from = rig.e.hand().expect(about);
+            rig.down(b);
+            rig.run(0.4);
+            rig.up(b);
+            rig.run(1.0);
+            let to = rig.e.hand().expect(about);
+            let (dx, dy) = (to.x - from.x, to.y - from.y);
+            assert!(dx * x + dy * y > 0.02, "{about}, {b:?}: {dx} {dy}");
+            // (The jitter filter lets it lag a little.)
+            assert!((dx * y + dy * x).abs() < 0.01, "{about}, {b:?}: {dx} {dy}");
+        }
+    }
+
+    /// To the camera a lamp or the sun in the window is a light like those of
+    /// the sensor bar.
+    #[test]
+    fn a_lamp_does_not_take_the_pointer_from_the_d_pad() {
+        // In the middle, further up, and so far to the side that the hand
+        // would be beside the screen.
+        for lamp in [[0.0, 0.0, 0.0], [0.4, 0.3, 0.0], [0.8, 0.0, 0.0]] {
+            let mut rig = Rig::new(Config::default(), in_shell());
+            rig.room.off = true;
+            rig.room.others = vec![lamp];
+            rig.run(0.5);
+            assert_eq!(rig.e.tracker().signal(), (1, true), "the best guess");
+            rig.show(in_app("firefox", true));
+            rig.run(1.0);
+            assert!(!rig.e.points() && !rig.e.sees_bar());
+            // A shows the pointer where the lamp doesn't.
+            if rig.e.hand().is_none() {
+                rig.tap(Button::A);
+            }
+            the_d_pad_moves_the_pointer(&mut rig, &format!("{lamp:?}"));
+            // It stays there however the remote is held meanwhile.
+            let at = rig.e.hand().unwrap();
+            rig.r.yaw += 0.1;
+            rig.run(0.5);
+            let still = rig.e.hand().unwrap();
+            assert_eq!((still.x, still.y), (at.x, at.y));
+            rig.all();
+            rig.tap(Button::A);
+            assert_eq!(rig.did(), click(MouseButton::Left));
+            // Two lights are a sensor bar: that one has the last word.
+            rig.room.others.clear();
+            rig.room.off = false;
+            rig.point(0.3, 0.6);
+            let p = rig.e.hand().unwrap();
+            assert!(
+                (p.x - 0.3).abs() < 0.03 && (p.y - 0.6).abs() < 0.05,
+                "{p:?}"
+            );
+            assert!(rig.e.points() && rig.e.sees_bar());
+        }
+    }
+
+    #[test]
+    fn a_lamp_is_no_sensor_bar_just_because_there_was_one() {
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.room.others = vec![[0.5, 0.2, 0.0]];
+        rig.point(0.5, 0.5);
+        assert!(rig.e.sees_bar());
+        // It goes off, and somebody goes on with the D-pad.
+        rig.room.off = true;
+        rig.run(1.0);
+        assert_eq!(rig.e.tracker().signal().0, 1);
+        assert!(!rig.e.sees_bar());
+        assert!(rig.e.points(), "it may only be out of view");
+        rig.tap(Button::Down);
+        rig.run(0.1);
+        assert!(!rig.e.points());
+        rig.show(in_app("firefox", true));
+        rig.run(0.5);
+        the_d_pad_moves_the_pointer(&mut rig, "off");
+        rig.all();
+        rig.tap(Button::B);
+        assert_eq!(rig.did(), vec![Out::MouseMode(false)]);
+    }
+
+    #[test]
+    fn one_end_of_the_bar_is_enough_once_both_were_seen() {
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.point(0.5, 0.5);
+        // Something stands before one end.
+        for end in [0, 1] {
+            rig.room.covered = Some(end);
+            rig.point(0.3, 0.4);
+            rig.point(0.7, 0.6);
+            assert_eq!(rig.e.tracker().signal(), (1, true));
+            assert!(rig.e.sees_bar(), "end {end} is covered");
+            rig.room.covered = None;
+            rig.point(0.5, 0.5);
+        }
+        // A flick of the wrist takes it far across the picture.
+        rig.room.covered = Some(0);
+        rig.run(0.1);
+        for far in [0.2, -0.3, 0.1] {
+            rig.r.yaw += far;
+            rig.run(0.1);
+            assert!(rig.e.sees_bar(), "{far}");
+        }
+        // With a lamp in view it could be that one.
+        rig.room.others = vec![[0.5, 0.2, 0.0]];
+        rig.room.covered = None;
+        rig.run(0.1);
+        rig.room.off = true;
+        rig.run(0.1);
+        assert_eq!(rig.e.tracker().signal(), (1, true));
+        assert!(!rig.e.sees_bar());
+        // Lowered for a moment.
+        rig.room = Room::default();
+        rig.point(0.5, 0.5);
+        rig.room.covered = Some(0);
+        rig.run(0.1);
+        rig.r.yaw += 1.0;
+        rig.run(1.0);
+        assert!(!rig.e.sees_bar());
+        rig.r.yaw -= 1.0;
+        rig.run(0.1);
+        assert!(rig.e.sees_bar());
+        // But not for ever: it may be a lamp after all.
+        rig.run(70.0);
+        assert_eq!(rig.e.tracker().signal(), (1, true));
+        assert!(!rig.e.sees_bar());
+
+        // It was never more than one: the hand follows it until the arrows
+        // are used, and again on the next screen.
+        let mut rig = Rig::new(Config::default(), in_app("firefox", true));
+        rig.room.covered = Some(0);
+        rig.point(0.5, 0.5);
+        let from = rig.e.hand().unwrap().x;
+        rig.point(0.7, 0.5);
+        assert!(rig.e.hand().unwrap().x > from + 0.1);
+        rig.tap(Button::Left);
+        rig.run(0.5);
+        let from = rig.e.hand().unwrap().x;
+        rig.point(0.5, 0.5);
+        assert_eq!(rig.e.hand().unwrap().x, from);
+        rig.show(in_shell());
+        rig.run(0.5);
+        let from = rig.e.hand().unwrap().x;
+        rig.point(0.7, 0.5);
+        assert!(rig.e.hand().unwrap().x > from + 0.1);
+    }
+
     #[test]
     fn a_stick_for_the_hand_counts_while_it_is_there() {
         let mut c = Config::default();
@@ -2209,6 +2361,18 @@ mod tests {
         assert!(rig.e.points());
         rig.tap(Button::Up);
         assert_eq!(rig.did(), key(KEY_UP));
+        // It moves the hand with a lamp in view, too.
+        rig.room.off = true;
+        rig.room.others = vec![[0.0, 0.0, 0.0]];
+        rig.run(0.5);
+        let from = rig.e.hand().unwrap().x;
+        rig.stick(90, 0);
+        rig.run(0.5);
+        rig.stick(0, 0);
+        assert!(rig.e.hand().unwrap().x > from + 0.1);
+        rig.room.others.clear();
+        rig.run(0.5);
+        rig.all();
         // Without the Nunchuk only the arrows are left to move it.
         rig.e.extension(Extension::None, rig.now);
         assert!(!rig.e.points());

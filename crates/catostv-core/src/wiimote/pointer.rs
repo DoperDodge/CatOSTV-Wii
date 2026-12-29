@@ -185,11 +185,27 @@ struct Seen {
     ends: [P; 2],
     roll: f64,
     at: f64,
-    /// Both ends were seen (not worked out from one).
-    both: bool,
+    /// When both ends were in view; one of them may have left it since. Never:
+    /// it is a single light, a lamp perhaps.
+    both_at: f64,
+    /// There was no other light.
+    alone: bool,
 }
 
+/// One end of the bar is known to be that for so long without the other.
+const SURE_SECS: f64 = 60.0;
+
 impl Seen {
+    /// Both ends were seen (not worked out from one).
+    fn both(&self) -> bool {
+        self.both_at == self.at
+    }
+
+    /// It is the bar.
+    fn sure(&self) -> bool {
+        self.at - self.both_at < SURE_SECS
+    }
+
     fn centre(&self) -> P {
         scale(add(self.ends[0], self.ends[1]), 0.5)
     }
@@ -331,8 +347,11 @@ pub struct Tracker {
 
     camera: Camera,
     bar: Option<Seen>,
-    /// The bar is in view right now.
+    /// The bar is in view right now, or a light that may be one end of it.
     tracked: bool,
+    /// Such a light was a lamp: something else moves the hand
+    /// ([`Self::give_way`]).
+    lamp: bool,
     lost_at: f64,
     gravity: Gravity,
     /// What the accelerometer's roll is off by, learned from the bar.
@@ -380,6 +399,7 @@ impl Tracker {
             camera: Camera::default(),
             bar: None,
             tracked: false,
+            lamp: false,
             lost_at: f64::NEG_INFINITY,
             gravity: Gravity::default(),
             roll_error: 0.0,
@@ -438,7 +458,7 @@ impl Tracker {
             }
             return;
         };
-        let guessing = self.tracked && self.bar.is_some_and(|b| b.both != bar.both);
+        let guessing = self.tracked && self.bar.is_some_and(|b| b.both() != bar.both());
         self.bar = Some(bar);
         self.steer_roll(bar.roll, now);
         let c = level(bar.centre(), self.roll);
@@ -522,8 +542,20 @@ impl Tracker {
     /// Move the hand by a share of the screen (stick, D-pad). Does nothing
     /// while the sensor bar says where it is.
     pub fn nudge(&mut self, dx: f64, dy: f64) {
+        self.give_way();
         if !self.tracked {
             self.relative(dx, dy, Source::Stick);
+        }
+    }
+
+    /// The hand is moved without the bar. A single light that nobody knows to
+    /// be one end of it doesn't hold it back: it is a lamp, until both ends
+    /// are in view or the hand is put away.
+    fn give_way(&mut self) {
+        if self.tracked && !self.sees_bar() {
+            self.lamp = true;
+            self.tracked = false;
+            self.lost_at = self.bar.map_or(self.lost_at, |b| b.at);
         }
     }
 
@@ -558,7 +590,8 @@ impl Tracker {
                     ends,
                     roll,
                     at: now,
-                    both: true,
+                    both_at: now,
+                    alone: dots.len() == 2,
                 };
                 // Level, and as wide as a bar a few steps away looks (its
                 // own lights close by, or a lamp across the room, are not).
@@ -575,6 +608,7 @@ impl Tracker {
             }
         }
         if let Some((_, seen)) = best {
+            self.lamp = false;
             self.width = seen.width();
             if let Some(r) = self.gravity.roll() {
                 // Accelerometers are a few degrees off; the bar is level.
@@ -584,6 +618,9 @@ impl Tracker {
                 }
             }
             return Some(seen);
+        }
+        if self.lamp {
+            return None;
         }
         self.one_light(dots, recent, expected, now)
     }
@@ -622,11 +659,15 @@ impl Tracker {
                 [sub(dot, half), add(dot, half)]
             }
         };
+        // It goes on from the bar: where one end was, or with nothing else it
+        // could be.
+        let known = recent.filter(|b| near.is_some() || self.tracked && b.alone);
         Some(Seen {
             ends,
             roll,
             at: now,
-            both: false,
+            both_at: known.map_or(f64::NEG_INFINITY, |b| b.both_at),
+            alone: dots.len() == 1,
         })
     }
 
@@ -718,7 +759,11 @@ impl Tracker {
     /// Show the hand without a sensor bar, in the middle, for
     /// [`Self::nudge`] to move.
     pub fn appear(&mut self) {
-        if !self.tracked && !self.shown {
+        if self.shown {
+            return;
+        }
+        self.give_way();
+        if !self.tracked {
             self.source = Source::Stick;
             self.target = (0.5, 0.5);
             self.land();
@@ -728,6 +773,7 @@ impl Tracker {
     /// Take a hand that was moved with [`Self::nudge`] off the screen until
     /// it is moved again.
     pub fn put_away(&mut self) {
+        self.lamp = false;
         if self.source == Source::Stick {
             self.source = Source::Infrared;
             self.shown = false;
@@ -931,9 +977,10 @@ impl Tracker {
         (self.camera.dots().count(), self.tracked)
     }
 
-    /// Both ends of the bar are in view: more than a lamp somewhere.
-    pub fn both_ends(&self) -> bool {
-        self.tracked && self.bar.is_some_and(|b| b.both)
+    /// The bar is in view: both ends, or one that both were seen with. Any
+    /// other light may be a lamp.
+    pub fn sees_bar(&self) -> bool {
+        self.tracked && self.bar.is_some_and(|b| b.sure())
     }
 
     /// Where the remote points, steadied, for calibration.

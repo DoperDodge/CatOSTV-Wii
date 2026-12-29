@@ -153,7 +153,10 @@ switches it off. With one bar of four left, a note says so once per connection.
 
 1. **Dots → bar.** The pair of dots that looks most like the bar: level (the
    accelerometer knows which way is down), where it was a moment ago, and as wide.
-   One dot is enough while the other is out of view.
+   One dot is enough while the other is out of view: if it is where an end of the bar
+   was, or nothing else was in view, and not for longer than a minute. Any other
+   single dot may be a lamp or the sun. The hand follows it as the best guess (one
+   end of a bar can be covered from the start), until the D-pad or a stick is used.
 2. **Bar → aim.** The middle of the bar, turned back by the remote's roll.
 3. **Aim → screen.** Calibration asks for four targets and keeps the screen's four
    corners as the camera sees them. Two would do for somebody right in front of the

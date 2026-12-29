@@ -5669,10 +5669,10 @@ impl eframe::App for ShellApp {
         }
         if self.launching.is_some() {
             actions.append(&mut self.pending_nav);
-            if p.back {
+            if std::mem::take(&mut p.back) {
                 actions.push(Action::Back);
             }
-            p = Default::default();
+            (p.click, p.wheel) = (None, 0);
             if while_opening(&mut actions) {
                 self.end_launch();
             }
@@ -6025,6 +6025,10 @@ impl eframe::App for ShellApp {
             || self.animating()
             || now.duration_since(self.page_since).as_secs_f32() < 0.3;
         self.hits = c.take_hits();
+        if self.launching.is_some() {
+            // Its picture covers them.
+            self.hits.clear();
+        }
         if self.saver.is_none() && !frame_blank {
             let target = self.under_hand().is_some_and(|t| self.is_button(t));
             let holds = self.shell.wii_watch(&self.sys) == WiiWatch::Test

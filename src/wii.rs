@@ -7,6 +7,7 @@
 //! more: a request holds for a moment only, so it is repeated for as long as
 //! the page is open, and the status is read as often as a screen can show it.
 
+use catostv_core::settings::SystemSnapshot;
 use catostv_core::shell::wii::{WiiInfo, WiiWatch};
 use catostv_core::wiimote::config::Config;
 use catostv_core::wiimote::engine::Capture;
@@ -46,16 +47,27 @@ impl Link {
 
     /// Look again if something changed. True when a remote came or went,
     /// also when [`follow`](Self::follow) was the first to read it.
-    pub fn catch_up(&mut self, info: &mut WiiInfo) -> bool {
+    pub fn catch_up(&mut self, sys: &mut SystemSnapshot) -> bool {
         if std::mem::take(&mut self.stale) {
-            *info = read();
+            sys.wii = read();
         }
-        let remotes = info.status.iter().flat_map(|s| &s.remotes);
+        let remotes = sys.wii.status.iter().flat_map(|s| &s.remotes);
         let there = remotes.map(|r| &r.address);
         if there.clone().eq(&self.known) {
             return false;
         }
-        self.known = there.cloned().collect();
+        let there: Vec<String> = there.cloned().collect();
+        let gone = |a: &str| {
+            let is = |b: &String| b.eq_ignore_ascii_case(a);
+            self.known.iter().any(is) && !there.iter().any(is)
+        };
+        if sys.wii.status.is_some() {
+            // Asking Bluetooth again takes a moment; this much is certain.
+            for d in &mut sys.bt_details {
+                d.connected &= !gone(&d.address);
+            }
+        }
+        self.known = there;
         true
     }
 
@@ -186,10 +198,11 @@ mod tests {
 
     #[test]
     fn a_remote_that_came_or_went_is_news_whoever_reads_it_first() {
+        use catostv_core::bluetooth::DeviceInfo;
         use catostv_core::wiimote::status::Remote;
         let mut l = Link::default();
-        let mut info = WiiInfo::default();
-        assert!(!l.catch_up(&mut info));
+        let mut sys = SystemSnapshot::default();
+        assert!(!l.catch_up(&mut sys));
         // The open page read the status before the message came.
         let there = Status {
             remotes: vec![Remote {
@@ -198,14 +211,33 @@ mod tests {
             }],
             ..Status::default()
         };
-        info.status = Some(there.clone());
-        assert!(l.catch_up(&mut info));
-        assert!(!l.catch_up(&mut info));
-        info.status = Some(Status::default());
-        assert!(l.catch_up(&mut info));
-        // The service ended: nobody knows, and nothing new.
-        info.status = None;
-        assert!(!l.catch_up(&mut info));
+        sys.wii.status = Some(there.clone());
+        sys.bt_details = ["00:1F:32:AA:BB:CC", "11:22:33:44:55:66"]
+            .map(|address| DeviceInfo {
+                address: address.into(),
+                connected: true,
+                ..DeviceInfo::default()
+            })
+            .into();
+        let connected = |sys: &SystemSnapshot| {
+            let mut all = sys.bt_details.iter().map(|d| d.connected);
+            (all.next().unwrap(), all.next().unwrap())
+        };
+        assert!(l.catch_up(&mut sys));
+        assert!(!l.catch_up(&mut sys));
+        assert_eq!(connected(&sys), (true, true));
+        // It is gone, also for whoever has not asked Bluetooth again yet.
+        sys.wii.status = Some(Status::default());
+        assert!(l.catch_up(&mut sys));
+        assert_eq!(connected(&sys), (false, true));
+        // The service is gone: whether the remote is, Bluetooth has to say.
+        sys.bt_details[0].connected = true;
+        sys.wii.status = Some(there);
+        assert!(l.catch_up(&mut sys));
+        sys.wii.status = None;
+        assert!(l.catch_up(&mut sys));
+        assert_eq!(connected(&sys), (true, true));
+        assert!(!l.catch_up(&mut sys));
     }
 
     #[test]

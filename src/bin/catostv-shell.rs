@@ -5411,7 +5411,7 @@ impl eframe::App for ShellApp {
         for msg in self.jobs.drain() {
             self.handle_message(ctx, msg);
         }
-        if self.wii.catch_up(&mut self.sys.wii) {
+        if self.wii.catch_up(&mut self.sys) {
             self.refresh_soon();
         }
         if self.appliance

@@ -18,6 +18,7 @@
 //! | [`seat`]     | Several remotes, one screen |
 //! | [`parts`]    | The remotes' devices in `/dev/input` and `/sys`, and their events |
 //! | [`pad`]      | The controller games see |
+//! | [`pairing`]  | Finding and connecting a new remote |
 //! | [`status`]   | Messages between the service and the shell |
 //!
 //! See `docs/WII-REMOTE-ARCHITECTURE.md` for how it fits together.
@@ -29,6 +30,7 @@ pub mod config;
 pub mod device;
 pub mod engine;
 pub mod pad;
+pub mod pairing;
 pub mod parts;
 pub mod pointer;
 pub mod profile;

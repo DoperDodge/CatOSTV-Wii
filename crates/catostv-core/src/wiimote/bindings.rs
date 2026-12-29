@@ -42,6 +42,14 @@ impl Trigger {
         }
     }
 
+    /// The same with other buttons.
+    pub fn map(self, f: impl Fn(Button) -> Button) -> Self {
+        Self {
+            buttons: self.buttons.map(f),
+            ..self
+        }
+    }
+
     /// `a`, `a+b`, `hold:home`.
     pub fn encode(self) -> String {
         let b = self.buttons.encode();

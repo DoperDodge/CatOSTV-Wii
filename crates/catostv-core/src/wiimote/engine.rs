@@ -230,7 +230,8 @@ struct Waiting {
 struct Picked {
     id: String,
     /// What it was picked with goes on switching: most profiles have no
-    /// button for that, and there would be no way on or back.
+    /// button for that, and there would be no way on or back. (The buttons as
+    /// they are on the remote, whichever way it is held.)
     with: Vec<Trigger>,
 }
 
@@ -245,6 +246,7 @@ fn switching(c: &Config) -> (&str, &BTreeMap<String, String>, Vec<Trigger>) {
 pub struct Engine {
     config: Config,
     screen: Screen,
+    /// What the buttons do now ([`Self::current`]).
     profile: Profile,
     /// Profiles picked with the remote ("next profile"), by app.
     picked: BTreeMap<Option<String>, Picked>,
@@ -255,6 +257,8 @@ pub struct Engine {
     /// What is physically down.
     buttons: ButtonSet,
     home_since: Option<f64>,
+    /// Nothing led Home in the profile it was pressed in.
+    home_lost: bool,
     held: Vec<Held>,
 
     sticks: [(Stick, StickState); 3],
@@ -305,6 +309,7 @@ impl Engine {
             extension: Extension::None,
             buttons: ButtonSet::EMPTY,
             home_since: None,
+            home_lost: false,
             held: Vec::new(),
             sticks: [Stick::Nunchuk, Stick::ClassicLeft, Stick::ClassicRight]
                 .map(|s| (s, StickState::new(s))),
@@ -380,11 +385,6 @@ impl Engine {
             self.screen = screen.clone();
             self.pick_profile();
             self.tracker.put_away();
-            // Whoever used the D-pad in CatosTV before still does after an
-            // app without the hand.
-            if screen.front != Front::Shell && self.hand_allowed() {
-                self.waiting = None;
-            }
             if !self.hand_allowed() {
                 self.hide(&mut out);
             }
@@ -425,6 +425,7 @@ impl Engine {
         self.triggers = [0.0; 2];
         let out = self.release(now);
         self.extension = extension;
+        self.pick_profile();
         out
     }
 
@@ -448,7 +449,8 @@ impl Engine {
         }
     }
 
-    /// The profile for what is on the screen.
+    /// The profile for what is on the screen, as it is used: whatever it was
+    /// picked with goes on to the next one.
     fn current(&self) -> Cow<'_, Profile> {
         let app = self.app();
         let picked = self.picked.get(&app);
@@ -456,30 +458,37 @@ impl Engine {
             Some(picked) => picked,
             None => self.config.for_app(app.as_deref()),
         };
-        if self.screen.front == Front::Shell && profile.base == Builtin::HandsOff {
+        let mut profile = if self.screen.front == Front::Shell && profile.base == Builtin::HandsOff
+        {
             // CatosTV itself always needs a remote.
             Cow::Owned(Builtin::Standard.profile())
         } else {
             Cow::Borrowed(profile)
+        };
+        for t in picked.iter().flat_map(|p| &p.with) {
+            let t = match profile.turned(self.extension) {
+                true => t.map(Button::sideways),
+                false => *t,
+            };
+            profile.to_mut().assign(t, Action::NextProfile, true);
         }
+        profile
     }
 
     fn pick_profile(&mut self) {
-        let profile = self.current().into_owned();
-        let mut bindings = profile.bindings.clone();
-        if let Some(p) = self.picked.get(&self.app()) {
-            bindings.retain(|b| !p.with.contains(&b.trigger));
-            bindings.extend(p.with.iter().map(|t| Binding {
-                trigger: *t,
-                action: Action::NextProfile,
-            }));
-        }
-        if !bindings.iter().any(|b| b.action == Action::Pointer) {
+        self.profile = self.current().into_owned();
+        self.matcher = Matcher::new(self.profile.bindings.clone());
+        let in_shell = self.screen.front == Front::Shell;
+        let switch = |b: &Binding| b.action == Action::Pointer;
+        if in_shell && !self.profile.bindings.iter().any(switch) {
             // Nothing could switch it on again.
             self.hand_off = false;
         }
-        self.matcher = Matcher::new(bindings);
-        self.profile = profile;
+        // The D-pad puts the hand aside on CatosTV's own screens. (Whoever
+        // used it there still does after an app without the hand.)
+        if !in_shell && self.hand_wanted() {
+            self.waiting = None;
+        }
     }
 
     // -------------------------------------------- what is needed
@@ -602,6 +611,7 @@ impl Engine {
         }
         if matches!(b, Button::Home | Button::ClassicHome) {
             self.home_since = down.then_some(now);
+            self.home_lost = !self.profile.reaches_home();
         }
         let rested = now - self.used_at >= REST_SECS;
         self.used_at = now;
@@ -717,13 +727,16 @@ impl Engine {
                 let app = self.app();
                 let id = self.config.next_after(&self.profile.id).to_string();
                 let mut with = self.picked.remove(&app).map_or_else(Vec::new, |p| p.with);
+                let turned = self.profile.turned(self.extension);
                 for t in self.profile.switches() {
+                    let t = if turned { t.map(Button::upright) } else { t };
                     if !with.contains(&t) {
                         with.push(t);
                     }
                 }
                 self.picked.insert(app, Picked { id, with });
                 out.extend(self.release(now));
+                self.look_for_bar(now);
                 self.pick_profile();
                 out.push(Out::Profile(self.profile.name.clone()));
                 if !self.hand_allowed() {
@@ -1354,10 +1367,7 @@ impl Engine {
                 // Settings asks for a button: out of the question, not out
                 // of Settings.
                 out.push(Out::Shell(ShellCommand::NavBack));
-            } else if self.capture == Capture::Test
-                || self.hands_off()
-                || !self.profile.reaches_home()
-            {
+            } else if self.capture == Capture::Test || self.hands_off() || self.home_lost {
                 out.extend(self.release(now));
                 out.push(Out::Home);
             }
@@ -2637,6 +2647,116 @@ mod tests {
         }
     }
 
+    /// "Next button profile" on this, in the first profile.
+    fn next_profile_on(first: &str, buttons: &[Button]) -> Config {
+        let mut c = Config {
+            profile: first.into(),
+            ..Config::default()
+        };
+        let p = c.get_mut(first).unwrap();
+        p.assign(Trigger::press(buttons), Action::NextProfile, false);
+        c
+    }
+
+    #[test]
+    fn the_button_that_switches_profiles_is_the_same_one_held_sideways() {
+        for buttons in [
+            [Button::Minus, Button::Up],
+            [Button::One, Button::Left],
+            [Button::Down, Button::Right],
+        ] {
+            // Set up for the remote as it is held in the first profile: the
+            // D-pad of "Game controller" is turned.
+            for (first, then) in [
+                ("standard", ["tv", "pointer", "game", "standard", "tv"]),
+                ("game", ["standard", "tv", "pointer", "game", "standard"]),
+            ] {
+                let mut rig = Rig::new(next_profile_on(first, &buttons), in_app("vlc", false));
+                let hands = match first {
+                    "game" => buttons.map(Button::upright),
+                    _ => buttons,
+                };
+                let press = |rig: &mut Rig| {
+                    hands.into_iter().for_each(|b| rig.down(b));
+                    rig.wait(0.1);
+                    hands.into_iter().for_each(|b| rig.up(b));
+                    rig.wait(1.0);
+                    rig.e.profile().id.clone()
+                };
+                let seen: Vec<String> = (0..5).map(|_| press(&mut rig)).collect();
+                assert_eq!(seen, then, "{buttons:?} from {first}");
+                // With a Nunchuk it is held upright again.
+                for e in [Extension::Nunchuk, Extension::None] {
+                    for _ in 0..3 {
+                        let was = rig.e.profile().id.clone();
+                        rig.e.extension(e, rig.now);
+                        assert_ne!(press(&mut rig), was, "{buttons:?} from {first}, {e:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_home_button_leads_home_whatever_else_it_does() {
+        for screen in [in_app("vlc", false), on_android(), in_shell()] {
+            let mut rig = Rig::new(next_profile_on("standard", &[Button::Home]), screen);
+            for _ in 0..5 {
+                let id = rig.e.profile().id.clone();
+                rig.all();
+                rig.down(Button::Home);
+                rig.wait(WAY_HOME_SECS + 1.0);
+                rig.up(Button::Home);
+                let homes = rig.did().into_iter().filter(|o| *o == Out::Home).count();
+                assert_eq!(homes, 1, "{id}");
+                rig.tap(Button::Home);
+                rig.wait(1.0);
+                assert_ne!(rig.e.profile().id, id, "and pressed it switches");
+            }
+        }
+        // Holding it switches as well, to a profile where it leads Home: it
+        // was held for that in the one before.
+        let mut c = Config::default();
+        let p = c.get_mut("standard").unwrap();
+        p.assign(Trigger::press(&[Button::Home]), Action::PlayPause, true);
+        p.assign(Trigger::hold(&[Button::Home]), Action::NextProfile, true);
+        let mut rig = Rig::new(c, in_app("vlc", false));
+        rig.down(Button::Home);
+        rig.wait(WAY_HOME_SECS + 1.0);
+        rig.up(Button::Home);
+        let switched = Out::Profile("TV navigation".into());
+        assert_eq!(rig.did(), vec![switched, Out::Home]);
+    }
+
+    #[test]
+    fn the_hand_is_there_as_soon_as_an_app_may_have_it() {
+        let c = next_profile_on("tv", &[Button::One]);
+        // CatosTV was used with the D-pad, and the profile with the hand is
+        // picked in the app.
+        let mut rig = Rig::new(c.clone(), in_shell());
+        rig.room.off = true;
+        rig.tap(Button::Down);
+        rig.show(in_app("vlc", false));
+        rig.tap(Button::One);
+        assert_eq!(rig.e.profile().id, "pointer");
+        rig.all();
+        rig.tap(Button::A);
+        assert_eq!(rig.all(), vec![Out::Move { x: 0.5, y: 0.5 }]);
+        // The bar was seen, but long ago.
+        let mut rig = Rig::new(c, in_shell());
+        rig.point(0.5, 0.5);
+        rig.show(in_app("vlc", false));
+        rig.room.off = true;
+        rig.run(0.1);
+        rig.wait(BAR_SECS);
+        rig.tap(Button::One);
+        assert_eq!(rig.e.profile().id, "pointer");
+        assert!(!rig.e.points());
+        rig.all();
+        rig.tap(Button::A);
+        assert_eq!(rig.all(), vec![Out::Move { x: 0.5, y: 0.5 }]);
+    }
+
     #[test]
     fn a_hand_switched_off_comes_back_with_the_button_for_it_gone() {
         let mut c = Config::default();
@@ -2655,6 +2775,14 @@ mod tests {
         c.pointer.sensitivity = 60;
         rig.e.configure(&c, rig.now);
         rig.point(0.4, 0.4);
+        assert!(rig.e.hand().is_none());
+        // Nor does an app whose profile has no such button.
+        c.apps.insert("moonlight".into(), "game".into());
+        rig.e.configure(&c, rig.now);
+        rig.show(in_app("moonlight", false));
+        rig.run(0.5);
+        rig.show(in_shell());
+        rig.point(0.6, 0.6);
         assert!(rig.e.hand().is_none());
         c.get_mut("standard")
             .unwrap()

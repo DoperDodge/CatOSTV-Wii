@@ -416,14 +416,18 @@ impl Profile {
                 .any(|b| matches!(b.action, Action::Pad(_)))
     }
 
-    /// A control of the remote itself leads Home.
-    pub fn reaches_home(&self) -> bool {
+    /// A control of the remote itself does this, with nothing plugged in.
+    pub fn has(&self, a: &Action) -> bool {
         self.bindings.iter().any(|b| {
-            b.action == Action::Home
+            b.action == *a
                 && b.trigger.buttons.part() == Some(super::button::Part::Remote)
                 && !b.trigger.buttons.contains(Button::C)
                 && !b.trigger.buttons.contains(Button::Z)
         })
+    }
+
+    pub fn reaches_home(&self) -> bool {
+        self.has(&Action::Home)
     }
 
     /// What leads on to the next profile.

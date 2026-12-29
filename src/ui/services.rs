@@ -193,7 +193,7 @@ fn way(c: &C, service: &Provider, card: &Card, (y, h): (f32, f32), first: usize,
     let (large, small) = if tight { (15.5, 14.0) } else { (18.5, 15.5) };
     let bottom = y + h - 14.0;
     let mut y = y + body;
-    let text = tr(route.explanation());
+    let text = tr(card.explanation());
     let (wide, ink2) = (room.min(840.0), theme::text2());
     y += c.paragraph(x, y, wide, &text, large, ink2, Weight::Regular) + 4.0;
     let mut facts = facts(service, card);

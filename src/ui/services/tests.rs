@@ -239,6 +239,10 @@ fn scenes(mut show: impl FnMut(&str, World)) {
     let record = "service = netflix\nway = website\ndate = 2027-01-03\nruntime = Firefox 162.0.2\nresolution = 1920x1080\ncpu = Intel N150\nopens = pass\n";
     w.sys.service_tests = vec![Test::parse(record).unwrap()];
     show("netflix-tested", w.page("netflix"));
+    let mut w = World::new().site("netflix");
+    let failed = format!("{record}plays = fail\nerror = M7701-1003\n");
+    w.sys.service_tests = vec![Test::parse(&failed).unwrap()];
+    show("netflix-didnt-play", w.page("netflix"));
     // All kinds of ways at once.
     let mut w = World::new().store(0);
     w.shell.overlays.push(Overlay::Service {
@@ -269,7 +273,7 @@ fn other_texts() {
     let services = PROVIDERS.iter().flat_map(|p| {
         let ways = p.routes.iter().flat_map(|r| {
             let (way, runtime) = (r.way.label(), r.way.runtime());
-            [r.explanation(), r.device, way, runtime]
+            [r.explanation(None), r.device, way, runtime]
         });
         [p.blurb, p.account, p.region].into_iter().chain(ways)
     });

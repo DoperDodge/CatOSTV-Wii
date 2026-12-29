@@ -371,6 +371,20 @@ fn the_page_shows_what_tests_say() {
     let cards = services::cards(netflix, &ctx);
     assert_eq!(cards[1].test.unwrap().field("date"), "2027-01-03");
     assert!(cards[0].test.is_none());
+    assert_eq!(cards[1].explanation(), cards[1].route.note);
+
+    // Videos don't play: that is what the card says then.
+    let text = format!("{text}plays = fail\nerror = M7701-1003\n");
+    f.sys.service_tests = vec![Test::parse(&text).unwrap()];
+    let ctx = f.ctx();
+    let cards = services::cards(netflix, &ctx);
+    assert_eq!(cards[1].status, Status::Blocked);
+    assert_eq!(
+        cards[1].explanation(),
+        "Videos didn't play in the last test."
+    );
+    // What the service itself rules out stays the reason.
+    assert_eq!(cards[0].explanation(), cards[0].route.blocked.unwrap());
 }
 
 #[test]

@@ -188,9 +188,13 @@ impl Route {
         }
     }
 
-    /// The line under its name: the reason, else the note.
-    pub fn explanation(&self) -> &'static str {
-        self.blocked.unwrap_or(self.note)
+    /// The line under its name: why it is blocked, else the note.
+    pub fn explanation(&self, test: Option<&Test>) -> &'static str {
+        match self.blocked {
+            Some(why) => why,
+            None if self.status(test) == Status::Blocked => DIDNT_PLAY,
+            None => self.note,
+        }
     }
 }
 
@@ -209,6 +213,9 @@ pub struct Provider {
     /// In the order CatosTV recommends them.
     pub routes: &'static [Route],
 }
+
+/// Nothing the service publishes speaks against it, but a test does.
+pub const DIDNT_PLAY: &str = "Videos didn't play in the last test.";
 
 const ITEM: &str = "catostv:service:";
 
@@ -596,7 +603,7 @@ pub fn markdown(tests: &[Test]) -> String {
                 if i == 0 { p.name } else { "" },
                 r.way.label(),
                 r.status(test).label(),
-                r.explanation(),
+                r.explanation(test),
             );
         }
     }
@@ -734,7 +741,7 @@ mod tests {
                 assert!(!s.says.is_empty() && !s.place().is_empty(), "{at}");
             }
             // A blocked way gives the reason, an open one what to know.
-            assert!(!r.explanation().is_empty(), "{at}");
+            assert!(!r.explanation(None).is_empty(), "{at}");
             assert!(r.blocked.is_none() || r.note.is_empty(), "{at}");
         }
         for p in PROVIDERS {

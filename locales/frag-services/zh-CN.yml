@@ -76,6 +76,7 @@
 "Standard definition only: Prime Video limits the quality on Linux.": "仅限标清：Prime Video 在 Linux 上限制画质。"
 "Chat is read-only. Finish signing in on a phone or computer.": "聊天只能查看。请在手机或电脑上完成登录。"
 "Twitch supports Firefox but says nothing about Linux.": "Twitch 支持 Firefox，但没有提到 Linux。"
+"Videos didn't play in the last test.": "上次测试中视频无法播放。"
 
 # ------- 服务：所需设备或版本
 "Google Play, so a device registered with Google": "Google Play，因此设备须在 Google 注册"

@@ -234,7 +234,7 @@ impl Here {
 /// What is known about one way, a line each.
 fn about(route: &Route, test: Option<&Test>) -> Vec<String> {
     let mut lines = vec![
-        route.explanation().to_string(),
+        route.explanation(test).to_string(),
         format!("Starts: {}", route.way.target()),
     ];
     if !route.device.is_empty() {

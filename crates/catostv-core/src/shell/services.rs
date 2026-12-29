@@ -83,6 +83,13 @@ pub struct Card<'a> {
     pub buttons: Vec<ServiceButton>,
 }
 
+impl Card<'_> {
+    /// The line under its name.
+    pub fn explanation(&self) -> &'static str {
+        self.route.explanation(self.test)
+    }
+}
+
 /// The ways to `service`, without those whose app is hidden: hidden apps
 /// show nowhere but behind their PIN.
 pub fn cards<'a>(service: &'static Provider, ctx: &ShellContext<'a>) -> Vec<Card<'a>> {

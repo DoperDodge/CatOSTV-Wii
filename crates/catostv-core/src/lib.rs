@@ -87,6 +87,7 @@ pub mod uinput;
 pub mod updates;
 pub mod upnext;
 pub mod usage;
+pub mod wiimote;
 pub mod wlfilter;
 
 pub mod ipc;

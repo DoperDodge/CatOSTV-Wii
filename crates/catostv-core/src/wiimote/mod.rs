@@ -1,0 +1,24 @@
+//! The Wii Remote, from its buttons and infrared camera to CatosTV and the
+//! app in front.
+//!
+//! Everything in this module is pure (no devices, no clock): input with a
+//! time goes in, what to do comes out. `catostv-inputd` owns the devices
+//! (`bin/inputd/wiimote.rs`), the shell shows the settings.
+//!
+//! | Module       | What |
+//! |--------------|------|
+//! | [`device`]   | Names of the remote's parts, revision, battery bars |
+//! | [`button`]   | The same buttons and sticks for every remote and extension |
+//! | [`action`]   | What a button can do |
+//! | [`bindings`] | Presses, long presses and chords → actions |
+//! | [`profile`]  | Named sets of bindings, conflicts, the way Home |
+//! | [`config`]   | `wiimote.conf`: settings and profiles on disk |
+//!
+//! See `docs/WII-REMOTE-ARCHITECTURE.md` for how it fits together.
+
+pub mod action;
+pub mod bindings;
+pub mod button;
+pub mod config;
+pub mod device;
+pub mod profile;

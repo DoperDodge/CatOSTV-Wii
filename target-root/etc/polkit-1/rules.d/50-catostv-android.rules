@@ -1,7 +1,8 @@
 // CatosTV: let the TV account START the one-time Android setup unit, the
 // TV-density unit, the per-app "close Android app" template unit and the
 // per-app "open TV-only Android app" template unit (android-launch, same
-// validation as android-stop) and the per-app "uninstall" template unit
+// validation as android-stop), the per-app "show its Google Play page"
+// template unit (the same script) and the per-app "uninstall" template unit
 // (android-remove, same validation), the APK install unit (a fixed
 // root script over a file the shell staged) and the "send Android
 // home" unit (a fixed root script, no input), the "controllers follow
@@ -24,7 +25,7 @@ polkit.addRule(function(action, subject) {
          action.lookup("unit") == "catostv-android-install.service" ||
          action.lookup("unit") == "catostv-android-home.service" ||
          action.lookup("unit") == "catostv-android-pads.service" ||
-         (/^catostv-android-(stop|launch|remove)@[A-Za-z][A-Za-z0-9_.]*\.service$/).test(action.lookup("unit") || "")) &&
+         (/^catostv-android-(stop|launch|remove|store)@[A-Za-z][A-Za-z0-9_.]*\.service$/).test(action.lookup("unit") || "")) &&
         action.lookup("verb") == "start" &&
         subject.user == "catostv" &&
         subject.local &&

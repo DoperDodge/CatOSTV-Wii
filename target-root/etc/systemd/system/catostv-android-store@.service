@@ -1,0 +1,17 @@
+# CatosTV: open Google Play's page of the app %i, see
+# /usr/local/lib/catostv/android-launch (its "store" mode). Nothing is
+# installed: that stays a press in Google Play, by whoever holds the remote.
+# Started by the TV shell as
+#   systemctl --no-ask-password start catostv-android-store@<package>.service
+# which /etc/polkit-1/rules.d/50-catostv-android.rules allows for the active
+# local `catostv` session (verb "start" of this template only).
+
+[Unit]
+Description=CatosTV: open Google Play for %i
+Requires=waydroid-container.service
+After=waydroid-container.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bash /usr/local/lib/catostv/android-launch %i store
+TimeoutStartSec=30

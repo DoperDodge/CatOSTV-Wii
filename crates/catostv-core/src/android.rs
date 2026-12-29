@@ -824,14 +824,27 @@ pub fn is_tv_only(home: &Path, pkg: &str) -> bool {
 pub const LAUNCH_UNIT_PREFIX: &str = "catostv-android-launch@";
 pub const TV_SETTINGS_PACKAGE: &str = "com.android.tv.settings";
 
+/// Template unit that opens Google Play's page of an app.
+pub const PLAY_UNIT_PREFIX: &str = "catostv-android-store@";
+pub const PLAY_PACKAGE: &str = "com.android.vending";
+
 /// `systemctl start catostv-android-launch@<pkg>.service`.
 pub fn tv_launch_cmd(pkg: &str) -> Result<Cmd> {
+    start_for(LAUNCH_UNIT_PREFIX, pkg)
+}
+
+/// `systemctl start catostv-android-store@<pkg>.service`.
+pub fn play_page_cmd(pkg: &str) -> Result<Cmd> {
+    start_for(PLAY_UNIT_PREFIX, pkg)
+}
+
+fn start_for(unit: &str, pkg: &str) -> Result<Cmd> {
     check_package(pkg)?;
     Ok(Cmd::new("systemctl")
         .args([
             "--no-ask-password".to_string(),
             "start".to_string(),
-            format!("{LAUNCH_UNIT_PREFIX}{pkg}.service"),
+            format!("{unit}{pkg}.service"),
         ])
         .timeout(WAYDROID_TIMEOUT))
 }
@@ -847,11 +860,8 @@ pub fn open_app(
     top: Option<&str>,
     sleep: &mut dyn FnMut(Duration),
 ) -> Result<()> {
-    check_package(pkg)?;
-    for home in home_requests {
-        home.recv_timeout(WAYDROID_TIMEOUT)
-            .map_err(|_| Error::msg("Android Home did not finish"))??;
-    }
+    let cmd = tv_launch_cmd(pkg)?;
+    finish_home(home_requests)?;
     if !booted {
         wait_until_ready(r, READY_TIMEOUT, sleep)?;
     } else if home_requests.is_empty() && top == Some(pkg) {
@@ -859,7 +869,31 @@ pub fn open_app(
         // again: SmartTube can rebuild its player and deadlock its decoder.
         return Ok(());
     }
-    r.run_ok(&tv_launch_cmd(pkg)?).map(|_| ())
+    r.run_ok(&cmd).map(|_| ())
+}
+
+/// Show Google Play's page of `pkg`, as [`open_app`] shows an app.
+pub fn open_play_page(
+    r: &mut dyn Runner,
+    pkg: &str,
+    home_requests: &[HomeRequest],
+    booted: bool,
+    sleep: &mut dyn FnMut(Duration),
+) -> Result<()> {
+    let cmd = play_page_cmd(pkg)?;
+    finish_home(home_requests)?;
+    if !booted {
+        wait_until_ready(r, READY_TIMEOUT, sleep)?;
+    }
+    r.run_ok(&cmd).map(|_| ())
+}
+
+fn finish_home(requests: &[HomeRequest]) -> Result<()> {
+    for home in requests {
+        home.recv_timeout(WAYDROID_TIMEOUT)
+            .map_err(|_| Error::msg("Android Home did not finish"))??;
+    }
+    Ok(())
 }
 
 /// Completion of a Home command dispatched by the shell.
@@ -2755,9 +2789,52 @@ NAME="sr0" KNAME="sr0" PATH="/dev/sr0" PKNAME="" TYPE="rom" SIZE="1073741312" RO
             ]
         );
         assert!(tv_launch_cmd("bad;rm").is_err());
+        assert_eq!(
+            play_page_cmd("com.netflix.ninja").unwrap().args,
+            [
+                "--no-ask-password",
+                "start",
+                "catostv-android-store@com.netflix.ninja.service"
+            ]
+        );
+        assert!(play_page_cmd("a.b&referrer=x").is_err());
         assert!(is_android_home("com.android.launcher3"));
         assert!(is_android_home("org.lineageos.trebuchet"));
         assert!(!is_android_home("org.smarttube.stable"));
+    }
+
+    #[test]
+    fn google_play_opens_after_android_and_a_pending_home() {
+        let mut slept = Duration::ZERO;
+        let mut sleep = |d| slept += d;
+        let mut r = FakeRunner::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(())).unwrap();
+        open_play_page(&mut r, "com.netflix.ninja", &[rx], true, &mut sleep).unwrap();
+        assert_eq!(
+            r.seen.last().unwrap().args.last().unwrap(),
+            "catostv-android-store@com.netflix.ninja.service"
+        );
+        // Home didn't work out: the page would open behind it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Err(Error::msg("no"))).unwrap();
+        let mut r = FakeRunner::new();
+        assert!(open_play_page(&mut r, "com.netflix.ninja", &[rx], true, &mut sleep).is_err());
+        assert!(r.seen.is_empty());
+        assert!(open_play_page(&mut r, "bad;rm", &[], true, &mut sleep).is_err());
+        // The unit runs the launcher in its other mode, and the session may
+        // start it, for a package name and nothing else.
+        let unit =
+            include_str!("../../../target-root/etc/systemd/system/catostv-android-store@.service");
+        assert!(unit.contains(
+            "\nExecStart=/usr/bin/bash /usr/local/lib/catostv/android-launch %i store\n"
+        ));
+        assert!(unit.contains("Type=oneshot") && !unit.contains("[Install]"));
+        let rules =
+            include_str!("../../../target-root/etc/polkit-1/rules.d/50-catostv-android.rules");
+        assert!(rules.contains(
+            r"(/^catostv-android-(stop|launch|remove|store)@[A-Za-z][A-Za-z0-9_.]*\.service$/)"
+        ));
     }
 
     #[test]
@@ -2915,15 +2992,17 @@ exit 0
         std::fs::write(
             &script,
             include_str!("../../../target-root/usr/local/lib/catostv/android-launch")
-                .replace("/run/catostv", record.to_str().unwrap()),
+                .replace("/run/catostv", record.to_str().unwrap())
+                // Every try is made, without the second between them.
+                .replace("  sleep 1\n", "  sleep 0\n"),
         )
         .unwrap();
         let calls = t.path().join("calls");
-        let run = |pkg: &str, case: &str| {
+        let run = |args: &str, case: &str| {
             let _ = std::fs::remove_file(&calls);
             std::process::Command::new("bash")
                 .arg(&script)
-                .arg(pkg)
+                .args(args.split(' '))
                 .env(
                     "PATH",
                     format!("{}:{}", t.path().display(), std::env::var("PATH").unwrap()),
@@ -2956,14 +3035,37 @@ exit 0
                 format!("{pkg}\ncom.android.vending\norg.smarttube.stable\n")
             );
         }
-        assert_eq!(run("bad;rm", "tv").status.code(), Some(2));
-        assert!(!calls.exists());
-        assert_eq!(run("org.example.missing", "missing").status.code(), Some(1));
+        // Google Play's page of an app: what opens is the Play Store.
         assert!(
-            !std::fs::read_to_string(&calls)
-                .unwrap()
-                .contains("/system/bin/am")
+            run("org.example.video store", "tv").status.success(),
+            "the page of an app that isn't installed"
         );
+        let seen = std::fs::read_to_string(&calls).unwrap();
+        assert!(
+            seen.contains("resolve-activity --brief") && !seen.contains(" org.example.video\n")
+        );
+        assert!(seen.contains(
+            "/system/bin/am start -W -a android.intent.action.VIEW -f 0x10000000 -p com.android.vending -d https://play.google.com/store/apps/details?id=org.example.video"
+        ));
+        assert!(
+            !seen.contains("android.intent.action.MAIN -c android.intent.category.LAUNCHER -f")
+        );
+        assert_eq!(
+            std::fs::read_to_string(record.join("android-launched")).unwrap(),
+            "com.android.vending\ncom.android.vending\norg.smarttube.stable\n"
+        );
+        // An Android without Google Play.
+        let result = run("org.example.video store", "missing");
+        assert_eq!(result.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("com.android.vending"));
+        for bad in ["bad;rm", "bad;rm store", "org.example.video shop"] {
+            assert_eq!(run(bad, "tv").status.code(), Some(2), "{bad}");
+            assert!(!calls.exists());
+        }
+        assert_eq!(run("org.example.missing", "missing").status.code(), Some(1));
+        let seen = std::fs::read_to_string(&calls).unwrap();
+        assert!(!seen.contains("/system/bin/am"));
+        assert_eq!(seen.matches("resolve-activity").count(), 16, "8 tries of 2");
         assert_eq!(run("org.example.video", "failed").status.code(), Some(7));
         let home_script = t.path().join("home");
         std::fs::write(

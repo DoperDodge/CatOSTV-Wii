@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # CatosTV: open an Android app that was made only for TVs (run as root by
-# catostv-android-launch@<package>.service; `am start` needs root).
+# catostv-android-launch@<package>.service; `am start` needs root), or, with
+# a second argument "store", Google Play's page of that app
+# (catostv-android-store@<package>.service).
 #
 # Such apps (SmartTube…) have an Android TV home-screen entry
 # (LEANBACK_LAUNCHER) but no phone launcher icon, so `waydroid app launch`
@@ -8,9 +10,20 @@
 # input and is validated here again.
 set -euo pipefail
 pkg="${1:-}"
+mode="${2:-app}"
+if [[ "$mode" != app && "$mode" != store ]]; then
+  echo "unknown mode: $mode" >&2
+  exit 2
+fi
 if ! [[ "$pkg" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$ ]] || (( ${#pkg} > 255 )); then
   echo "refusing invalid package name: $pkg" >&2
   exit 2
+fi
+# In "store" mode the app that opens is Google Play; $page is what it shows.
+page=""
+if [[ "$mode" == store ]]; then
+  page="$pkg"
+  pkg=com.android.vending
 fi
 # These commands already run as root. Enter Android directly so reopening
 # an app does not start Waydroid's Python command wrapper five times.
@@ -58,6 +71,12 @@ mkdir -p /run/catostv
 } >/run/catostv/android-launched.tmp && chmod 644 /run/catostv/android-launched.tmp \
   && mv -f /run/catostv/android-launched.tmp /run/catostv/android-launched
 "${ANDROID[@]}" /system/bin/settings put global policy_control 'immersive.status=*' 2>/dev/null || true
+# A link to Google Play as Google documents it: the page's address, for the
+# Play Store only.
+if [[ -n "$page" ]]; then
+  exec "${ANDROID[@]}" /system/bin/am start -W -a android.intent.action.VIEW \
+    -f 0x10000000 -p "$pkg" -d "https://play.google.com/store/apps/details?id=$page"
+fi
 # Started the way Android TV's launcher does: the entry's own action
 # and category, new task, reset-if-needed, a running app's task comes to
 # the front as it was. A bare `am start -n` made Android stack a new splash

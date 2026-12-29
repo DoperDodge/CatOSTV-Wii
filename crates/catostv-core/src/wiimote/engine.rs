@@ -583,6 +583,11 @@ impl Engine {
         (self.picked.get(&self.app())).is_some_and(|p| self.config.get(&p.id).is_some())
     }
 
+    /// One was picked here or in some app.
+    pub fn switched_anywhere(&self) -> bool {
+        (self.picked.values()).any(|p| self.config.get(&p.id).is_some())
+    }
+
     pub fn tracker(&self) -> &Tracker {
         &self.tracker
     }
@@ -764,7 +769,11 @@ impl Engine {
                         with.push(t);
                     }
                 }
-                self.picked.insert(app, Picked { id, with });
+                // Once round: it is the one Settings shows, and its buttons
+                // do what they do there.
+                if self.config.for_app(app.as_deref()).id != id {
+                    self.picked.insert(app, Picked { id, with });
+                }
                 out.extend(self.release(now));
                 self.look_for_bar(now);
                 self.pick_profile();
@@ -2813,10 +2822,58 @@ mod tests {
         rig.up(Button::Two);
         assert_eq!(rig.did(), vec![Out::Profile("TV navigation".into())]);
         assert_eq!(rig.e.profile().id, "tv");
+        assert!(rig.e.switched() && rig.e.switched_anywhere());
         rig.show(in_shell());
         assert_eq!(rig.e.profile().id, "standard");
+        assert!(!rig.e.switched() && rig.e.switched_anywhere());
         rig.show(in_app("vlc", false));
         assert_eq!(rig.e.profile().id, "tv");
+        // Settings can end that from CatosTV's side.
+        rig.show(in_shell());
+        rig.outs.extend(rig.e.unpick(rig.now));
+        assert!(!rig.e.switched_anywhere());
+        rig.show(in_app("vlc", false));
+        assert_eq!(rig.e.profile().id, "standard");
+    }
+
+    #[test]
+    fn a_round_through_the_profiles_ends_where_it_began() {
+        // Two profiles have a button for the next one, and what they have it
+        // on does something else in the other.
+        let mut c = next_profile_on("standard", &[Button::One]);
+        let p = c.get_mut("tv").unwrap();
+        p.assign(Trigger::press(&[Button::Minus]), Action::NextProfile, true);
+        // This app has a profile of its own.
+        c.apps.insert("vlc".into(), "tv".into());
+        let from_standard = [Button::One, Button::Minus, Button::One, Button::One];
+        let from_tv = [Button::Minus, Button::Minus, Button::Minus, Button::One];
+        for (screen, first, round) in [
+            (in_shell(), "standard", from_standard),
+            (in_app("firefox", false), "standard", from_standard),
+            (in_app("vlc", false), "tv", from_tv),
+        ] {
+            let mut rig = Rig::new(c.clone(), screen);
+            let other = match first {
+                "tv" => Button::One,
+                _ => Button::Minus,
+            };
+            rig.tap(other);
+            let before = rig.did();
+            assert!(!before.is_empty());
+            for (i, b) in round.into_iter().enumerate() {
+                assert_eq!(rig.e.switched(), i > 0);
+                rig.tap(b);
+            }
+            assert_eq!(rig.e.profile().id, first);
+            assert!(!rig.e.switched() && !rig.e.switched_anywhere());
+            // As Settings shows it.
+            assert_eq!(rig.e.profile(), c.for_app(rig.e.app().as_deref()));
+            rig.all();
+            rig.tap(other);
+            assert_eq!(rig.did(), before);
+            rig.tap(round[0]);
+            assert!(rig.e.switched());
+        }
     }
 
     #[test]
@@ -2837,9 +2894,9 @@ mod tests {
             for _ in 0..5 {
                 rig.tap(Button::One);
                 rig.wait(1.0);
-                assert!(rig.e.switched());
                 assert_eq!(rig.did().len(), 1, "it switches, nothing else");
                 seen.push(rig.e.profile().id.clone());
+                assert_eq!(rig.e.switched(), rig.e.profile().id != "standard");
             }
             assert_eq!(seen, ["tv", "pointer", "game", "standard", "tv"]);
             // The others do what they do in that profile.
@@ -2893,11 +2950,17 @@ mod tests {
                 ("game", ["standard", "tv", "pointer", "game", "standard"]),
             ] {
                 let mut rig = Rig::new(next_profile_on(first, &buttons), in_app("vlc", false));
-                let hands = match first {
-                    "game" => buttons.map(Button::upright),
-                    _ => buttons,
-                };
-                let press = |rig: &mut Rig| {
+                let mut hands = buttons;
+                let mut press = |rig: &mut Rig| {
+                    // There it is as it was set up, however the remote is
+                    // held; all the others take over what it was.
+                    let p = rig.e.profile();
+                    if p.id == first {
+                        hands = match p.turned(rig.e.current_extension()) {
+                            true => buttons.map(Button::upright),
+                            false => buttons,
+                        };
+                    }
                     hands.into_iter().for_each(|b| rig.down(b));
                     rig.wait(0.1);
                     hands.into_iter().for_each(|b| rig.up(b));

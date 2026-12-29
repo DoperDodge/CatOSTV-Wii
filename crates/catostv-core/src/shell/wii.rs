@@ -279,6 +279,12 @@ fn in_use(sys: &SystemSnapshot) -> &Profile {
         .unwrap_or_else(|| config.active())
 }
 
+/// "Next profile" was pressed on a remote, here or in an app, and it has not
+/// come back to the one the settings say.
+fn switched(sys: &SystemSnapshot) -> bool {
+    (sys.wii.status.iter().flat_map(|s| &s.remotes)).any(|r| r.switched_anywhere)
+}
+
 /// What pressing these buttons means in a profile: the D-pad of a remote
 /// that is held sideways for it is turned.
 pub fn meant(buttons: ButtonSet, profile: &str, sys: &SystemSnapshot) -> ButtonSet {
@@ -693,17 +699,18 @@ fn profile_rows(p: &Profile, config: &Config, ctx: &ShellContext, tr: Tr) -> Vec
     let line =
         |id, title: &str, value: String, kind| row(RowId::Wii(id), &tr(title), "", value, kind);
     let action = |id, title: &str| line(id, title, String::new(), RowKind::Action);
-    let mut v = vec![if [config.active(), in_use(ctx.sys)]
-        .iter()
-        .all(|u| u.id == p.id)
-    {
+    let default = config.active().id == p.id;
+    let mut v = vec![if default && !switched(ctx.sys) {
         line(WiiRow::Use, "Used everywhere", tr("In use"), RowKind::Info)
     } else {
-        // The default, too, while the remote has switched to another one.
-        line(
-            WiiRow::Use,
-            "Use this profile",
-            String::new(),
+        row(
+            RowId::Wii(WiiRow::Use),
+            &tr("Use this profile"),
+            &match default {
+                true => tr("The remote switched to another one"),
+                false => String::new(),
+            },
+            "",
             RowKind::Primary,
         )
     }];

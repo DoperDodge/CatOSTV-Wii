@@ -1262,7 +1262,11 @@ fn the_profile_the_remote_switched_to_is_the_one_in_use() {
     status(&mut f).remotes[0].profile = "tv".into();
     assert_eq!(row(&s, &f, WiiRow::Buttons).value, "CatosTV");
     // "Next button profile" was pressed.
-    status(&mut f).remotes[0].switched = true;
+    let switched = |f: &mut Fixture, yes| {
+        status(f).remotes[0].switched = yes;
+        status(f).remotes[0].switched_anywhere = yes;
+    };
+    switched(&mut f, true);
     assert_eq!(row(&s, &f, WiiRow::Buttons).value, "TV navigation");
     ok_on(&mut s, &mut f, WiiRow::Buttons);
     assert_eq!(
@@ -1287,10 +1291,25 @@ fn the_profile_the_remote_switched_to_is_the_one_in_use() {
         ok_on(&mut s, &mut f, WiiRow::Use),
         [Effect::Wii(WiiEffect::Unpick)]
     );
-    status(&mut f).remotes[0].switched = false;
+    switched(&mut f, false);
     let first = row(&s, &f, WiiRow::Use);
     assert_eq!((first.kind, &*first.value), (RowKind::Info, "In use"));
-    status(&mut f).remotes[0].switched = true;
+    // The same when it was pressed in an app, on whichever remote: here the
+    // default is in use all the time.
+    let mut second = status(&mut f).remotes[0].clone();
+    second.id = 2;
+    second.owner = false;
+    second.switched_anywhere = true;
+    status(&mut f).remotes.push(second);
+    let first = row(&s, &f, WiiRow::Use);
+    assert_eq!(first.kind, RowKind::Primary);
+    assert_ne!(first.subtitle, "", "it says why");
+    assert_eq!(
+        ok_on(&mut s, &mut f, WiiRow::Use),
+        [Effect::Wii(WiiEffect::Unpick)]
+    );
+    status(&mut f).remotes.pop();
+    switched(&mut f, true);
     go(&mut s, &mut f, &[Back]);
     // All the way round, or gone: the default is in use.
     status(&mut f).remotes[0].profile = "standard".into();
@@ -1512,6 +1531,7 @@ fn whatever_is_pressed_on_these_pages() {
                         r.aim = aim;
                         r.extension = e;
                         r.switched = switched;
+                        r.switched_anywhere = switched || any(3) == 0;
                         r.battery = [None, Some(0), Some(4)][any(3)];
                     }
                     s.on_wii_status(now, &f.sys);

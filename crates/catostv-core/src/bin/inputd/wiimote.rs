@@ -1103,6 +1103,7 @@ impl<S: Sink> Service<S> {
                         },
                         profile: e.profile().id.clone(),
                         switched: e.switched(),
+                        switched_anywhere: e.switched_anywhere(),
                         owner: self.seat.owner() == Some(r.id),
                         points: e.points(),
                         rumble: r.can_rumble,

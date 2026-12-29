@@ -147,6 +147,8 @@ pub struct Remote {
     pub profile: String,
     /// … because "next profile" was pressed on it.
     pub switched: bool,
+    /// That is so here or in some app.
+    pub switched_anywhere: bool,
     /// This one moves the hand.
     pub owner: bool,
     /// It has a sensor bar to point with, or is turned instead, so its
@@ -177,6 +179,7 @@ impl Default for Remote {
             sticks: [(0.0, 0.0); 2],
             profile: Builtin::Standard.id().into(),
             switched: false,
+            switched_anywhere: false,
             owner: false,
             points: false,
             rumble: false,
@@ -213,8 +216,8 @@ impl Status {
         for r in &self.remotes {
             t += &format!(
                 "remote={}\nkind={}\naddress={}\nextension={}\nmotionplus={}\ncamera={}\n\
-                 bar={}\nroll={:.1}\nprofile={}\nswitched={}\nowner={}\npoints={}\nrumble={}\n\
-                 lights={}\n",
+                 bar={}\nroll={:.1}\nprofile={}\nswitched={}\nswitched-anywhere={}\nowner={}\n\
+                 points={}\nrumble={}\nlights={}\n",
                 r.id,
                 r.kind.revision(),
                 r.address,
@@ -225,6 +228,7 @@ impl Status {
                 r.roll,
                 r.profile,
                 r.switched,
+                r.switched_anywhere,
                 r.owner,
                 r.points,
                 r.rumble,
@@ -329,6 +333,7 @@ impl Remote {
             "roll" => self.roll = v.parse().unwrap_or(0.0),
             "profile" => self.profile = v.into(),
             "switched" => self.switched = yes,
+            "switched-anywhere" => self.switched_anywhere = yes,
             "owner" => self.owner = yes,
             "points" => self.points = yes,
             "rumble" => self.rumble = yes,
@@ -464,6 +469,7 @@ mod tests {
                     sticks: [(0.5, -1.0), (0.0, 0.0)],
                     profile: "user-1".into(),
                     switched: true,
+                    switched_anywhere: true,
                     owner: true,
                     points: true,
                     rumble: true,

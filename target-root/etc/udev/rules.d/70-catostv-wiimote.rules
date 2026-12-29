@@ -1,0 +1,4 @@
+# CatosTV: the four player lights of a Wii Remote show which one it is, and
+# Settings can test them. They belong to root; group `input` (the TV account,
+# it reads the remote's buttons too) may switch these lights and nothing else.
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="*:blue:p[0-3]", DRIVERS=="wiimote", RUN+="/usr/bin/chgrp input /sys%p/brightness", RUN+="/usr/bin/chmod g+w /sys%p/brightness"

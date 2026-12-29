@@ -3176,6 +3176,35 @@ DP-1 "TV"
         assert!(pads.contains("^ID_INPUT_JOYSTICK=1"));
         assert!(pads.contains("^DEVPATH=/devices/virtual/"));
         assert!(pads.contains("CatosTV*"));
+        let start = pads.find("is_pad() {").expect("is_pad");
+        let end = start + pads[start..].find("\n}\n").expect("its end") + 3;
+        let is_pad = |name: &str, devpath: &str| {
+            let code = format!(
+                "udevadm() {{ printf '%s\\n' \"DEVPATH=$P\" ID_INPUT_JOYSTICK=1; }}\n\
+                 cat() {{ printf '%s\\n' \"$N\"; }}\n{}is_pad /dev/input/event5",
+                &pads[start..end]
+            );
+            std::process::Command::new("bash")
+                .args(["-c", &code])
+                .env("N", name)
+                .env("P", devpath)
+                .status()
+                .expect("bash")
+                .success()
+        };
+        let usb = "/devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2:1.0/input/input9/event5";
+        let bluetooth = "/devices/virtual/misc/uhid/0005:045E:02FD.0004/input/input9/event5";
+        let uinput = "/devices/virtual/input/input9/event5";
+        assert!(is_pad("Microsoft X-Box 360 pad", usb));
+        assert!(is_pad("Xbox Wireless Controller", bluetooth));
+        assert!(!is_pad("Some program's pad", uinput));
+        assert!(!is_pad("CatosTV TV remote", uinput));
+        // A Wii Remote is CatosTV's; the controller made out of it is not.
+        assert!(is_pad(crate::cursor::WII_PAD_NAME, uinput));
+        for part in ["", " IR", " Nunchuk", " Classic Controller"] {
+            assert!(!is_pad(&format!("Nintendo Wii Remote{part}"), bluetooth));
+        }
+        assert!(is_pad("Nintendo Wii Remote Pro Controller", bluetooth));
         let rules = include_str!("../../../target-root/etc/udev/rules.d/70-catostv-pads.rules");
         assert!(rules.contains("ACTION==\"remove\""));
         assert!(rules.contains("android-pads remove %k"));

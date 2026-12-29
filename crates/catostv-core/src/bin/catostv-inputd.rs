@@ -17,6 +17,10 @@
 //! can turn this off or swap A/B (`~/.config/catostv/ui.conf`, re-read every
 //! few seconds).
 //!
+//! Wii Remotes have a service of their own (`inputd/wiimote.rs`): the hand
+//! that follows the sensor bar, their buttons, Nunchuk and Classic
+//! Controller (`catostv_core::wiimote`). Nothing else here reads them.
+//!
 //! Mouse mode (`catostv_core::cursor`): while the shell says it is on for
 //! the Linux app in front, this program holds the keyboards and remotes,
 //! moves a virtual mouse with the arrows (OK clicks, held OK is the right
@@ -40,6 +44,10 @@
 
 #[path = "inputd/bluetooth.rs"]
 mod bluetooth;
+#[path = "inputd/tv.rs"]
+mod tv;
+#[path = "inputd/wiimote.rs"]
+mod wiimote;
 
 use catostv_core::cursor::{self, Click, Clicker, Dir, Motion, Role};
 use catostv_core::evdev::{self, DeviceMsg, ScanNotice, Watcher};
@@ -105,8 +113,11 @@ fn main() {
         print_devices(&watcher);
         return;
     }
-    if !dry_run && let Err(e) = bluetooth::start(dev_dir.into(), sys_dir.into()) {
+    if !dry_run && let Err(e) = bluetooth::start(dev_dir.clone().into(), sys_dir.clone().into()) {
         log(&format!("could not watch Bluetooth remotes: {e}"));
+    }
+    if !dry_run && let Err(e) = wiimote::start(dev_dir.into(), sys_dir.into()) {
+        log(&format!("could not watch Wii Remotes: {e}"));
     }
     run(&mut watcher, dry_run);
 }
@@ -118,7 +129,9 @@ fn print_devices(watcher: &Watcher) {
         return;
     }
     for d in devices {
-        let status = if !d.is_interesting() {
+        let status = if catostv_core::wiimote::device::Node::of(&d.name).is_some() {
+            "WII   ".to_string()
+        } else if !d.is_interesting() {
             "skip  ".to_string()
         } else {
             // Non-blocking so a FIFO test fixture cannot hang the listing.

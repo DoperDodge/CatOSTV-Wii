@@ -1,0 +1,1655 @@
+//! The Wii Remote service: the remotes' devices in; the hand, keys, a game
+//! controller and commands for CatosTV out. What a press or a movement
+//! means is decided in [`catostv_core::wiimote`].
+//!
+//! One thread waits for everything at once (the remotes, the compositor, the
+//! shell's requests, changes in `/dev/input`) and sleeps while nothing
+//! happens. Two things can take long and run elsewhere: starting the camera
+//! and asking for the battery, where the driver waits for the remote's
+//! answer, and bringing CatosTV to the front.
+//!
+//! Nothing stays pressed when this ends, however it ends: the kernel lets go
+//! of the virtual keyboard's and controller's buttons, the compositor of the
+//! pointer's, and a rumble has a length.
+//!
+//! The log says that a remote came or went and what did not work. It never
+//! says which buttons were pressed or what a remote's address is.
+
+use super::log;
+use super::tv::{self, Sink, Tv};
+use catostv_core::android;
+use catostv_core::evdev::{self, EVENT_SIZE};
+use catostv_core::ipc::ShellCommand;
+use catostv_core::uinput::Front;
+use catostv_core::wiimote::config::Config;
+use catostv_core::wiimote::device::{Extension, Hid, Node, battery_bars};
+use catostv_core::wiimote::engine::{Capture, Out, Screen};
+use catostv_core::wiimote::parts::{self, Found, Reader, State};
+use catostv_core::wiimote::seat::{Id, MAX, Outs, Seat};
+use catostv_core::wiimote::status::{self, CameraState, Control, Status};
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::{UnixDatagram, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Seconds between looks at what is on the screen and at the settings, for
+/// changes nobody announced.
+const LOOK_EVERY: f64 = 0.5;
+/// A device that could not be opened yet is tried again after this long
+/// (udev may still be setting it up).
+const RETRY: f64 = 1.0;
+/// A camera that did not start.
+const CAMERA_RETRY: f64 = 5.0;
+const BATTERY_EVERY: f64 = 60.0;
+/// A remote that did not switch off is told again after this long.
+const OFF_RETRY: f64 = 60.0;
+/// Status without a page watching: at most this often (seconds).
+const STATUS_EVERY: f64 = 0.25;
+/// The hand comes over something that can be pressed (milliseconds).
+const HOVER_MS: u16 = 40;
+
+const O_NONBLOCK: i32 = 0o4000;
+const O_CLOEXEC: i32 = 0o2000000;
+const POLLIN: i16 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+unsafe extern "C" {
+    fn poll(fds: *mut PollFd, n: std::ffi::c_ulong, timeout_ms: i32) -> i32;
+    fn inotify_init1(flags: i32) -> i32;
+    fn inotify_add_watch(fd: i32, path: *const std::ffi::c_char, mask: u32) -> i32;
+}
+
+/// Wait until one of these can be read (or is gone); which ones.
+fn wait(fds: &[RawFd], timeout: Option<f64>) -> io::Result<Vec<bool>> {
+    let mut set: Vec<PollFd> = fds
+        .iter()
+        .map(|&fd| PollFd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let ms = timeout.map_or(-1, |t| (t.max(0.0) * 1000.0).ceil().min(3.6e6) as i32);
+    // SAFETY: `set` is an array of `set.len()` pollfds that outlives the call.
+    let r = unsafe { poll(set.as_mut_ptr(), set.len() as std::ffi::c_ulong, ms) };
+    if r < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() != ErrorKind::Interrupted {
+            return Err(e);
+        }
+        return Ok(vec![false; fds.len()]);
+    }
+    Ok(set.iter().map(|p| p.revents != 0).collect())
+}
+
+// --------------------------------------------------- changed files
+
+/// What a change in a directory means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Changed {
+    /// An input device came, went, or may be opened now.
+    Devices,
+    /// Something else may be on the screen, or the settings changed.
+    Screen,
+}
+
+/// The files the shell and Android's watcher write (`look`).
+const SCREEN_FILES: [&str; 5] = [
+    "catostv-front",
+    "catostv-front-app",
+    "catostv-pointer",
+    "catostv-pad-keys",
+    "android-top",
+];
+
+/// Directories the kernel tells about (inotify).
+struct Watch {
+    file: File,
+    dirs: Vec<(i32, Changed)>,
+}
+
+impl Watch {
+    fn new(dirs: &[(&Path, Changed)]) -> io::Result<Self> {
+        const IN_ATTRIB: u32 = 0x4;
+        const IN_CLOSE_WRITE: u32 = 0x8;
+        const IN_MOVED_TO: u32 = 0x80;
+        const IN_CREATE: u32 = 0x100;
+        const IN_DELETE: u32 = 0x200;
+        // SAFETY: no pointers; the result is checked below.
+        let fd = unsafe { inotify_init1(O_NONBLOCK | O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a new descriptor nobody else has.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let dirs = dirs
+            .iter()
+            .filter_map(|(dir, means)| {
+                let mask = match means {
+                    Changed::Devices => IN_CREATE | IN_DELETE | IN_ATTRIB,
+                    Changed::Screen => IN_CLOSE_WRITE | IN_MOVED_TO,
+                };
+                let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+                // SAFETY: `path` is a C string that outlives the call.
+                let wd = unsafe { inotify_add_watch(fd, path.as_ptr(), mask) };
+                (wd >= 0).then_some((wd, *means))
+            })
+            .collect();
+        Ok(Self { file, dirs })
+    }
+
+    fn sees(&self, what: Changed) -> bool {
+        self.dirs.iter().any(|(_, w)| *w == what)
+    }
+
+    /// What changed since the last time.
+    fn take(&mut self) -> Vec<Changed> {
+        let mut found = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = self.file.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            for (wd, name) in inotify_events(&buf[..n]) {
+                let Some((_, what)) = self.dirs.iter().find(|(d, _)| *d == wd) else {
+                    continue;
+                };
+                let ours = *what == Changed::Devices || SCREEN_FILES.contains(&name.as_str());
+                if ours && !found.contains(what) {
+                    found.push(*what);
+                }
+            }
+        }
+        found
+    }
+}
+
+/// `struct inotify_event`: wd, mask, cookie, len (32 bits each), then `len`
+/// bytes of name padded with NULs.
+fn inotify_events(mut bytes: &[u8]) -> Vec<(i32, String)> {
+    let mut all = Vec::new();
+    while let Some((head, rest)) = bytes.split_first_chunk::<16>() {
+        let word = |i: usize| u32::from_ne_bytes([head[i], head[i + 1], head[i + 2], head[i + 3]]);
+        let len = (word(12) as usize).min(rest.len());
+        let name = rest[..len].split(|b| *b == 0).next().unwrap_or_default();
+        all.push((word(0) as i32, String::from_utf8_lossy(name).into_owned()));
+        bytes = &rest[len..];
+    }
+    all
+}
+
+// ----------------------------------------- what the driver waits for
+
+enum Job {
+    Camera(u64, PathBuf),
+    Battery(u64, PathBuf),
+    /// Run along the lights and leave the remote's own number lit.
+    Lights(Vec<PathBuf>, Id),
+}
+
+enum Done {
+    Camera(u64, io::Result<File>),
+    Battery(u64, Option<u8>),
+}
+
+fn open(path: &Path, write: bool) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(write)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+}
+
+fn set_lights(files: &[PathBuf], on: impl Fn(usize) -> bool) {
+    for (i, f) in files.iter().enumerate() {
+        let _ = std::fs::write(f, if on(i) { "1" } else { "0" });
+    }
+}
+
+/// Everything that asks the remote and waits for its answer.
+fn hardware(jobs: Receiver<Job>, done: Sender<Done>, mut wake: UnixStream) {
+    for job in jobs {
+        let result = match job {
+            Job::Camera(remote, path) => Done::Camera(remote, open(&path, false)),
+            Job::Battery(remote, hid) => Done::Battery(remote, parts::battery(&hid)),
+            Job::Lights(files, id) => {
+                for i in [0, 1, 2, 3, 2, 1, 0] {
+                    set_lights(&files, |n| n == i);
+                    std::thread::sleep(Duration::from_millis(110));
+                }
+                set_lights(&files, |n| n + 1 == usize::from(id));
+                continue;
+            }
+        };
+        if done.send(result).is_err() {
+            return;
+        }
+        let _ = wake.write(&[1]);
+    }
+}
+
+// -------------------------------------------------------- the service
+
+/// An open part of a remote.
+struct Part {
+    path: PathBuf,
+    file: File,
+    reader: Reader,
+    /// Only this program gets its events.
+    held: bool,
+}
+
+struct Remote {
+    /// Not used again, unlike `id`: the camera may start for a remote that is
+    /// gone.
+    serial: u64,
+    id: Id,
+    hid: PathBuf,
+    about: Hid,
+    /// Its devices in `/dev/input`.
+    nodes: Vec<(Node, PathBuf)>,
+    parts: Vec<Part>,
+    /// One of them could not be opened: not again before this.
+    retry: f64,
+    /// What the driver says is plugged in.
+    plugged: Extension,
+    camera: CameraState,
+    camera_starting: bool,
+    camera_retry: f64,
+    battery: Option<u8>,
+    battery_at: f64,
+    lights: Vec<PathBuf>,
+    can_light: bool,
+    /// Not told to switch off before this.
+    off_at: f64,
+    /// The device's rumble effect.
+    rumble: i16,
+    can_rumble: bool,
+    pad: bool,
+}
+
+impl Remote {
+    fn part(&self, node: Node) -> Option<usize> {
+        self.parts.iter().position(|p| p.reader.node() == node)
+    }
+
+    fn node(&self, node: Node) -> Option<&PathBuf> {
+        self.nodes.iter().find(|(n, _)| *n == node).map(|(_, p)| p)
+    }
+}
+
+struct Service<S: Sink> {
+    dev_dir: PathBuf,
+    sys_dir: PathBuf,
+    config_path: PathBuf,
+    config_time: Option<SystemTime>,
+    status_path: PathBuf,
+    look: Box<dyn Fn() -> Screen>,
+    sink: S,
+    seat: Seat,
+    remotes: Vec<Remote>,
+    serial: u64,
+    /// HID devices of more remotes than there can be.
+    ignored: HashSet<PathBuf>,
+    /// Devices that could not be opened, and how often.
+    refused: HashMap<PathBuf, u8>,
+    start: Instant,
+    watch: Option<Watch>,
+    control: Option<UnixDatagram>,
+    jobs: Sender<Job>,
+    done: Receiver<Done>,
+    wake: UnixStream,
+    driver: bool,
+
+    scan_at: Option<f64>,
+    look_at: f64,
+    watched_until: f64,
+    capture_until: f64,
+    /// Something happened since the status was written.
+    news: bool,
+    status_at: f64,
+    written: Option<Status>,
+}
+
+/// The same status without what changes all the time.
+fn settled(s: &Status) -> Status {
+    let mut s = s.clone();
+    for r in &mut s.remotes {
+        r.dots.clear();
+        r.bar = false;
+        r.aim = None;
+        r.hand = None;
+        r.source = None;
+        r.roll = 0.0;
+        r.buttons = Default::default();
+        r.sticks = Default::default();
+    }
+    s
+}
+
+impl<S: Sink> Service<S> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        dev_dir: &Path,
+        sys_dir: &Path,
+        config_path: PathBuf,
+        status_path: PathBuf,
+        control: Option<UnixDatagram>,
+        watch: Option<Watch>,
+        look: Box<dyn Fn() -> Screen>,
+        sink: S,
+    ) -> io::Result<Self> {
+        let (jobs, todo) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        let (wake, waker) = UnixStream::pair()?;
+        wake.set_nonblocking(true)?;
+        std::thread::Builder::new()
+            .name("wii-hardware".into())
+            .spawn(move || hardware(todo, finished, waker))?;
+        let config = Config::load_from(&config_path);
+        let screen = look();
+        Ok(Self {
+            dev_dir: dev_dir.into(),
+            sys_dir: sys_dir.into(),
+            config_time: modified(&config_path),
+            config_path,
+            status_path,
+            look,
+            sink,
+            seat: Seat::new(config, screen),
+            remotes: Vec::new(),
+            serial: 0,
+            ignored: HashSet::new(),
+            refused: HashMap::new(),
+            start: Instant::now(),
+            watch,
+            control,
+            jobs,
+            done,
+            wake,
+            driver: parts::driver(Path::new("/")),
+            scan_at: Some(0.0),
+            look_at: 0.0,
+            watched_until: 0.0,
+            capture_until: 0.0,
+            news: true,
+            status_at: 0.0,
+            written: None,
+        })
+    }
+
+    fn now(&self) -> f64 {
+        self.start.elapsed().as_secs_f64()
+    }
+
+    fn act(&mut self, outs: Outs) {
+        for (id, out) in outs {
+            match out {
+                Out::Rumble(ms) => self.rumble(id, ms),
+                out => self.sink.act(id, out, &self.seat.config().pointer.display),
+            }
+        }
+    }
+
+    fn rumble(&mut self, id: Id, ms: u16) {
+        let Some(r) = self.remotes.iter_mut().find(|r| r.id == id) else {
+            return;
+        };
+        if let Some(i) = r.part(Node::Core).filter(|_| r.can_rumble)
+            && evdev::rumble(&r.parts[i].file, &mut r.rumble, ms).is_err()
+        {
+            r.can_rumble = false;
+            self.news = true;
+        }
+    }
+
+    // --------------------------------------------- remotes come and go
+
+    fn scan(&mut self, now: f64) {
+        self.scan_at = None;
+        let found = parts::find(&self.dev_dir, &self.sys_dir);
+        self.ignored.retain(|h| found.iter().any(|f| f.hid == *h));
+        self.refused
+            .retain(|p, _| found.iter().any(|f| f.parts.iter().any(|(_, q)| q == p)));
+        // What is not there any more is gone, whether reading it has failed
+        // yet or not.
+        let mut i = 0;
+        while i < self.remotes.len() {
+            let r = &self.remotes[i];
+            let Some(f) = found.iter().find(|f| f.hid == r.hid) else {
+                self.disconnect(i, now);
+                continue;
+            };
+            let gone = r
+                .parts
+                .iter()
+                .position(|p| f.part(p.reader.node()) != Some(&p.path));
+            match gone {
+                // (The remote itself, when it was the buttons' device.)
+                Some(p) => self.close(i, p, now),
+                None => i += 1,
+            }
+        }
+        for f in found {
+            if self.ignored.contains(&f.hid) {
+                continue;
+            }
+            match self.remotes.iter_mut().find(|r| r.hid == f.hid) {
+                Some(r) => {
+                    let plugged = parts::extension(&f.hid);
+                    if r.nodes != f.parts || r.plugged != plugged {
+                        r.nodes = f.parts;
+                        r.plugged = plugged;
+                        self.news = true;
+                    }
+                }
+                None => self.connect(f, now),
+            }
+        }
+    }
+
+    /// A device could not be opened. The first times that may be because udev
+    /// is not done with it yet; after that it is said, once.
+    fn refuse(&mut self, path: &Path, node: Node, e: &io::Error) {
+        let times = self.refused.entry(path.into()).or_insert(0);
+        *times = times.saturating_add(1);
+        if *times == 3 {
+            log(&format!(
+                "cannot open a Wii Remote's {node:?} device: {e} (is the user in the 'input' group?); will retry"
+            ));
+        }
+    }
+
+    fn connect(&mut self, f: Found, now: f64) {
+        // The buttons' device comes first or a moment later.
+        let Some(path) = f.part(Node::Core).map(Path::to_path_buf) else {
+            return;
+        };
+        let opened = open(&path, true)
+            .map(|file| (file, true))
+            .or_else(|_| open(&path, false).map(|file| (file, false)));
+        let (file, can_rumble) = match opened {
+            Ok(o) => o,
+            Err(e) => {
+                self.scan_at = Some(now + RETRY);
+                return self.refuse(&path, Node::Core, &e);
+            }
+        };
+        let first = self.seat.is_empty();
+        if first {
+            self.look(now);
+        }
+        let Some(id) = self.seat.connect(now) else {
+            log(&format!(
+                "more than {MAX} Wii Remotes: this one is not used"
+            ));
+            self.ignored.insert(f.hid);
+            return;
+        };
+        log(&format!(
+            "Wii Remote {id} connected ({})",
+            f.id.kind.revision()
+        ));
+        self.serial += 1;
+        self.remotes.push(Remote {
+            serial: self.serial,
+            id,
+            plugged: parts::extension(&f.hid),
+            hid: f.hid,
+            about: f.id,
+            nodes: f.parts,
+            parts: vec![Part {
+                path,
+                file,
+                reader: Reader::new(Node::Core),
+                held: false,
+            }],
+            retry: 0.0,
+            camera: CameraState::Off,
+            camera_starting: false,
+            camera_retry: 0.0,
+            battery: None,
+            // The driver is still busy getting to know the remote.
+            battery_at: now + 3.0,
+            lights: Vec::new(),
+            can_light: false,
+            off_at: 0.0,
+            rumble: -1,
+            can_rumble,
+            pad: false,
+        });
+        self.light(self.remotes.len() - 1);
+        self.news = true;
+        if first {
+            // Presses wait in the device while the keyboard is made.
+            self.sink.active(true);
+            self.look(now);
+        }
+    }
+
+    /// Light the remote's number (the driver lights the first one on every
+    /// remote), if that is allowed (70-catostv-wiimote.rules).
+    fn light(&mut self, i: usize) {
+        let r = &mut self.remotes[i];
+        r.lights = parts::lights(&r.hid);
+        let can = r
+            .lights
+            .iter()
+            .any(|p| OpenOptions::new().write(true).open(p).is_ok());
+        if can && !r.can_light {
+            let id = usize::from(r.id);
+            set_lights(&r.lights, |n| n + 1 == id);
+            r.can_light = true;
+            self.news = true;
+        }
+    }
+
+    fn disconnect(&mut self, i: usize, now: f64) {
+        let r = self.remotes.remove(i);
+        log(&format!("Wii Remote {} disconnected", r.id));
+        let outs = self.seat.disconnect(r.id, now);
+        self.act(outs);
+        self.sink.pad(r.id, false);
+        if self.seat.is_empty() {
+            self.sink.active(false);
+            self.capture_until = 0.0;
+            let outs = self.seat.capture(Capture::Off, now);
+            self.act(outs);
+        }
+        self.news = true;
+    }
+
+    /// A part stopped answering or is not needed any more.
+    fn close(&mut self, i: usize, part: usize, now: f64) {
+        let r = &mut self.remotes[i];
+        let gone = r.parts.remove(part).reader.node();
+        let id = r.id;
+        if gone == Node::Core {
+            return self.disconnect(i, now);
+        }
+        if gone == Node::Ir {
+            r.camera = CameraState::Off;
+        }
+        let outs = self.seat.with(id, now, |e| {
+            e.part_gone(gone, now);
+            match gone {
+                Node::Nunchuk | Node::Classic => e.extension(Extension::None, now),
+                _ => Vec::new(),
+            }
+        });
+        self.act(outs);
+        self.news = true;
+    }
+
+    /// Start using an open device.
+    fn add(&mut self, i: usize, node: Node, path: PathBuf, file: File, now: f64) {
+        let mut part = Part {
+            path,
+            file,
+            reader: Reader::new(node),
+            held: false,
+        };
+        let state = State::read(node, &part.file).unwrap_or_default();
+        let r = &mut self.remotes[i];
+        let outs = self.seat.with(r.id, now, |e| {
+            let mut outs = match node {
+                Node::Nunchuk => e.extension(Extension::Nunchuk, now),
+                Node::Classic => e.extension(Extension::Classic, now),
+                _ => Vec::new(),
+            };
+            outs.extend(part.reader.begin(&state, e, now));
+            outs
+        });
+        r.parts.push(part);
+        self.act(outs);
+        self.news = true;
+    }
+
+    /// Open and close parts, and hold them, as what is on the screen asks
+    /// for.
+    fn needs(&mut self, now: f64) {
+        let mut i = 0;
+        while i < self.remotes.len() {
+            let Some(e) = self.seat.engine(self.remotes[i].id) else {
+                i += 1;
+                continue;
+            };
+            let camera = e.camera_wanted(now);
+            let hold = !e.hands_off();
+            let pad = e.pad_wanted();
+            let gyro = camera
+                && (self.seat.config().pointer.motion || e.current_capture() == Capture::Test);
+            let r = &mut self.remotes[i];
+
+            if pad != r.pad {
+                r.pad = pad;
+                self.sink.pad(r.id, pad);
+            }
+            for p in &mut r.parts {
+                // An error is no reason not to work: someone else may hold it.
+                if p.held != hold {
+                    p.held = hold;
+                    let _ = evdev::hold(&p.file, hold);
+                }
+            }
+
+            for (node, want) in [
+                // An extension's buttons only come while its device is open.
+                (Node::Nunchuk, true),
+                (Node::Classic, true),
+                (Node::Accel, camera),
+                (Node::MotionPlus, gyro),
+            ] {
+                let r = &self.remotes[i];
+                match (r.part(node), r.node(node).cloned()) {
+                    (Some(p), _) if !want => self.close(i, p, now),
+                    (None, Some(path)) if want && now >= r.retry => match open(&path, false) {
+                        Ok(file) => self.add(i, node, path, file, now),
+                        Err(e) => {
+                            self.remotes[i].retry = now + RETRY;
+                            self.refuse(&path, node, &e);
+                        }
+                    },
+                    _ => {}
+                }
+            }
+
+            let r = &mut self.remotes[i];
+            match r.part(Node::Ir) {
+                Some(p) if !camera => self.close(i, p, now),
+                None if camera && !r.camera_starting && now >= r.camera_retry => {
+                    if let Some(path) = r.node(Node::Ir).cloned() {
+                        r.camera_starting = true;
+                        let _ = self.jobs.send(Job::Camera(r.serial, path));
+                    }
+                }
+                _ => {}
+            }
+            let r = &mut self.remotes[i];
+            if now >= r.battery_at {
+                r.battery_at = now + BATTERY_EVERY;
+                let _ = self.jobs.send(Job::Battery(r.serial, r.hid.clone()));
+                self.light(i);
+            }
+            self.rest(i, now);
+            i += 1;
+        }
+    }
+
+    /// When an unused remote is switched off.
+    fn off_at(&self, r: &Remote) -> Option<f64> {
+        let at = self.seat.engine(r.id)?.switch_off_at()?;
+        Some(at.max(r.off_at))
+    }
+
+    /// A Wii switches a remote off that nobody uses. Any button brings it
+    /// back.
+    fn rest(&mut self, i: usize, now: f64) {
+        let r = &self.remotes[i];
+        if self.off_at(r).is_none_or(|t| now < t) || r.about.address.is_empty() {
+            return;
+        }
+        log(&format!("Wii Remote {}: not used, switching it off", r.id));
+        self.sink.switch_off(&r.about.address);
+        self.remotes[i].off_at = now + OFF_RETRY;
+    }
+
+    fn finished(&mut self, done: Done, now: f64) {
+        let find = |remotes: &[Remote], serial| remotes.iter().position(|r| r.serial == serial);
+        match done {
+            Done::Battery(serial, percent) => {
+                if let Some(i) = find(&self.remotes, serial) {
+                    let bars = percent.map(battery_bars);
+                    if self.remotes[i].battery != bars {
+                        self.remotes[i].battery = bars;
+                        self.news = true;
+                    }
+                }
+            }
+            Done::Camera(serial, result) => {
+                let Some(i) = find(&self.remotes, serial) else {
+                    return;
+                };
+                let r = &mut self.remotes[i];
+                r.camera_starting = false;
+                match result {
+                    Ok(file) => {
+                        r.camera = CameraState::On;
+                        let path = r.node(Node::Ir).cloned().unwrap_or_default();
+                        // Not wanted any more by now: `needs` closes it.
+                        self.add(i, Node::Ir, path, file, now);
+                    }
+                    Err(e) => {
+                        r.camera_retry = now + CAMERA_RETRY;
+                        if r.camera != CameraState::Failed {
+                            r.camera = CameraState::Failed;
+                            log(&format!("Wii Remote {}: camera did not start: {e}", r.id));
+                            self.news = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ input
+
+    /// Read a part that has something to say.
+    fn read(&mut self, serial: u64, node: Node) {
+        let Some(i) = self.remotes.iter().position(|r| r.serial == serial) else {
+            return;
+        };
+        let Some(p) = self.remotes[i].part(node) else {
+            return;
+        };
+        let mut buf = [0u8; EVENT_SIZE * 64];
+        let n = match self.remotes[i].parts[p].file.read(&mut buf) {
+            Ok(0) => return self.close(i, p, self.now()),
+            Ok(n) => n,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => return,
+            // Unplugged, switched off or out of reach.
+            Err(_) => return self.close(i, p, self.now()),
+        };
+        let events = evdev::parse_events(&buf[..n]);
+        let now = self.now();
+        // A press must not go to the app that was in front a moment ago.
+        if events
+            .iter()
+            .any(|e| e.ev_type == evdev::EV_KEY && e.value == 1)
+        {
+            self.look(now);
+        }
+        let r = &mut self.remotes[i];
+        let Part { file, reader, .. } = &mut r.parts[p];
+        let outs = self.seat.with(r.id, now, |e| {
+            events
+                .iter()
+                .flat_map(|ev| reader.event(ev, e, now, || State::read(node, file)))
+                .collect()
+        });
+        self.act(outs);
+        self.news = true;
+    }
+
+    /// Look at what is on the screen and at the settings.
+    fn look(&mut self, now: f64) {
+        self.look_at = now + LOOK_EVERY;
+        let time = modified(&self.config_path);
+        if time != self.config_time {
+            self.reload(now);
+        }
+        let mut screen = (self.look)();
+        let display = &self.seat.config().pointer.display;
+        screen.aspect = match self.seat.is_empty() {
+            true => self.seat.current_screen().aspect,
+            false => self
+                .sink
+                .aspect(display)
+                .unwrap_or(self.seat.current_screen().aspect),
+        };
+        if screen != *self.seat.current_screen() {
+            let outs = self.seat.screen(screen, now);
+            self.act(outs);
+            self.news = true;
+        }
+    }
+
+    fn reload(&mut self, now: f64) {
+        self.config_time = modified(&self.config_path);
+        let config = Config::load_from(&self.config_path);
+        let outs = self.seat.configure(config, now);
+        self.act(outs);
+        self.news = true;
+    }
+
+    fn control(&mut self, c: Control, now: f64) {
+        let lease = status::LEASE.as_secs_f64();
+        let owner = self.seat.owner();
+        match c {
+            Control::Watch => {
+                if now >= self.watched_until {
+                    self.status_at = now;
+                }
+                self.watched_until = now + lease;
+            }
+            Control::Capture(what) => {
+                self.capture_until = now + lease;
+                // Only for its own pages, never over an app.
+                if what == Capture::Off || self.seat.current_screen().front == Front::Shell {
+                    let outs = self.seat.capture(what, now);
+                    self.act(outs);
+                }
+            }
+            Control::Rumble(id, ms) => self.rumble(id, ms),
+            Control::Lights(id) => {
+                if let Some(r) = self.remotes.iter().find(|r| r.id == id) {
+                    let _ = self.jobs.send(Job::Lights(r.lights.clone(), id));
+                }
+            }
+            Control::Hover => {
+                if self.seat.config().pointer.feedback
+                    && let Some(id) = owner
+                {
+                    self.rumble(id, HOVER_MS);
+                }
+            }
+            Control::Recenter => {
+                if let Some(id) = owner {
+                    let outs = self.seat.with(id, now, |e| {
+                        e.recenter(now);
+                        e.tick(now)
+                    });
+                    self.act(outs);
+                }
+            }
+            Control::Reload => {
+                self.look(now);
+                self.reload(now);
+                let outs = self.seat.show_again();
+                self.act(outs);
+            }
+        }
+        self.news = true;
+    }
+
+    // ----------------------------------------------------------- status
+
+    fn status(&self) -> Status {
+        let (pointer, keys) = self.sink.works();
+        Status {
+            pid: std::process::id(),
+            driver: self.driver || !self.remotes.is_empty(),
+            pointer,
+            keys,
+            remotes: self
+                .remotes
+                .iter()
+                .filter_map(|r| {
+                    use catostv_core::wiimote::button::Stick;
+                    let e = self.seat.engine(r.id)?;
+                    let t = e.tracker();
+                    let on = r.camera == CameraState::On;
+                    Some(status::Remote {
+                        id: r.id,
+                        kind: r.about.kind,
+                        address: r.about.address.clone(),
+                        battery: r.battery,
+                        extension: match e.current_extension() {
+                            Extension::None => r.plugged,
+                            known => known,
+                        },
+                        motionplus: r.node(Node::MotionPlus).is_some(),
+                        camera: r.camera,
+                        dots: if on {
+                            t.camera().dots().collect()
+                        } else {
+                            Vec::new()
+                        },
+                        bar: on && t.signal().1,
+                        aim: t.aim(),
+                        hand: e.hand().map(|h| (h.x, h.y, h.roll.to_degrees())),
+                        source: e.source(),
+                        roll: t.roll().to_degrees(),
+                        buttons: e.buttons(),
+                        sticks: match e.current_extension() {
+                            Extension::Classic => {
+                                [e.stick(Stick::ClassicLeft), e.stick(Stick::ClassicRight)]
+                            }
+                            _ => [e.stick(Stick::Nunchuk), (0.0, 0.0)],
+                        },
+                        profile: e.profile().id.clone(),
+                        owner: self.seat.owner() == Some(r.id),
+                        rumble: r.can_rumble,
+                        lights: r.can_light,
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    fn publish(&mut self, now: f64) {
+        if !self.news || now < self.status_at {
+            return;
+        }
+        self.news = false;
+        let watched = now < self.watched_until || self.seat.current_capture() != Capture::Off;
+        self.status_at = now
+            + if watched {
+                status::FRAME.as_secs_f64()
+            } else {
+                STATUS_EVERY
+            };
+        let new = self.status();
+        let calm = settled(&new);
+        let changed = self.written.as_ref().map(settled).as_ref() != Some(&calm);
+        if !changed && (!watched || self.written.as_ref() == Some(&new)) {
+            return;
+        }
+        if status::write(&self.status_path, &new.encode()).is_ok() {
+            self.written = Some(new);
+            if changed {
+                self.sink.act(0, Out::Shell(ShellCommand::WiiChanged), "");
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- time
+
+    /// When something has to happen without anything coming in.
+    fn deadline(&self, now: f64) -> Option<f64> {
+        let mut at: Vec<f64> = Vec::new();
+        at.extend(self.scan_at);
+        if !self
+            .watch
+            .as_ref()
+            .is_some_and(|w| w.sees(Changed::Devices))
+        {
+            at.push(now + evdev::RESCAN_INTERVAL.as_secs_f64());
+        }
+        if self.news {
+            at.push(self.status_at);
+        }
+        if !self.remotes.is_empty() {
+            at.push(self.look_at);
+            at.extend(self.seat.next_deadline());
+            at.extend(self.remotes.iter().map(|r| r.battery_at));
+            at.extend(self.remotes.iter().filter_map(|r| self.off_at(r)));
+            at.extend(self.remotes.iter().map(|r| r.retry).filter(|t| *t > now));
+            at.extend(
+                self.remotes
+                    .iter()
+                    .filter(|r| r.camera == CameraState::Failed)
+                    .map(|r| r.camera_retry),
+            );
+            if self.seat.current_capture() != Capture::Off {
+                at.push(self.capture_until);
+            }
+        }
+        at.into_iter().min_by(f64::total_cmp)
+    }
+
+    /// Wait for something to happen (at most `limit` seconds) and deal with
+    /// it.
+    fn turn(&mut self, limit: Option<f64>) -> io::Result<()> {
+        #[derive(Clone, Copy)]
+        enum From {
+            Watch,
+            Control,
+            Wake,
+            Sink,
+            Part(u64, Node),
+        }
+        let mut fds: Vec<(RawFd, From)> = Vec::new();
+        if let Some(w) = &self.watch {
+            fds.push((w.file.as_raw_fd(), From::Watch));
+        }
+        if let Some(c) = &self.control {
+            fds.push((c.as_raw_fd(), From::Control));
+        }
+        fds.push((self.wake.as_raw_fd(), From::Wake));
+        if let Some(fd) = self.sink.fd() {
+            fds.push((fd, From::Sink));
+        }
+        for r in &self.remotes {
+            for p in &r.parts {
+                fds.push((p.file.as_raw_fd(), From::Part(r.serial, p.reader.node())));
+            }
+        }
+        let now = self.now();
+        // Never less than a moment: whatever is overdue cannot spin.
+        let timeout = self.deadline(now).map(|t| (t - now).max(0.001));
+        let timeout = match (timeout, limit) {
+            (Some(t), Some(l)) => Some(t.min(l)),
+            (t, l) => t.or(l),
+        };
+        let raw: Vec<RawFd> = fds.iter().map(|f| f.0).collect();
+        let ready = wait(&raw, timeout)?;
+        let now = self.now();
+        for (_, from) in fds.iter().zip(ready).filter(|(_, r)| *r).map(|(f, _)| *f) {
+            match from {
+                From::Watch => {
+                    let changes = self.watch.as_mut().map(Watch::take).unwrap_or_default();
+                    for c in changes {
+                        match c {
+                            Changed::Devices => self.scan_at = Some(now),
+                            Changed::Screen if self.remotes.is_empty() => {}
+                            Changed::Screen => self.look(now),
+                        }
+                    }
+                }
+                From::Control => {
+                    let mut buf = [0u8; 64];
+                    while let Some(n) = self.control.as_ref().and_then(|c| c.recv(&mut buf).ok()) {
+                        if let Some(c) =
+                            std::str::from_utf8(&buf[..n]).ok().and_then(Control::parse)
+                        {
+                            self.control(c, now);
+                        }
+                    }
+                }
+                From::Wake => {
+                    let mut buf = [0u8; 16];
+                    while matches!(self.wake.read(&mut buf), Ok(n) if n > 0) {}
+                    while let Ok(d) = self.done.try_recv() {
+                        self.finished(d, now);
+                    }
+                }
+                From::Sink => {
+                    self.sink.ready();
+                    self.look(now);
+                }
+                From::Part(serial, node) => self.read(serial, node),
+            }
+        }
+        let now = self.now();
+        let blind = !self
+            .watch
+            .as_ref()
+            .is_some_and(|w| w.sees(Changed::Devices));
+        if self.scan_at.is_some_and(|t| now >= t) || blind && self.scan_at.is_none() {
+            self.scan(now);
+            if blind && self.scan_at.is_none() {
+                self.scan_at = Some(now + evdev::RESCAN_INTERVAL.as_secs_f64());
+            }
+        }
+        if !self.remotes.is_empty() {
+            if now >= self.look_at {
+                self.look(now);
+            }
+            if self.seat.current_capture() != Capture::Off && now >= self.capture_until {
+                let outs = self.seat.capture(Capture::Off, now);
+                self.act(outs);
+                self.news = true;
+            }
+            if self.seat.next_deadline().is_some_and(|t| now >= t) {
+                let outs = self.seat.tick(now);
+                self.act(outs);
+                self.news = true;
+            }
+            self.needs(now);
+        }
+        self.publish(now);
+        Ok(())
+    }
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+/// The shell's requests.
+fn listen(path: &Path) -> io::Result<UnixDatagram> {
+    // Left over from the last run.
+    let _ = std::fs::remove_file(path);
+    let s = UnixDatagram::bind(path)?;
+    s.set_nonblocking(true)?;
+    Ok(s)
+}
+
+fn serve(dev_dir: &Path, sys_dir: &Path) -> io::Result<()> {
+    let runtime = catostv_core::env::runtime_dir();
+    let android = Path::new(android::TOP_PATH)
+        .parent()
+        .unwrap_or(Path::new("/run/catostv"));
+    let watch = Watch::new(&[
+        (dev_dir, Changed::Devices),
+        (&runtime, Changed::Screen),
+        (android, Changed::Screen),
+    ])
+    .ok();
+    let control = listen(&status::socket_path())
+        .map_err(|e| {
+            log(&format!(
+                "Wii Remote settings cannot reach this program: {e}"
+            ))
+        })
+        .ok();
+    let mut service = Service::new(
+        dev_dir,
+        sys_dir,
+        Config::path(),
+        status::status_path(),
+        control,
+        watch,
+        Box::new(tv::look),
+        Tv::new()?,
+    )?;
+    loop {
+        service.turn(None)?;
+    }
+}
+
+pub fn start(dev_dir: PathBuf, sys_dir: PathBuf) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("wii-remotes".into())
+        .spawn(move || {
+            loop {
+                // A bug here must not take the other remotes along, and the
+                // Wii Remote only for a moment.
+                let r = std::panic::catch_unwind(|| serve(&dev_dir, &sys_dir));
+                match r {
+                    Ok(Err(e)) => log(&format!("Wii Remotes: {e}; starting again")),
+                    _ => log("Wii Remotes: starting again after an error"),
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catostv_core::evdev::{EV_KEY, RawEvent, encode_event};
+    use catostv_core::uinput::KEY_ENTER;
+    use catostv_core::wiimote::button::Button;
+    use catostv_core::wiimote::profile::Builtin;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const EV_ABS: u16 = 3;
+    const ACCEL_FLAT: [(u16, i32); 3] = [(3, 0), (4, 0), (5, 100)];
+
+    #[derive(Default)]
+    struct Log {
+        outs: Vec<(Id, Out)>,
+        active: Vec<bool>,
+        pads: Vec<(Id, bool)>,
+        displays: Vec<String>,
+        off: Vec<String>,
+    }
+
+    struct Recorder(Rc<RefCell<Log>>);
+
+    impl Sink for Recorder {
+        fn active(&mut self, on: bool) {
+            self.0.borrow_mut().active.push(on);
+        }
+        fn act(&mut self, id: Id, out: Out, display: &str) {
+            let mut l = self.0.borrow_mut();
+            l.outs.push((id, out));
+            l.displays.push(display.into());
+        }
+        fn pad(&mut self, id: Id, wanted: bool) {
+            self.0.borrow_mut().pads.push((id, wanted));
+        }
+        fn aspect(&mut self, _: &str) -> Option<f64> {
+            Some(16.0 / 9.0)
+        }
+        fn fd(&self) -> Option<RawFd> {
+            None
+        }
+        fn ready(&mut self) {}
+        fn works(&self) -> (bool, bool) {
+            (true, true)
+        }
+        fn switch_off(&mut self, address: &str) {
+            self.0.borrow_mut().off.push(address.into());
+        }
+    }
+
+    /// The service with pipes for devices.
+    struct Rig {
+        dir: PathBuf,
+        s: Service<Recorder>,
+        log: Rc<RefCell<Log>>,
+        screen: Rc<RefCell<Screen>>,
+        pipes: HashMap<u32, File>,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn screen(front: Front, app: Option<&str>, mouse: bool) -> Screen {
+        Screen {
+            front,
+            app: app.map(Into::into),
+            mouse,
+            ..Screen::default()
+        }
+    }
+
+    impl Rig {
+        fn new(tag: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("catostv-wii-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            for d in ["dev", "sys", "hid"] {
+                std::fs::create_dir_all(dir.join(d)).unwrap();
+            }
+            let log = Rc::new(RefCell::new(Log::default()));
+            let screen = Rc::new(RefCell::new(Screen::default()));
+            let seen = screen.clone();
+            let s = Service::new(
+                &dir.join("dev"),
+                &dir.join("sys"),
+                dir.join("wiimote.conf"),
+                dir.join("status"),
+                Some(listen(&dir.join("control")).unwrap()),
+                Some(Watch::new(&[(&dir.join("dev"), Changed::Devices)]).unwrap()),
+                Box::new(move || seen.borrow().clone()),
+                Recorder(log.clone()),
+            )
+            .unwrap();
+            Self {
+                dir,
+                s,
+                log,
+                screen,
+                pipes: HashMap::new(),
+            }
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            let p = self.dir.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+
+        /// A device `eventN` of the remote `hid`.
+        fn node(&mut self, n: u32, part: &str, hid: &str) {
+            let name = format!("Nintendo Wii Remote{part}");
+            self.write(
+                &format!("hid/{hid}/uevent"),
+                &format!(
+                    "HID_ID=0005:0000057E:00000306\nHID_NAME=Nintendo RVL-CNT-01\nHID_UNIQ=00:1f:32:00:00:0{}\n",
+                    hid.len()
+                ),
+            );
+            self.write(&format!("sys/event{n}/device/name"), &name);
+            std::os::unix::fs::symlink(
+                self.dir.join("hid").join(hid),
+                self.dir.join(format!("sys/event{n}/device/device")),
+            )
+            .unwrap();
+            // Under its real name only once there is someone who writes.
+            let (tmp, path) = (
+                self.dir.join(format!("dev/new{n}")),
+                self.dir.join(format!("dev/event{n}")),
+            );
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&tmp)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&tmp)
+                .unwrap();
+            self.pipes.insert(n, f);
+            std::fs::hard_link(&tmp, &path).unwrap();
+            std::fs::remove_file(&tmp).unwrap();
+        }
+
+        /// All the parts of a remote that is switched on, from `eventN` on.
+        fn remote(&mut self, n: u32, hid: &str) {
+            for (i, part) in ["", " Accelerometer", " IR"].into_iter().enumerate() {
+                self.node(n + i as u32, part, hid);
+            }
+        }
+
+        fn unplug(&mut self, n: u32) {
+            std::fs::remove_file(self.dir.join(format!("dev/event{n}"))).unwrap();
+            std::fs::remove_dir_all(self.dir.join(format!("sys/event{n}"))).unwrap();
+            self.pipes.remove(&n);
+        }
+
+        fn send(&mut self, n: u32, events: &[(u16, u16, i32)]) {
+            let mut bytes = Vec::new();
+            for &(ev_type, code, value) in events.iter().chain([&(0, 0, 0)]) {
+                bytes.extend(encode_event(&RawEvent {
+                    ev_type,
+                    code,
+                    value,
+                    ..RawEvent::default()
+                }));
+            }
+            (&self.pipes[&n]).write_all(&bytes).unwrap();
+        }
+
+        fn button(&mut self, n: u32, b: Button, down: bool) {
+            self.send(n, &[(EV_KEY, b.key().1, i32::from(down))]);
+        }
+
+        /// The camera sees the bar, its middle here.
+        fn dots(&mut self, n: u32, x: i32, y: i32) {
+            self.send(
+                n,
+                &[
+                    (EV_ABS, 0x10, x - 80),
+                    (EV_ABS, 0x11, y),
+                    (EV_ABS, 0x12, x + 80),
+                    (EV_ABS, 0x13, y),
+                    (EV_ABS, 0x14, 1023),
+                    (EV_ABS, 0x15, 1023),
+                    (EV_ABS, 0x16, 1023),
+                    (EV_ABS, 0x17, 1023),
+                ],
+            );
+        }
+
+        /// Let the service work until something is so.
+        fn until(&mut self, what: &str, mut so: impl FnMut(&mut Self) -> bool) {
+            let start = Instant::now();
+            while !so(self) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "never: {what}; {:?}",
+                    self.log.borrow().outs
+                );
+                self.s.turn(Some(0.01)).unwrap();
+            }
+        }
+
+        fn run(&mut self, secs: f64) {
+            let start = Instant::now();
+            while start.elapsed().as_secs_f64() < secs {
+                self.s.turn(Some(0.005)).unwrap();
+            }
+        }
+
+        fn did(&self, out: &Out) -> bool {
+            self.log.borrow().outs.iter().any(|(_, o)| o == out)
+        }
+
+        fn forget(&self) {
+            self.log.borrow_mut().outs.clear();
+        }
+
+        fn control(&self, c: Control) {
+            c.send_to(&self.dir.join("control")).unwrap();
+        }
+
+        fn status(&self) -> Status {
+            Status::parse(&std::fs::read_to_string(self.dir.join("status")).unwrap())
+        }
+
+        fn open(&self, i: usize, node: Node) -> bool {
+            self.s.remotes[i].part(node).is_some()
+        }
+    }
+
+    #[test]
+    fn a_remote_connects_works_and_is_gone() {
+        let mut rig = Rig::new("connect");
+        rig.until("a first status", |r| r.dir.join("status").exists());
+        assert!(rig.status().remotes.is_empty());
+        assert!(rig.did(&Out::Shell(ShellCommand::WiiChanged)));
+        rig.remote(3, "a");
+        rig.write("hid/a/power_supply/wiimote_battery_x/capacity", "80\n");
+        rig.until("connected", |r| !r.s.remotes.is_empty());
+        rig.until("camera and accelerometer", |r| {
+            r.open(0, Node::Ir) && r.open(0, Node::Accel)
+        });
+        rig.until("in the status", |r| r.status().remotes.len() == 1);
+        assert_eq!(rig.log.borrow().active, [true]);
+        // Pointing: the hand goes there.
+        rig.send(4, &ACCEL_FLAT.map(|(c, v)| (EV_ABS, c, v)));
+        for i in 0..40 {
+            rig.dots(5, 400 + i, 384);
+            rig.run(0.008);
+        }
+        rig.until("a hand", |r| {
+            let l = r.log.borrow();
+            l.outs.iter().any(|(_, o)| matches!(o, Out::Move { .. }))
+        });
+        rig.button(3, Button::Right, true);
+        rig.until("a step", |r| r.did(&Out::Shell(ShellCommand::NavRight)));
+        assert!(rig.did(&Out::Hand(None)), "the D-pad has it now");
+        rig.until("battery", |r| {
+            r.s.remotes[0].battery_at = 0.0;
+            r.status()
+                .remotes
+                .first()
+                .is_some_and(|r| r.battery.is_some())
+        });
+
+        // It is switched off with the button held.
+        for n in 3..6 {
+            rig.unplug(n);
+        }
+        rig.until("gone", |r| r.s.remotes.is_empty());
+        assert_eq!(rig.log.borrow().active, [true, false]);
+        rig.forget();
+        rig.run(0.6);
+        assert!(!rig.did(&Out::Shell(ShellCommand::NavRight)), "still held");
+        rig.until("not in the status", |r| r.status().remotes.is_empty());
+    }
+
+    #[test]
+    fn keys_held_in_an_app_are_let_go_of() {
+        let mut rig = Rig::new("held");
+        *rig.screen.borrow_mut() = screen(Front::App, Some("cattube"), false);
+        rig.remote(1, "a");
+        rig.until("connected", |r| !r.s.remotes.is_empty());
+        let key = |down| Out::Key {
+            code: KEY_ENTER,
+            down,
+        };
+        rig.button(1, Button::A, true);
+        rig.until("OK down", |r| r.did(&key(true)));
+        // No hand there: no camera.
+        assert!(!rig.open(0, Node::Ir) && !rig.open(0, Node::Accel));
+        // The app is left: before anything reaches the next one.
+        *rig.screen.borrow_mut() = screen(Front::Android, None, false);
+        rig.until("OK up", |r| r.did(&key(false)));
+        rig.button(1, Button::A, false);
+        rig.forget();
+        rig.button(1, Button::A, true);
+        rig.until("OK down again", |r| r.did(&key(true)));
+        rig.unplug(1);
+        rig.until("gone", |r| r.s.remotes.is_empty());
+        assert!(rig.did(&key(false)));
+    }
+
+    #[test]
+    fn a_press_goes_to_what_is_in_front_now() {
+        let mut rig = Rig::new("front");
+        *rig.screen.borrow_mut() = screen(Front::App, Some("cattube"), false);
+        rig.remote(1, "a");
+        rig.until("connected", |r| !r.s.remotes.is_empty());
+        rig.run(0.05);
+        // CatosTV came back, and nobody has said so yet.
+        rig.s.look_at = f64::INFINITY;
+        *rig.screen.borrow_mut() = Screen::default();
+        rig.button(1, Button::B, true);
+        rig.until("back in CatosTV", |r| {
+            r.did(&Out::Shell(ShellCommand::NavBack))
+        });
+        let l = rig.log.borrow();
+        assert!(!l.outs.iter().any(|(_, o)| matches!(o, Out::Key { .. })));
+    }
+
+    #[test]
+    fn a_nunchuk_is_plugged_in_and_out() {
+        let mut rig = Rig::new("nunchuk");
+        rig.remote(1, "a");
+        rig.until("connected", |r| !r.s.remotes.is_empty());
+        rig.node(9, " Nunchuk", "a");
+        rig.until("opened", |r| r.open(0, Node::Nunchuk));
+        rig.until("in the status", |r| {
+            r.status().remotes[0].extension == Extension::Nunchuk
+        });
+        rig.send(9, &[(EV_ABS, 0x10, 0), (EV_ABS, 0x11, 0)]);
+        rig.send(9, &[(EV_ABS, 0x10, 100)]);
+        rig.until("a step", |r| r.did(&Out::Shell(ShellCommand::NavRight)));
+        rig.unplug(9);
+        rig.until("closed", |r| !r.open(0, Node::Nunchuk));
+        rig.forget();
+        rig.run(0.6);
+        assert!(!rig.did(&Out::Shell(ShellCommand::NavRight)), "still held");
+        assert_eq!(rig.s.remotes.len(), 1, "the remote itself stays");
+    }
+
+    #[test]
+    fn settings_listen_for_as_long_as_they_say_so() {
+        let mut rig = Rig::new("capture");
+        rig.remote(1, "a");
+        rig.until("connected", |r| !r.s.remotes.is_empty());
+        rig.control(Control::Capture(Capture::Buttons));
+        rig.until("listening", |r| {
+            r.s.seat.current_capture() == Capture::Buttons
+        });
+        rig.button(1, Button::One, true);
+        rig.until("the button itself", |r| {
+            r.did(&Out::Shell(ShellCommand::WiiButton(Button::One, true)))
+        });
+        assert!(!rig.did(&Out::Shell(ShellCommand::NavMenu)));
+        rig.until("in the status", |r| {
+            r.status().remotes[0].buttons.contains(Button::One)
+        });
+        rig.button(1, Button::One, false);
+        // The shell is gone.
+        rig.until("over", |r| r.s.seat.current_capture() == Capture::Off);
+        rig.button(1, Button::One, true);
+        rig.until("options", |r| r.did(&Out::Shell(ShellCommand::NavMenu)));
+        // Not while an app is in front.
+        *rig.screen.borrow_mut() = screen(Front::App, None, false);
+        rig.s.look_at = 0.0;
+        rig.run(0.05);
+        rig.control(Control::Capture(Capture::Buttons));
+        rig.run(0.05);
+        assert_eq!(rig.s.seat.current_capture(), Capture::Off);
+    }
+
+    #[test]
+    fn settings_are_read_again_when_they_change() {
+        let mut rig = Rig::new("config");
+        rig.remote(1, "a");
+        rig.until("connected", |r| !r.s.remotes.is_empty());
+        rig.run(0.05);
+        assert!(rig.log.borrow().pads.is_empty());
+        let mut c = Config {
+            profile: Builtin::Game.id().into(),
+            ..Config::default()
+        };
+        c.pointer.display = "HDMI-A-2".into();
+        c.save_to(&rig.dir.join("wiimote.conf")).unwrap();
+        rig.control(Control::Reload);
+        rig.until("a controller", |r| r.log.borrow().pads == [(1, true)]);
+        // Up when it is held sideways.
+        rig.button(1, Button::Right, true);
+        rig.until("a step", |r| r.did(&Out::Shell(ShellCommand::NavUp)));
+        assert_eq!(rig.log.borrow().displays.last().unwrap(), "HDMI-A-2");
+        rig.until("in the status", |r| r.status().remotes[0].profile == "game");
+        // Without being asked, too.
+        c.profile = Builtin::HandsOff.id().into();
+        std::thread::sleep(Duration::from_millis(20));
+        c.save_to(&rig.dir.join("wiimote.conf")).unwrap();
+        rig.until("no controller", |r| {
+            r.log.borrow().pads == [(1, true), (1, false)]
+        });
+    }
+
+    #[test]
+    fn an_unused_remote_is_switched_off_once() {
+        let mut rig = Rig::new("off");
+        rig.remote(1, "a");
+        rig.until("connected", |r| !r.s.remotes.is_empty());
+        rig.run(0.05);
+        assert!(rig.log.borrow().off.is_empty());
+        // Sixteen minutes later.
+        rig.s.start -= Duration::from_secs(16 * 60);
+        rig.until("switched off", |r| !r.log.borrow().off.is_empty());
+        rig.run(0.1);
+        assert_eq!(rig.log.borrow().off, ["00:1f:32:00:00:01"]);
+        // It did not work: again after a while, unless it is used.
+        rig.s.start -= Duration::from_secs(61);
+        rig.until("told again", |r| r.log.borrow().off.len() == 2);
+        rig.button(1, Button::B, true);
+        rig.button(1, Button::B, false);
+        rig.until("used", |r| r.did(&Out::Shell(ShellCommand::NavBack)));
+        rig.s.start -= Duration::from_secs(61);
+        rig.run(0.1);
+        assert_eq!(rig.log.borrow().off.len(), 2);
+    }
+
+    #[test]
+    fn there_are_four_remotes_at_most() {
+        let mut rig = Rig::new("five");
+        for i in 0..5 {
+            rig.node(10 + i, "", &"r".repeat(i as usize + 1));
+        }
+        rig.until("four", |r| r.s.remotes.len() == 4);
+        rig.run(0.05);
+        assert_eq!(rig.s.remotes.len(), 4);
+        rig.button(13, Button::Up, true);
+        rig.until("the fourth works", |r| {
+            let l = r.log.borrow();
+            l.outs.contains(&(4, Out::Shell(ShellCommand::NavUp)))
+        });
+        // One leaves: the fifth is still ignored until it connects anew.
+        rig.unplug(10);
+        rig.until("three", |r| r.s.remotes.len() == 3);
+        rig.unplug(14);
+        rig.run(0.05);
+        rig.node(14, "", "rrrrr");
+        rig.until("four again", |r| r.s.remotes.len() == 4);
+        assert_eq!(rig.s.remotes[3].id, 1);
+    }
+
+    #[test]
+    fn an_idle_service_sleeps() {
+        let mut rig = Rig::new("idle");
+        rig.until("a first status", |r| r.dir.join("status").exists());
+        rig.run(0.3);
+        assert_eq!(rig.s.deadline(rig.s.now()), None, "nothing to wake up for");
+        rig.remote(1, "a");
+        rig.until("connected", |r| !r.s.remotes.is_empty());
+        rig.until("camera", |r| r.open(0, Node::Ir));
+        rig.run(0.6);
+        // The remote lies on the table: only the look at the screen.
+        let mut turns = 0;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(1) {
+            rig.s.turn(Some(1.0)).unwrap();
+            turns += 1;
+        }
+        assert!(turns < 10, "{turns} turns in a second");
+    }
+
+    #[test]
+    fn inotify_events_are_taken_apart() {
+        let mut b = Vec::new();
+        for (wd, name) in [(1, "event7"), (2, ""), (3, "catostv-front")] {
+            let mut n = name.as_bytes().to_vec();
+            if !n.is_empty() {
+                n.resize((n.len() / 16 + 1) * 16, 0);
+            }
+            for w in [wd, 0x100, 0, n.len() as u32] {
+                b.extend(w.to_ne_bytes());
+            }
+            b.extend(n);
+        }
+        assert_eq!(
+            inotify_events(&b),
+            [
+                (1, "event7".into()),
+                (2, String::new()),
+                (3, "catostv-front".into())
+            ]
+        );
+        assert!(inotify_events(&b[..10]).is_empty());
+        // A name that is cut off.
+        assert_eq!(inotify_events(&b[..20]), [(1, "even".into())]);
+    }
+}

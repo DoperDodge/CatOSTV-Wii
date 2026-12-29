@@ -145,6 +145,8 @@ pub struct Remote {
     pub sticks: [(f64, f64); 2],
     /// The button profile it uses now.
     pub profile: String,
+    /// … because "next profile" was pressed on it.
+    pub switched: bool,
     /// This one moves the hand.
     pub owner: bool,
     /// It has a sensor bar to point with, or is turned instead, so its
@@ -174,6 +176,7 @@ impl Default for Remote {
             buttons: ButtonSet::EMPTY,
             sticks: [(0.0, 0.0); 2],
             profile: Builtin::Standard.id().into(),
+            switched: false,
             owner: false,
             points: false,
             rumble: false,
@@ -210,7 +213,8 @@ impl Status {
         for r in &self.remotes {
             t += &format!(
                 "remote={}\nkind={}\naddress={}\nextension={}\nmotionplus={}\ncamera={}\n\
-                 bar={}\nroll={:.1}\nprofile={}\nowner={}\npoints={}\nrumble={}\nlights={}\n",
+                 bar={}\nroll={:.1}\nprofile={}\nswitched={}\nowner={}\npoints={}\nrumble={}\n\
+                 lights={}\n",
                 r.id,
                 r.kind.revision(),
                 r.address,
@@ -220,6 +224,7 @@ impl Status {
                 r.bar,
                 r.roll,
                 r.profile,
+                r.switched,
                 r.owner,
                 r.points,
                 r.rumble,
@@ -323,6 +328,7 @@ impl Remote {
             "bar" => self.bar = yes,
             "roll" => self.roll = v.parse().unwrap_or(0.0),
             "profile" => self.profile = v.into(),
+            "switched" => self.switched = yes,
             "owner" => self.owner = yes,
             "points" => self.points = yes,
             "rumble" => self.rumble = yes,
@@ -453,6 +459,7 @@ mod tests {
                     buttons: ButtonSet::of(&[Button::A, Button::Z]),
                     sticks: [(0.5, -1.0), (0.0, 0.0)],
                     profile: "user-1".into(),
+                    switched: true,
                     owner: true,
                     points: true,
                     rumble: true,

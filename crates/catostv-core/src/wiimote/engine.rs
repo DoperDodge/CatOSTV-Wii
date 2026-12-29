@@ -12,7 +12,7 @@
 //! first ([`Engine::release`]).
 
 use super::action::{Action, PadButton};
-use super::bindings::{Edge, Matcher};
+use super::bindings::{Binding, Edge, Matcher, Trigger};
 use super::button::{Axis, Button, ButtonSet, Stick, StickState, trigger_value};
 use super::config::Config;
 use super::device::{Extension, Node};
@@ -224,13 +224,28 @@ struct Waiting {
     far: f64,
 }
 
+/// A profile picked with the remote.
+struct Picked {
+    id: String,
+    /// What it was picked with goes on switching: most profiles have no
+    /// button for that, and there would be no way on or back.
+    with: Vec<Trigger>,
+}
+
+/// Picks end when one of these is changed: the profile for everything,
+/// those for single apps, the buttons that switch.
+fn switching(c: &Config) -> (&str, &BTreeMap<String, String>, Vec<Trigger>) {
+    let with = c.profiles.iter().flat_map(Profile::switches).collect();
+    (&c.profile, &c.apps, with)
+}
+
 /// One remote.
 pub struct Engine {
     config: Config,
     screen: Screen,
     profile: Profile,
     /// Profiles picked with the remote ("next profile"), by app.
-    picked: BTreeMap<Option<String>, String>,
+    picked: BTreeMap<Option<String>, Picked>,
     capture: Capture,
     extension: Extension,
 
@@ -315,15 +330,17 @@ impl Engine {
 
     pub fn configure(&mut self, config: &Config, now: f64) -> Vec<Out> {
         let mut out = Vec::new();
-        if self.config.profile != config.profile || self.config.apps != config.apps {
+        let picked = !self.picked.is_empty();
+        if switching(&self.config) != switching(config) {
             self.picked.clear();
         }
+        let dropped = picked && self.picked.is_empty();
         self.config = config.clone();
         self.tracker
             .configure(&self.config.pointer, self.screen.aspect);
         // A slider in Settings is moved with this very remote: what is held
         // only ends when the buttons mean something else now.
-        if *self.current() != self.profile {
+        if dropped || *self.current() != self.profile {
             out = self.release(now);
             self.pick_profile();
         }
@@ -422,7 +439,8 @@ impl Engine {
     /// The profile for what is on the screen.
     fn current(&self) -> Cow<'_, Profile> {
         let app = self.app();
-        let profile = match self.picked.get(&app).and_then(|id| self.config.get(id)) {
+        let picked = self.picked.get(&app);
+        let profile = match picked.and_then(|p| self.config.get(&p.id)) {
             Some(picked) => picked,
             None => self.config.for_app(app.as_deref()),
         };
@@ -436,7 +454,19 @@ impl Engine {
 
     fn pick_profile(&mut self) {
         let profile = self.current().into_owned();
-        self.matcher = Matcher::new(profile.bindings.clone());
+        let mut bindings = profile.bindings.clone();
+        if let Some(p) = self.picked.get(&self.app()) {
+            bindings.retain(|b| !p.with.contains(&b.trigger));
+            bindings.extend(p.with.iter().map(|t| Binding {
+                trigger: *t,
+                action: Action::NextProfile,
+            }));
+        }
+        if !bindings.iter().any(|b| b.action == Action::Pointer) {
+            // Nothing could switch it on again.
+            self.hand_off = false;
+        }
+        self.matcher = Matcher::new(bindings);
         self.profile = profile;
     }
 
@@ -454,6 +484,7 @@ impl Engine {
             Capture::Off => {}
         }
         self.config.pointer.enabled
+            && !self.hands_off()
             && match self.profile.hand {
                 Hand::Never => false,
                 Hand::Always => true,
@@ -506,6 +537,11 @@ impl Engine {
 
     pub fn profile(&self) -> &Profile {
         &self.profile
+    }
+
+    /// It is one that was picked with the remote ("next profile").
+    pub fn switched(&self) -> bool {
+        (self.picked.get(&self.app())).is_some_and(|p| self.config.get(&p.id).is_some())
     }
 
     pub fn tracker(&self) -> &Tracker {
@@ -566,7 +602,7 @@ impl Engine {
         if self.hands_off() {
             return out;
         }
-        let b = if self.profile.sideways && self.extension != Extension::Nunchuk {
+        let b = if self.profile.turned(self.extension) {
             b.sideways()
         } else {
             b
@@ -579,8 +615,7 @@ impl Engine {
             && !self.by_d_pad()
             && (rested && self.bar_known || !self.owner && self.sees_bar())
             && matches!(
-                self.profile
-                    .action_of(super::bindings::Trigger::press(&[b])),
+                self.profile.action_of(Trigger::press(&[b])),
                 Some(Action::Select | Action::Click)
             );
         if brings {
@@ -666,8 +701,15 @@ impl Engine {
                 Holding::Nothing
             }
             Action::NextProfile => {
-                let next = self.config.next_after(&self.profile.id).to_string();
-                self.picked.insert(self.app(), next);
+                let app = self.app();
+                let id = self.config.next_after(&self.profile.id).to_string();
+                let mut with = self.picked.remove(&app).map_or_else(Vec::new, |p| p.with);
+                for t in self.profile.switches() {
+                    if !with.contains(&t) {
+                        with.push(t);
+                    }
+                }
+                self.picked.insert(app, Picked { id, with });
                 out.extend(self.release(now));
                 self.pick_profile();
                 out.push(Out::Profile(self.profile.name.clone()));
@@ -1248,7 +1290,14 @@ impl Engine {
             && now - t >= WAY_HOME_SECS
         {
             self.home_since = None;
-            if self.capture != Capture::Off || !self.profile.reaches_home() {
+            if self.capture == Capture::Buttons {
+                // Settings asks for a button: out of the question, not out
+                // of Settings.
+                out.push(Out::Shell(ShellCommand::NavBack));
+            } else if self.capture == Capture::Test
+                || self.hands_off()
+                || !self.profile.reaches_home()
+            {
                 out.extend(self.release(now));
                 out.push(Out::Home);
             }
@@ -1413,7 +1462,6 @@ const AXES: [PadAxis; 6] = [
 
 #[cfg(test)]
 mod tests {
-    use super::super::bindings::{Binding, Trigger};
     use super::super::sim::{Remote, Room};
     use super::*;
     use crate::cursor::{KEY_BACK, KEY_COMPOSE, KEY_ENTER, KEY_ESC, KEY_F2, KEY_MENU, KEY_UP};
@@ -2143,6 +2191,22 @@ mod tests {
         assert!(!rig.e.hands_off());
         rig.tap(Button::A);
         assert_eq!(rig.did(), vec![cmd(ShellCommand::NavOk)]);
+        // Not even one that somebody gave a Home button: it does nothing
+        // here either.
+        let mut c = with_profile(Builtin::HandsOff);
+        c.get_mut("hands-off").unwrap().bindings.push(Binding {
+            trigger: Trigger::press(&[Button::Home]),
+            action: Action::Home,
+        });
+        // … or the hand.
+        c.get_mut("hands-off").unwrap().hand = Hand::Always;
+        let mut rig = Rig::new(c, in_app("dolphin-emu", false));
+        assert!(!rig.e.camera_wanted(rig.now));
+        rig.point(0.5, 0.5);
+        assert_eq!(rig.all(), vec![]);
+        rig.down(Button::Home);
+        rig.wait(WAY_HOME_SECS + 0.1);
+        assert_eq!(rig.did(), vec![Out::Home]);
     }
 
     #[test]
@@ -2175,6 +2239,73 @@ mod tests {
         assert_eq!(rig.e.profile().id, "standard");
         rig.show(in_app("vlc", false));
         assert_eq!(rig.e.profile().id, "tv");
+    }
+
+    #[test]
+    fn the_button_that_switches_profiles_goes_on_doing_so() {
+        let mut c = Config::default();
+        // A button that means something else in the other profiles.
+        let p = c.get_mut("standard").unwrap();
+        p.bindings
+            .retain(|b| b.trigger != Trigger::press(&[Button::One]));
+        p.bindings.push(Binding {
+            trigger: Trigger::press(&[Button::One]),
+            action: Action::NextProfile,
+        });
+        for screen in [in_shell(), in_app("vlc", false)] {
+            let mut rig = Rig::new(c.clone(), screen);
+            let mut seen = Vec::new();
+            assert!(!rig.e.switched());
+            for _ in 0..5 {
+                rig.tap(Button::One);
+                rig.wait(1.0);
+                assert!(rig.e.switched());
+                assert_eq!(rig.did().len(), 1, "it switches, nothing else");
+                seen.push(rig.e.profile().id.clone());
+            }
+            assert_eq!(seen, ["tv", "pointer", "game", "standard", "tv"]);
+            // The others do what they do in that profile.
+            rig.tap(Button::Two);
+            assert_ne!(rig.did(), vec![]);
+            // Another default: the button is the profile's own again.
+            let mut other = c.clone();
+            other.profile = "tv".into();
+            let now = rig.now;
+            rig.e.configure(&other, now);
+            assert!(!rig.e.switched());
+            rig.all();
+            rig.tap(Button::One);
+            assert_eq!(rig.e.profile().id, "tv");
+            assert!(!rig.did().iter().any(|o| matches!(o, Out::Profile(_))));
+        }
+    }
+
+    #[test]
+    fn a_hand_switched_off_comes_back_with_the_button_for_it_gone() {
+        let mut c = Config::default();
+        let toggle = Binding {
+            trigger: Trigger::hold(&[Button::One]),
+            action: Action::Pointer,
+        };
+        c.get_mut("standard").unwrap().bindings.push(toggle.clone());
+        let mut rig = Rig::new(c.clone(), in_shell());
+        rig.point(0.5, 0.5);
+        rig.down(Button::One);
+        rig.run(1.0);
+        rig.up(Button::One);
+        assert!(rig.e.hand().is_none());
+        // Another setting changes nothing about that.
+        c.pointer.sensitivity = 60;
+        rig.e.configure(&c, rig.now);
+        rig.point(0.4, 0.4);
+        assert!(rig.e.hand().is_none());
+        c.get_mut("standard")
+            .unwrap()
+            .bindings
+            .retain(|b| *b != toggle);
+        rig.e.configure(&c, rig.now);
+        rig.point(0.5, 0.5);
+        assert!(rig.e.hand().is_some());
     }
 
     // ------------------------------------------------------- safety
@@ -2238,6 +2369,80 @@ mod tests {
     }
 
     #[test]
+    fn whatever_comes_in_whatever_order() {
+        let mut seed = 5u32;
+        let mut any = move |n: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % n
+        };
+        let screens = [
+            in_shell(),
+            in_app("firefox", true),
+            in_app("cattube", false),
+            in_app("moonlight", false),
+            on_android(),
+        ];
+        let mut rig = Rig::new(Config::default(), in_shell());
+        let mut history = Vec::new();
+        for step in 0..6000 {
+            match any(20) {
+                0..=9 => {
+                    let b = Button::ALL[any(Button::ALL.len())];
+                    if rig.e.buttons().contains(b) {
+                        rig.up(b);
+                    } else {
+                        rig.down(b);
+                    }
+                }
+                10..=11 => rig.stick(any(5) as i32 * 50 - 100, any(5) as i32 * 50 - 100),
+                12 => {
+                    let at = |n| n as f64 / 10.0 - 0.1;
+                    rig.r.aim_at(&rig.room, at(any(13)), at(any(13)));
+                    rig.run(0.1);
+                }
+                13 => {
+                    rig.room.off = any(3) == 0;
+                    rig.run(0.05);
+                }
+                14 => rig.show(screens[any(screens.len())].clone()),
+                15 => {
+                    let c = with_profile(Builtin::ALL[any(Builtin::ALL.len())]);
+                    rig.outs.extend(rig.e.configure(&c, rig.now));
+                }
+                16 => {
+                    let c = [Capture::Off, Capture::Buttons, Capture::Test][any(3)];
+                    rig.outs.extend(rig.e.capture(c, rig.now));
+                }
+                17 => {
+                    let e = [Extension::None, Extension::Nunchuk, Extension::Classic][any(3)];
+                    rig.outs.extend(rig.e.extension(e, rig.now));
+                }
+                18 => rig.outs.extend(rig.e.release(rig.now)),
+                _ => rig.outs.extend(rig.e.own_the_hand(any(3) > 0, rig.now)),
+            }
+            // As the device side does it: never sooner than in a moment.
+            let end = rig.now + [0.0, 0.04, 0.3, 1.0, 9.0][any(5)];
+            let mut at_once = 0;
+            while let Some(t) = rig.e.next_deadline().filter(|t| *t <= end) {
+                at_once = if t <= rig.now { at_once + 1 } else { 0 };
+                assert!(at_once < 5, "step {step}: it cannot sleep");
+                rig.now = t.max(rig.now + 0.001);
+                rig.outs.extend(rig.e.tick(rig.now));
+            }
+            rig.now = rig.now.max(end);
+            history.extend(rig.all());
+        }
+        for b in Button::ALL {
+            rig.up(b);
+        }
+        rig.stick(0, 0);
+        rig.wait(1.0);
+        history.extend(rig.all());
+        assert_eq!(still_down(&history), Vec::<String>::new());
+        assert!(!rig.e.holds());
+    }
+
+    #[test]
     fn a_slider_in_settings_can_be_held() {
         let mut rig = Rig::new(Config::default(), in_shell());
         rig.down(Button::Right);
@@ -2273,11 +2478,18 @@ mod tests {
             ]
         );
         assert!(rig.e.tracker().aim().is_some(), "calibration needs it");
-        // Even then Home, held, is Home.
+        // Home could be the answer; held, it is the way out of the question.
         rig.down(Button::Home);
         rig.wait(WAY_HOME_SECS + 0.1);
         rig.up(Button::Home);
-        assert!(rig.did().contains(&Out::Home));
+        assert_eq!(
+            rig.did(),
+            vec![
+                edge(Button::Home, true),
+                cmd(ShellCommand::NavBack),
+                edge(Button::Home, false)
+            ]
+        );
 
         // The test page shows the hand, and what A does to it.
         rig.outs.extend(rig.e.capture(Capture::Test, rig.now));
@@ -2292,6 +2504,11 @@ mod tests {
                 .any(|o| matches!(o, Out::Hand(Some(HandState { pressed: true, .. }))))
         );
         assert!(!outs.iter().any(|o| matches!(o, Out::Mouse { .. })));
+        // Home, held, is Home there.
+        rig.up(Button::A);
+        rig.down(Button::Home);
+        rig.wait(WAY_HOME_SECS + 0.1);
+        assert!(rig.did().contains(&Out::Home));
     }
 
     #[test]

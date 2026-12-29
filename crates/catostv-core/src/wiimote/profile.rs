@@ -7,6 +7,7 @@
 use super::action::{Action, PadButton};
 use super::bindings::{Binding, Trigger};
 use super::button::Button;
+use super::device::Extension;
 
 /// The profiles that come with CatosTV, in the order they are listed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -400,6 +401,12 @@ impl Profile {
             .collect()
     }
 
+    /// The D-pad is turned: the remote is held sideways, and it can't be with
+    /// a Nunchuk in the other hand.
+    pub fn turned(&self, extension: Extension) -> bool {
+        self.sideways && extension != Extension::Nunchuk
+    }
+
     /// It makes the remote a game controller.
     pub fn is_pad(&self) -> bool {
         self.stick == StickUse::Pad
@@ -417,6 +424,14 @@ impl Profile {
                 && !b.trigger.buttons.contains(Button::C)
                 && !b.trigger.buttons.contains(Button::Z)
         })
+    }
+
+    /// What leads on to the next profile.
+    pub fn switches(&self) -> impl Iterator<Item = Trigger> {
+        self.bindings
+            .iter()
+            .filter(|b| b.action == Action::NextProfile)
+            .map(|b| b.trigger)
     }
 
     /// What giving `t` the action `a` would run into; empty when nothing.

@@ -1027,6 +1027,7 @@ impl<S: Sink> Service<S> {
                             _ => [e.stick(Stick::Nunchuk), (0.0, 0.0)],
                         },
                         profile: e.profile().id.clone(),
+                        switched: e.switched(),
                         owner: self.seat.owner() == Some(r.id),
                         points: e.points(),
                         rumble: r.can_rumble,
@@ -1285,6 +1286,8 @@ mod tests {
     use super::*;
     use catostv_core::evdev::{EV_KEY, RawEvent, encode_event};
     use catostv_core::uinput::KEY_ENTER;
+    use catostv_core::wiimote::action::Action;
+    use catostv_core::wiimote::bindings::Trigger;
     use catostv_core::wiimote::button::Button;
     use catostv_core::wiimote::profile::Builtin;
     use std::cell::RefCell;
@@ -1846,6 +1849,27 @@ mod tests {
         rig.until("no controller", |r| {
             r.log.borrow().pads == [(1, true), (1, false)]
         });
+    }
+
+    #[test]
+    fn the_status_says_when_the_profile_was_switched() {
+        let mut rig = Rig::new("switched");
+        let mut c = Config::default();
+        let p = c.get_mut("standard").unwrap();
+        p.assign(Trigger::press(&[Button::One]), Action::NextProfile, true);
+        c.save_to(&rig.dir.join("wiimote.conf")).unwrap();
+        rig.control(Control::Reload);
+        rig.remote(1, "a");
+        rig.until("connected", |r| !r.s.remotes.is_empty());
+        rig.run(0.6);
+        let about = |r: &Rig| {
+            let r = &r.status().remotes[0];
+            (r.profile.clone(), r.switched)
+        };
+        assert_eq!(about(&rig), ("standard".into(), false));
+        rig.button(1, Button::One, true);
+        rig.button(1, Button::One, false);
+        rig.until("switched", |r| about(r) == ("tv".into(), true));
     }
 
     #[test]

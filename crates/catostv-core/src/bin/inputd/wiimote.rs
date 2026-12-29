@@ -26,7 +26,7 @@ use catostv_core::wiimote::device::{Extension, Hid, Node, battery_bars};
 use catostv_core::wiimote::engine::{Capture, Out, Screen};
 use catostv_core::wiimote::parts::{self, Found, Reader, State};
 use catostv_core::wiimote::seat::{Id, MAX, Outs, Seat};
-use catostv_core::wiimote::status::{self, CameraState, Control, Status};
+use catostv_core::wiimote::status::{self, CameraState, Control, LIGHTS_RUN, LIGHTS_STEP, Status};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -226,9 +226,9 @@ fn hardware(jobs: Receiver<Job>, done: Sender<Done>, mut wake: UnixStream) {
             Job::Camera(remote, path) => Done::Camera(remote, open(&path, false)),
             Job::Battery(remote, hid) => Done::Battery(remote, parts::battery(&hid)),
             Job::Lights(files, id) => {
-                for i in [0, 1, 2, 3, 2, 1, 0] {
-                    set_lights(&files, |n| n == i);
-                    std::thread::sleep(Duration::from_millis(110));
+                for light in LIGHTS_RUN {
+                    set_lights(&files, |n| n + 1 == usize::from(light));
+                    std::thread::sleep(LIGHTS_STEP);
                 }
                 set_lights(&files, |n| n + 1 == usize::from(id));
                 continue;

@@ -24,6 +24,9 @@ pub const FRAME: Duration = Duration::from_millis(33);
 pub const LEASE: Duration = Duration::from_millis(1500);
 /// How often the shell sends them again.
 pub const RENEW: Duration = Duration::from_millis(400);
+/// "Find it": the lights that are on, one after the other.
+pub const LIGHTS_RUN: [Id; 7] = [1, 2, 3, 4, 3, 2, 1];
+pub const LIGHTS_STEP: Duration = Duration::from_millis(110);
 
 pub fn status_path() -> PathBuf {
     crate::env::runtime_dir().join("catostv-wii-status")
@@ -36,6 +39,13 @@ pub fn socket_path() -> PathBuf {
 /// The app to open for `ShellCommand::WiiLaunch` (its id on Home).
 pub fn launch_path() -> PathBuf {
     crate::env::runtime_dir().join("catostv-wii-launch")
+}
+
+/// The app named there, if it can be one.
+pub fn asked_app() -> Option<String> {
+    let id = std::fs::read_to_string(launch_path()).ok()?;
+    let id = id.trim();
+    super::action::valid_app(id).then(|| id.to_string())
 }
 
 /// Replace a small runtime file in one step.

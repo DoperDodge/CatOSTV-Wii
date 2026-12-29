@@ -66,9 +66,10 @@ pub enum ShellCommand {
     /// A button of a Wii Remote went down or up while Settings listens
     /// (`crate::wiimote::engine::Capture`).
     WiiButton(crate::wiimote::button::Button, bool),
-    /// How the Wii Remote's hand looks on CatosTV's screens; `None` = it is
-    /// gone. Where it is comes from the compositor, like any pointer.
-    WiiHand(Option<crate::wiimote::engine::HandState>),
+    /// Which Wii Remote's hand is on CatosTV's screens and how it looks;
+    /// `None` = it is gone. Where it is comes from the compositor, like any
+    /// pointer.
+    WiiHand(Option<(crate::wiimote::seat::Id, crate::wiimote::engine::HandState)>),
     /// A Wii Remote, its extension or its state changed: read
     /// `crate::wiimote::status` again.
     WiiChanged,
@@ -153,9 +154,9 @@ impl ShellCommand {
                 )
             }
             Self::WiiHand(None) => "wii-hand off".into(),
-            Self::WiiHand(Some(h)) => {
+            Self::WiiHand(Some((id, h))) => {
                 let how = if h.pressed { "pressed" } else { "open" };
-                format!("wii-hand {} {how}", h.roll)
+                format!("wii-hand {id} {} {how}", h.roll)
             }
             _ => self.as_str().to_string(),
         }
@@ -223,17 +224,17 @@ impl ShellCommand {
             }
             "wii-hand" if code == "off" => Some(Self::WiiHand(None)),
             "wii-hand" => {
-                let (roll, how) = code.split_once(' ')?;
+                let (id, look) = code.split_once(' ')?;
+                let (roll, how) = look.split_once(' ')?;
+                let id = id.parse().ok()?;
                 let pressed = match how {
                     "pressed" => true,
                     "open" => false,
                     _ => return None,
                 };
                 let roll = roll.parse().ok().filter(|r| (-180..=180).contains(r))?;
-                Some(Self::WiiHand(Some(crate::wiimote::engine::HandState {
-                    roll,
-                    pressed,
-                })))
+                let look = crate::wiimote::engine::HandState { roll, pressed };
+                Some(Self::WiiHand(Some((id, look))))
             }
             _ => None,
         }
@@ -353,8 +354,11 @@ mod tests {
     fn wii_remote_messages_round_trip() {
         use crate::wiimote::{button::Button, engine::HandState};
         let mut all = vec![ShellCommand::WiiHand(None)];
-        for (roll, pressed) in [(0, false), (-180, true), (37, false)] {
-            all.push(ShellCommand::WiiHand(Some(HandState { roll, pressed })));
+        for (id, roll, pressed) in [(1, 0, false), (4, -180, true), (2, 37, false)] {
+            all.push(ShellCommand::WiiHand(Some((
+                id,
+                HandState { roll, pressed },
+            ))));
         }
         for b in Button::ALL {
             all.push(ShellCommand::WiiButton(b, true));
@@ -366,9 +370,11 @@ mod tests {
         }
         for bad in [
             "wii-hand",
-            "wii-hand 200 open",
-            "wii-hand 10",
-            "wii-hand 1 shut",
+            "wii-hand 1 200 open",
+            "wii-hand 1 10",
+            "wii-hand 10 open",
+            "wii-hand x 1 open",
+            "wii-hand 1 1 shut",
             "wii-button a",
             "wii-button q down",
             "wii-button a down up",

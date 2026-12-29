@@ -178,7 +178,7 @@ impl Sink for Tv {
     fn act(&mut self, id: Id, out: Out, display: &str) {
         match out {
             Out::Shell(cmd) => self.tell(cmd),
-            Out::Hand(hand) => self.tell(ShellCommand::WiiHand(hand)),
+            Out::Hand(look) => self.tell(ShellCommand::WiiHand(look.map(|l| (id, l)))),
             Out::Raise(cmd) => _ = self.acts.send(Act::Raise(cmd)),
             Out::Home => _ = self.acts.send(Act::Raise(ShellCommand::Home)),
             Out::Launch(app) => _ = self.acts.send(Act::Launch(app)),

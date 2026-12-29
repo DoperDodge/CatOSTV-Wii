@@ -52,6 +52,8 @@ const BATTERY_EVERY: f64 = 60.0;
 const BATTERY_FIRST: f64 = 0.5;
 const BATTERY_AGAIN: f64 = 1.5;
 const BATTERY_TRIES: u8 = 4;
+/// With this many bars of four, somebody should have new ones at hand.
+const WEAK: u8 = 1;
 /// A remote that holds something down and says nothing for this long is asked
 /// whether it is still there. When its batteries fall out, Bluetooth takes 20
 /// seconds to notice, and an arrow or the volume would run all that time.
@@ -295,6 +297,8 @@ struct Remote {
     battery_at: f64,
     /// How often it is still asked before its first answer; then 0.
     battery_tries: u8,
+    /// Somebody was told that the batteries are weak.
+    told_weak: bool,
     /// When it said something last.
     heard: f64,
     /// It is being asked for its battery since then.
@@ -573,6 +577,7 @@ impl<S: Sink> Service<S> {
             battery: None,
             battery_at: now + BATTERY_FIRST,
             battery_tries: BATTERY_TRIES,
+            told_weak: false,
             heard: now,
             asked: None,
             answers: false,
@@ -792,6 +797,18 @@ impl<S: Sink> Service<S> {
         }
     }
 
+    /// The batteries of this one are almost empty: say so, once.
+    fn weak(&mut self, i: usize) {
+        if std::mem::replace(&mut self.remotes[i].told_weak, true) {
+            return;
+        }
+        let which = match self.remotes.len() {
+            1 => "Wii Remote".into(),
+            _ => format!("Wii Remote {}", self.remotes[i].id),
+        };
+        self.sink.note(&which, "The batteries are almost empty");
+    }
+
     fn finished(&mut self, done: Done, now: f64) {
         let find = |remotes: &[Remote], serial| remotes.iter().position(|r| r.serial == serial);
         match done {
@@ -816,6 +833,10 @@ impl<S: Sink> Service<S> {
                         r.heard = now;
                     } else if r.answers && r.heard < asked {
                         self.lost_touch(i, now);
+                    }
+                    // (A copy that doesn't know may always say 0.)
+                    if answered && percent.is_some_and(|p| p > 0 && battery_bars(p) <= WEAK) {
+                        self.weak(i);
                     }
                 }
             }
@@ -1304,6 +1325,7 @@ mod tests {
         displays: Vec<String>,
         off: Vec<String>,
         dress: Vec<bool>,
+        notes: Vec<(String, String)>,
     }
 
     struct Recorder(Rc<RefCell<Log>>);
@@ -1335,6 +1357,10 @@ mod tests {
         }
         fn dress(&mut self, hand: bool) {
             self.0.borrow_mut().dress.push(hand);
+        }
+        fn note(&mut self, title: &str, text: &str) {
+            let note = (title.into(), text.into());
+            self.0.borrow_mut().notes.push(note);
         }
     }
 
@@ -1614,6 +1640,59 @@ mod tests {
             let s = r.status();
             s.remotes.len() == 2 && !s.remotes[1].battery_awaited
         });
+    }
+
+    #[test]
+    fn weak_batteries_are_told_once() {
+        fn level(rig: &mut Rig, hid: &str, percent: &str, bars: u8) {
+            rig.write(
+                &format!("hid/{hid}/power_supply/wiimote_battery_x/capacity"),
+                percent,
+            );
+            let i = hid.len() - 1;
+            rig.until("that level", |r| {
+                r.s.remotes[i].battery_at = 0.0;
+                r.status().remotes[i].battery == Some(bars)
+            });
+        }
+        let notes = |rig: &Rig| -> Vec<String> {
+            (rig.log.borrow().notes.iter())
+                .map(|(title, text)| format!("{title}: {text}"))
+                .collect()
+        };
+        let mut rig = Rig::new("weak");
+        rig.remote(3, "a");
+        rig.until("in the status", |r| {
+            r.dir.join("status").exists() && r.status().remotes.len() == 1
+        });
+        level(&mut rig, "a", "80\n", 4);
+        level(&mut rig, "a", "20\n", 2);
+        level(&mut rig, "a", "0\n", 0);
+        assert!(notes(&rig).is_empty(), "a copy may always say 0");
+        level(&mut rig, "a", "15\n", 1);
+        let first = "Wii Remote: The batteries are almost empty";
+        assert_eq!(notes(&rig), [first]);
+        // It goes up and down a little, then runs out: that is known.
+        for (percent, bars) in [("20\n", 2), ("15\n", 1), ("2\n", 0)] {
+            level(&mut rig, "a", percent, bars);
+        }
+        assert_eq!(notes(&rig).len(), 1);
+        // With another one there it says which.
+        rig.remote(8, "bb");
+        rig.until("both", |r| r.status().remotes.len() == 2);
+        level(&mut rig, "bb", "10\n", 1);
+        assert_eq!(
+            notes(&rig)[1],
+            "Wii Remote 2: The batteries are almost empty"
+        );
+        // Used again with the same batteries: told again.
+        for n in [3, 4, 5, 8, 9, 10] {
+            rig.unplug(n);
+        }
+        rig.until("gone", |r| r.s.remotes.is_empty());
+        rig.remote(3, "a");
+        rig.until("told again", |r| r.log.borrow().notes.len() == 3);
+        assert_eq!(notes(&rig)[2], first);
     }
 
     #[test]

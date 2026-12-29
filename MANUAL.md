@@ -171,8 +171,9 @@ Holding 1 and 2, as some computers ask for, doesn't work here.
 
 From then on any button on the remote connects it. CatosTV switches it off after
 15 minutes without use, to save its batteries; **Switch off when not used**
-changes that. A remote that was used with a Wii in the meantime has forgotten
-the TV and needs SYNC once more.
+changes that. When they are almost empty, a note on the screen says so. A remote
+that was used with a Wii in the meantime has forgotten the TV and needs SYNC once
+more.
 
 Up to four remotes can be connected. The first light on the remote is player 1,
 and so on. Each has its own buttons; the hand follows the one that was pressed

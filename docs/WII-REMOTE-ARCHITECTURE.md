@@ -147,7 +147,7 @@ would press what the first one has selected.
 
 **Batteries.** The camera runs only while a hand is wanted and sleeps after five
 minutes without use. The remote is disconnected after 15 minutes (a setting), which
-switches it off.
+switches it off. With one bar of four left, a note says so once per connection.
 
 ## 5. The hand
 

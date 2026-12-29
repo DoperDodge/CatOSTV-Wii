@@ -43,6 +43,8 @@ pub trait Sink {
     fn switch_off(&mut self, address: &str);
     /// The system's pointer is the hand from now on, or what it was before.
     fn dress(&mut self, hand: bool);
+    /// A word on the screen, over whatever is there.
+    fn note(&mut self, title: &str, text: &str);
 }
 
 /// Something that has to wait for the compositor.
@@ -50,7 +52,7 @@ enum Act {
     /// Bring CatosTV to the front, then tell it.
     Raise(ShellCommand),
     Launch(String),
-    Note(String),
+    Note(String, String),
     SwitchOff(String),
     Dress(bool),
 }
@@ -67,7 +69,7 @@ fn acts(rx: Receiver<Act>) {
                     let _ = ipc::send(ShellCommand::WiiLaunch);
                 }
             }
-            Act::Note(profile) => notify("Wii Remote", &profile),
+            Act::Note(title, text) => notify(&title, &text),
             Act::SwitchOff(address) => {
                 // BlueZ takes its time, and Home on another remote must not.
                 let _ = std::thread::Builder::new().spawn(move || {
@@ -195,7 +197,7 @@ impl Sink for Tv {
             Out::Raise(cmd) => _ = self.acts.send(Act::Raise(cmd)),
             Out::Home => _ = self.acts.send(Act::Raise(ShellCommand::Home)),
             Out::Launch(app) => _ = self.acts.send(Act::Launch(app)),
-            Out::Profile(name) => _ = self.acts.send(Act::Note(name)),
+            Out::Profile(name) => self.note("Wii Remote", &name),
             Out::MouseMode(on) => cursor::set_on(on),
             Out::Key { code, down } => {
                 if let Some(k) = &mut self.keys
@@ -267,6 +269,10 @@ impl Sink for Tv {
 
     fn dress(&mut self, hand: bool) {
         let _ = self.acts.send(Act::Dress(hand));
+    }
+
+    fn note(&mut self, title: &str, text: &str) {
+        let _ = self.acts.send(Act::Note(title.into(), text.into()));
     }
 }
 

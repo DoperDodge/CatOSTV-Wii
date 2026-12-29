@@ -25,7 +25,7 @@ from records of tests on real TVs.
 | **Blocked by provider/device requirements** | The service rules out what CatosTV is, or a test showed that videos don't play. The reason stands next to it. A lucky picture on one TV doesn't change what the service supports. |
 | **Untested** | Nothing the service publishes speaks against it, and nobody has recorded a test. It may work or not. |
 
-Apps you install yourself (Flathub, an APK, `apps.toml`) work like any other
+Apps you install yourself (Flathub, an APK) work like any other
 app. They aren't in this list, so nothing is said about them.
 
 ## The services

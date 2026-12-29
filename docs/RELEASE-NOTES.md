@@ -101,7 +101,9 @@ What was tried, on what, and what wasn't is in the
 ## Coming from CatosTV
 
 - `./scripts/deploy.sh <TV's address> --session` turns a TV with the original into
-  this edition. Settings, apps, Android and sign-ins stay.
+  this edition. Settings, apps, Android and sign-ins stay. Only a list of apps that you
+  changed by hand (`~/.config/catostv/apps.toml`) is replaced, as with every update of
+  CatosTV: copy it first.
 - Nothing is converted. The remote's settings are in a file of their own,
   `~/.config/catostv/wiimote.conf`, that is made when you first change one.
   Added websites are extra lines in `ui.conf`, which the original skips.

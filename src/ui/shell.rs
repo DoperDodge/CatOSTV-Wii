@@ -2589,24 +2589,20 @@ fn draw_settings(c: &C, v: &ShellView) {
             }
             _ => tr(&row.value),
         };
-        widgets::list_row_under_highlight(
-            &list,
-            rect,
-            &ListRow {
-                title: &title,
-                subtitle: &subtitle,
-                value: &value,
-                kind: Some(kind),
-                icon: match row.id {
-                    // Drawn below: the app's icon, the hand itself.
-                    _ if app.is_some() => Some(""),
-                    RowId::Wii(WiiRow::Look) => Some(""),
-                    id => row_icon(id),
-                },
-                disabled: row.kind == RowKind::Soon || row.disabled,
+        let look = ListRow {
+            title: &title,
+            subtitle: &subtitle,
+            value: &value,
+            kind: Some(kind),
+            icon: match row.id {
+                // Drawn below: the app's icon, the hand itself.
+                _ if app.is_some() => Some(""),
+                RowId::Wii(WiiRow::Look) => Some(""),
+                id => row_icon(id),
             },
-            t,
-        );
+            disabled: row.kind == RowKind::Soon || row.disabled,
+        };
+        widgets::list_row_under_highlight(&list, rect, &look, t);
         if row.id == RowId::Wii(WiiRow::Look) {
             super::wii::hand_badge(&list, 368.0 + 20.0 + 19.84, y + row_h / 2.0, t);
         }
@@ -2622,14 +2618,7 @@ fn draw_settings(c: &C, v: &ShellView) {
             );
         }
         if row.busy {
-            // Left of the toggle (its right edge is 18 px inside the row).
-            widgets::spinner(
-                &list,
-                368.0 + 836.0 - 18.0 - 44.0 - 22.0,
-                y + row_h / 2.0,
-                9.0,
-                v.now,
-            );
+            widgets::row_spinner(&list, rect, &look, v.now);
         }
         if editing {
             list.outline(
@@ -4859,7 +4848,31 @@ fn draw_hidden(c: &C, v: &ShellView, overlay: &Overlay) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::preview::Stage;
     use super::*;
+
+    #[test]
+    fn a_busy_rows_spinner_covers_neither_its_value_nor_its_switch() {
+        let place = |c: &Canvas<Target>| c.r(368.0, 120.0, 836.0, 60.0);
+        let mut stage = Stage::new();
+        for (kind, right) in [
+            (RowKind::Action, 18.0),
+            (RowKind::Toggle(Some(true)), 18.0 + 44.0),
+        ] {
+            let row = ListRow {
+                value: "Until restart",
+                kind: Some(kind),
+                ..ListRow::simple("Debug SSH")
+            };
+            stage.play(0.1, |c, _| widgets::row_spinner(c, place(c), &row, 0.4));
+            let spinner = stage.painted();
+            assert!(spinner.is_positive() && spinner.right() < 368.0 + 836.0 - right);
+            stage.play(0.1, |c, _| widgets::list_row(c, place(c), &row, 0.0));
+            for t in stage.texts() {
+                assert!(!t.rect.intersects(spinner), "{kind:?}: {}", t.text);
+            }
+        }
+    }
 
     #[test]
     fn provider_row_names_are_verbatim_even_when_they_match_a_catalog_key() {

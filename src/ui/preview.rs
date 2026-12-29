@@ -97,6 +97,13 @@ impl Stage {
         hits
     }
 
+    /// The space that everything in the last frame takes.
+    pub fn painted(&self) -> Rect {
+        (self.shapes.iter()).fold(Rect::NOTHING, |all, s| {
+            all.union(s.shape.visual_bounding_rect())
+        })
+    }
+
     /// Everything there was to read in the last frame.
     pub fn texts(&self) -> &[Written] {
         &self.texts

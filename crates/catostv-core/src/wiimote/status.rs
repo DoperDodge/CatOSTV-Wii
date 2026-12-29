@@ -392,10 +392,11 @@ impl Control {
         let c = match words.next()? {
             "watch" => Self::Watch,
             "capture" => Self::Capture(Capture::parse(words.next()?)?),
-            // Longer than a test needs would be a stuck motor.
+            // Longer than a test needs would be a stuck motor, and for the
+            // kernel no time at all is for ever.
             "rumble" => Self::Rumble(
                 id(words.next())?,
-                words.next()?.parse().ok().filter(|ms| *ms <= 2000)?,
+                (words.next()?.parse().ok()).filter(|ms| (1..=2000).contains(ms))?,
             ),
             "lights" => Self::Lights(id(words.next())?),
             "hover" => Self::Hover,
@@ -498,6 +499,7 @@ mod tests {
             "rumble 1",
             "rumble 0 10",
             "rumble 5 10",
+            "rumble 1 0",
             "rumble 1 60000",
             "capture on",
             "watch now",

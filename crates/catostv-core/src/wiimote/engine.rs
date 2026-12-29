@@ -903,6 +903,12 @@ impl Engine {
         }
     }
 
+    /// Something acts for as long as it is held: a button, or a stick that is
+    /// pushed.
+    pub fn holds(&self) -> bool {
+        !self.held.is_empty() || self.axes_sent.iter().any(|v| *v != 0.0) || self.stick_running()
+    }
+
     /// Let go of everything: the app in front changes, the buttons mean
     /// something else from now on, or the remote is gone. Nothing acts.
     pub fn release(&mut self, now: f64) -> Vec<Out> {
@@ -1601,6 +1607,32 @@ mod tests {
         rig.wait(5.0);
         assert_eq!(rig.did(), vec![]);
         assert_eq!(rig.e.next_deadline(), None, "nothing left to do");
+    }
+
+    #[test]
+    fn it_is_known_whether_something_is_held() {
+        let mut rig = Rig::new(Config::default(), in_app("cattube", false));
+        assert!(!rig.e.holds());
+        rig.down(Button::Home);
+        assert!(!rig.e.holds(), "done at once");
+        rig.up(Button::Home);
+        rig.down(Button::Down);
+        assert!(rig.e.holds());
+        let now = rig.now;
+        rig.e.release(now);
+        assert!(!rig.e.holds(), "although it is still down");
+        rig.up(Button::Down);
+        rig.down(Button::Down);
+        assert!(rig.e.holds());
+        rig.up(Button::Down);
+        assert!(!rig.e.holds());
+
+        let mut rig = Rig::new(with_profile(Builtin::Game), in_app("moonlight", false));
+        rig.e.extension(Extension::Nunchuk, 0.0);
+        rig.e.axis(Node::Nunchuk, 0x10, 90, 0.1);
+        assert!(rig.e.holds(), "a car that steers");
+        rig.e.release(0.2);
+        assert!(!rig.e.holds());
     }
 
     #[test]

@@ -131,6 +131,11 @@ rumble motor are let go of when the app in front changes, the remote disconnects
 the profile changes or the service ends. If the service is killed, the kernel does
 it for the keyboard and controller and the compositor for the pointer.
 
+A remote that only falls silent, because a battery fell out or somebody carried it
+away, is reported by Bluetooth after 20 seconds. So a remote that holds something
+down and says nothing for 0.7 seconds is asked for its battery level. The driver
+waits one second for the answer; if none comes, everything is let go of.
+
 **There is always a way Home.** Every shipped profile leaves Home to CatosTV, except
 *Hands off*, which leaves everything to the game. A profile without a way Home still
 goes there when the Home button is held for 1.5 seconds.

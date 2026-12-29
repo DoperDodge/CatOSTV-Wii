@@ -52,6 +52,12 @@ const BATTERY_EVERY: f64 = 60.0;
 const BATTERY_FIRST: f64 = 0.5;
 const BATTERY_AGAIN: f64 = 1.5;
 const BATTERY_TRIES: u8 = 4;
+/// A remote that holds something down and says nothing for this long is asked
+/// whether it is still there. When its batteries fall out, Bluetooth takes 20
+/// seconds to notice, and an arrow or the volume would run all that time.
+const SILENT: f64 = 0.7;
+/// The driver waits a second for an answer.
+const NO_ANSWER: Duration = Duration::from_millis(900);
 /// udev needs a moment until a new device may be opened.
 const PATIENCE: f64 = 2.0;
 /// A remote that did not switch off is told again after this long.
@@ -212,7 +218,9 @@ enum Job {
 
 enum Done {
     Camera(u64, io::Result<File>),
-    Battery(u64, Option<u8>),
+    /// What the driver says, and whether the remote answered: if it doesn't,
+    /// the driver repeats what it knew.
+    Battery(u64, Option<u8>, bool),
 }
 
 fn open(path: &Path, write: bool) -> io::Result<File> {
@@ -234,7 +242,11 @@ fn hardware(jobs: Receiver<Job>, done: Sender<Done>, mut wake: UnixStream) {
     for job in jobs {
         let result = match job {
             Job::Camera(remote, path) => Done::Camera(remote, open(&path, false)),
-            Job::Battery(remote, hid) => Done::Battery(remote, parts::battery(&hid)),
+            Job::Battery(remote, hid) => {
+                let asked = Instant::now();
+                let percent = parts::battery(&hid);
+                Done::Battery(remote, percent, asked.elapsed() < NO_ANSWER)
+            }
             Job::Lights(files, id) => {
                 for light in LIGHTS_RUN {
                     set_lights(&files, |n| n + 1 == usize::from(light));
@@ -283,6 +295,12 @@ struct Remote {
     battery_at: f64,
     /// How often it is still asked before its first answer; then 0.
     battery_tries: u8,
+    /// When it said something last.
+    heard: f64,
+    /// It is being asked for its battery since then.
+    asked: Option<f64>,
+    /// It has answered that before; a copy may never do.
+    answers: bool,
     lights: Vec<PathBuf>,
     can_light: bool,
     /// Not told to switch off before this.
@@ -555,6 +573,9 @@ impl<S: Sink> Service<S> {
             battery: None,
             battery_at: now + BATTERY_FIRST,
             battery_tries: BATTERY_TRIES,
+            heard: now,
+            asked: None,
+            answers: false,
             lights: Vec::new(),
             can_light: false,
             off_at: 0.0,
@@ -660,6 +681,7 @@ impl<S: Sink> Service<S> {
             };
             let camera = e.camera_wanted(now);
             let hold = !e.hands_off();
+            let holds = e.holds();
             let pad = e.pad_wanted();
             let gyro = camera
                 && (self.seat.config().pointer.motion || e.current_capture() == Capture::Test);
@@ -710,10 +732,14 @@ impl<S: Sink> Service<S> {
                 _ => {}
             }
             let r = &mut self.remotes[i];
-            if now >= r.battery_at {
-                r.battery_at = now + BATTERY_EVERY;
+            let silent = holds && r.answers && now >= r.heard + SILENT;
+            if r.asked.is_none() && (silent || now >= r.battery_at) {
+                r.asked = Some(now);
                 let _ = self.jobs.send(Job::Battery(r.serial, r.hid.clone()));
-                self.light(i);
+                if now >= r.battery_at {
+                    self.light(i);
+                }
+                self.remotes[i].battery_at = now + BATTERY_EVERY;
             }
             self.rest(i, now);
             i += 1;
@@ -722,6 +748,9 @@ impl<S: Sink> Service<S> {
 
     /// When an unused remote is switched off.
     fn off_at(&self, r: &Remote) -> Option<f64> {
+        if r.about.address.is_empty() {
+            return None;
+        }
         let at = self.seat.engine(r.id)?.switch_off_at()?;
         Some(at.max(r.off_at))
     }
@@ -730,7 +759,7 @@ impl<S: Sink> Service<S> {
     /// back.
     fn rest(&mut self, i: usize, now: f64) {
         let r = &self.remotes[i];
-        if self.off_at(r).is_none_or(|t| now < t) || r.about.address.is_empty() {
+        if self.off_at(r).is_none_or(|t| now < t) {
             return;
         }
         log(&format!("Wii Remote {}: not used, switching it off", r.id));
@@ -766,11 +795,13 @@ impl<S: Sink> Service<S> {
     fn finished(&mut self, done: Done, now: f64) {
         let find = |remotes: &[Remote], serial| remotes.iter().position(|r| r.serial == serial);
         match done {
-            Done::Battery(serial, percent) => {
+            Done::Battery(serial, percent, answered) => {
                 if let Some(i) = find(&self.remotes, serial) {
                     let r = &mut self.remotes[i];
                     let (before, awaited) = (r.battery, r.battery_tries > 0);
-                    r.battery = percent.map(battery_bars);
+                    if answered {
+                        r.battery = percent.map(battery_bars);
+                    }
                     r.battery_tries = match r.battery {
                         Some(_) => 0,
                         None => r.battery_tries.saturating_sub(1),
@@ -779,6 +810,13 @@ impl<S: Sink> Service<S> {
                         r.battery_at = now + BATTERY_AGAIN;
                     }
                     self.news |= awaited || r.battery != before;
+                    let asked = r.asked.take().unwrap_or(now);
+                    if answered && percent.is_some() {
+                        r.answers = true;
+                        r.heard = now;
+                    } else if r.answers && r.heard < asked {
+                        self.lost_touch(i, now);
+                    }
                 }
             }
             Done::Camera(serial, result) => {
@@ -805,6 +843,20 @@ impl<S: Sink> Service<S> {
                 }
             }
         }
+    }
+
+    /// It doesn't answer: nothing it held may go on.
+    fn lost_touch(&mut self, i: usize, now: f64) {
+        let id = self.remotes[i].id;
+        if !self.seat.engine(id).is_some_and(|e| e.holds()) {
+            return;
+        }
+        log(&format!(
+            "Wii Remote {id} doesn't answer: letting go of its buttons"
+        ));
+        let outs = self.seat.with(id, now, |e| e.release(now));
+        self.act(outs);
+        self.news = true;
     }
 
     // ------------------------------------------------------------ input
@@ -835,6 +887,7 @@ impl<S: Sink> Service<S> {
             self.look(now);
         }
         let r = &mut self.remotes[i];
+        r.heard = now;
         let Part { file, reader, .. } = &mut r.parts[p];
         let outs = self.seat.with(r.id, now, |e| {
             events
@@ -1032,13 +1085,21 @@ impl<S: Sink> Service<S> {
         if !self.remotes.is_empty() {
             at.push(self.look_at);
             at.extend(self.seat.next_deadline());
-            at.extend(self.remotes.iter().map(|r| r.battery_at));
+            for r in self.remotes.iter().filter(|r| r.asked.is_none()) {
+                at.push(r.battery_at);
+                if r.answers && self.seat.engine(r.id).is_some_and(|e| e.holds()) {
+                    at.push(r.heard + SILENT);
+                }
+            }
             at.extend(self.remotes.iter().filter_map(|r| self.off_at(r)));
             at.extend(self.remotes.iter().map(|r| r.retry).filter(|t| *t > now));
+            let wants_camera =
+                |r: &Remote| (self.seat.engine(r.id)).is_some_and(|e| e.camera_wanted(now));
             at.extend(
                 self.remotes
                     .iter()
-                    .filter(|r| r.camera == CameraState::Failed)
+                    .filter(|r| r.camera == CameraState::Failed && !r.camera_starting)
+                    .filter(|r| wants_camera(r))
                     .map(|r| r.camera_retry),
             );
             if self.seat.current_capture() != Capture::Off {
@@ -1440,6 +1501,17 @@ mod tests {
             }
         }
 
+        /// How often it wakes up in a second.
+        fn turns(&mut self) -> usize {
+            self.run(0.6);
+            let (mut turns, start) = (0, Instant::now());
+            while start.elapsed() < Duration::from_secs(1) {
+                self.s.turn(Some(1.0)).unwrap();
+                turns += 1;
+            }
+            turns
+        }
+
         fn did(&self, out: &Out) -> bool {
             self.log.borrow().outs.iter().any(|(_, o)| o == out)
         }
@@ -1582,6 +1654,101 @@ mod tests {
         assert!(rig.did(&key(false)));
     }
 
+    /// Somebody at the other end of the battery's file who takes a second,
+    /// like the driver when the remote says nothing.
+    fn nobody_answers(rig: &Rig) {
+        let path = rig
+            .dir
+            .join("hid/a/power_supply/wiimote_battery_x/capacity");
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::thread::spawn(move || {
+            while let Ok(mut f) = OpenOptions::new().write(true).open(&path) {
+                std::thread::sleep(Duration::from_secs(1));
+                let _ = f.write_all(b"80\n");
+                drop(f);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+    }
+
+    #[test]
+    fn a_remote_without_batteries_lets_go() {
+        let mut rig = Rig::new("silent");
+        *rig.screen.borrow_mut() = screen(Front::App, Some("cattube"), false);
+        rig.write("hid/a/power_supply/wiimote_battery_x/capacity", "80\n");
+        rig.remote(1, "a");
+        rig.until("battery", |r| {
+            r.s.remotes.first().is_some_and(|r| r.answers)
+        });
+        // One that holds nothing isn't asked all the time.
+        let heard = rig.s.remotes[0].heard;
+        rig.run(1.5);
+        assert_eq!(rig.s.remotes[0].heard, heard);
+        let down = |down| Out::Key {
+            code: catostv_core::cursor::KEY_DOWN,
+            down,
+        };
+        rig.button(1, Button::Down, true);
+        rig.until("down", |r| r.did(&down(true)));
+        rig.s.look_at = f64::INFINITY;
+        let at = rig.s.deadline(rig.s.now()).unwrap();
+        assert!(
+            at <= rig.s.remotes[0].heard + SILENT,
+            "it wakes up for that"
+        );
+        rig.s.look_at = 0.0;
+        // It only speaks when something changes, and answers when asked.
+        rig.run(2.0);
+        assert!(!rig.did(&down(false)), "held for as long as you like");
+        nobody_answers(&rig);
+        // It says something else before it could have answered: it is there.
+        rig.until("asked", |r| r.s.remotes[0].asked.is_some());
+        let asked = rig.s.remotes[0].asked;
+        rig.button(1, Button::One, true);
+        rig.until("no answer", |r| r.s.remotes[0].asked != asked);
+        assert!(!rig.did(&down(false)));
+        rig.until("let go", |r| r.did(&down(false)));
+        assert_eq!(rig.s.remotes.len(), 1, "Bluetooth still believes in it");
+        assert_eq!(rig.s.remotes[0].battery, Some(4), "the last it said");
+        // It was only out of reach for a moment.
+        rig.forget();
+        rig.button(1, Button::Down, false);
+        rig.button(1, Button::Down, true);
+        rig.until("down again", |r| r.did(&down(true)));
+    }
+
+    #[test]
+    fn a_copy_that_never_answers_may_hold_its_buttons() {
+        let mut rig = Rig::new("copy");
+        *rig.screen.borrow_mut() = screen(Front::App, Some("cattube"), false);
+        nobody_answers(&rig);
+        rig.remote(1, "a");
+        rig.until("connected", |r| !r.s.remotes.is_empty());
+        rig.button(1, Button::A, true);
+        rig.run(3.0);
+        let up = Out::Key {
+            code: KEY_ENTER,
+            down: false,
+        };
+        assert!(!rig.did(&up));
+        let r = &mut rig.s.remotes[0];
+        assert!(!r.answers && r.battery.is_none(), "not empty: unknown");
+        // It isn't asked for that again and again either.
+        r.battery_tries = 0;
+        r.battery_at = f64::MAX;
+        rig.until("asked", |r| r.s.remotes[0].asked.is_none());
+        rig.run(0.5);
+        assert!(rig.s.remotes[0].asked.is_none());
+    }
+
     #[test]
     fn a_press_goes_to_what_is_in_front_now() {
         let mut rig = Rig::new("front");
@@ -1702,6 +1869,12 @@ mod tests {
         rig.s.start -= Duration::from_secs(61);
         rig.run(0.1);
         assert_eq!(rig.log.borrow().off.len(), 2);
+        // One that can't be told keeps nobody awake.
+        rig.s.remotes[0].about.address.clear();
+        rig.s.start -= Duration::from_secs(3600);
+        let turns = rig.turns();
+        assert!(turns < 10, "{turns} turns in a second");
+        assert_eq!(rig.log.borrow().off.len(), 2);
     }
 
     #[test]
@@ -1791,13 +1964,44 @@ mod tests {
         rig.until("camera", |r| r.open(0, Node::Ir));
         rig.run(0.6);
         // The remote lies on the table: only the look at the screen.
-        let mut turns = 0;
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(1) {
-            rig.s.turn(Some(1.0)).unwrap();
-            turns += 1;
-        }
+        let turns = rig.turns();
         assert!(turns < 10, "{turns} turns in a second");
+    }
+
+    #[test]
+    fn a_camera_that_does_not_start_keeps_nobody_awake() {
+        let mut rig = Rig::new("no-camera");
+        rig.node(1, "", "a");
+        rig.node(2, " Accelerometer", "a");
+        // It is there, but nothing can be read from it.
+        rig.write("sys/event3/device/name", "Nintendo Wii Remote IR");
+        std::os::unix::fs::symlink(
+            rig.dir.join("hid/a"),
+            rig.dir.join("sys/event3/device/device"),
+        )
+        .unwrap();
+        let _nobody = std::os::unix::net::UnixListener::bind(rig.dir.join("dev/event3")).unwrap();
+        rig.until("tried in vain", |r| {
+            r.s.remotes
+                .first()
+                .is_some_and(|r| r.camera == CameraState::Failed)
+        });
+        let turns = rig.turns();
+        assert!(
+            turns < 10,
+            "{turns} turns in a second, waiting to try again"
+        );
+        // It is time to try again, but the app in front has no hand.
+        *rig.screen.borrow_mut() = screen(Front::App, Some("cattube"), false);
+        rig.run(0.6);
+        rig.s.remotes[0].camera_retry = 0.0;
+        let turns = rig.turns();
+        assert!(turns < 10, "{turns} turns in a second, not wanted");
+        // It takes its time to start.
+        rig.s.remotes[0].camera_starting = true;
+        *rig.screen.borrow_mut() = Screen::default();
+        let turns = rig.turns();
+        assert!(turns < 10, "{turns} turns in a second, starting");
     }
 
     #[test]

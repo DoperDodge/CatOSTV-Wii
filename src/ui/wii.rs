@@ -370,16 +370,32 @@ impl Picture<'_> {
         }
     }
 
+    /// A stick in the middle of its hole, which has a corner for each of
+    /// eight directions, `mm` from the middle.
     fn stick(&self, x: f32, y: f32, mm: f32, at: (f64, f64)) {
         let c = self.c;
         let r = mm * self.s;
-        c.circle(x, y, r, theme::rgb(KEY_EDGE));
-        c.ring(x, y, r, 1.0, theme::rgb(PRINT));
-        let (dx, dy) = (at.0 as f32 * r * 0.45, at.1 as f32 * r * 0.45);
+        let hole = |r: f32| -> [At; 8] {
+            std::array::from_fn(|k| {
+                let (sin, cos) = (k as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                (x + r * sin, y - r * cos)
+            })
+        };
+        c.polygon(&hole(r), theme::rgb(KEY));
+        c.closed(&hole(r), 1.0, theme::rgb(KEY_EDGE));
+        c.polygon(&hole(r * 0.84), theme::rgb(KEY_EDGE));
+        c.polygon_gradient(&hole(r * 0.84), PRINT, 120, 30);
+        // Its round top from above, a little hollow.
+        let (x, y) = (x + at.0 as f32 * r * 0.34, y + at.1 as f32 * r * 0.34);
         let away = at.0.hypot(at.1).min(1.0) as f32;
-        let top = widgets::mix(theme::rgb(KEY), theme::accent(), away);
-        c.circle(x + dx, y + dy, r * 0.64, top);
-        c.ring(x + dx, y + dy, r * 0.64, 1.0, theme::rgb(KEY_EDGE));
+        let cap = r * 0.68;
+        let lit = |plain: theme::Rgb| widgets::mix(theme::rgb(plain), theme::accent(), away);
+        c.circle(x, y + cap * 0.1, cap * 1.05, theme::rgba(theme::BLACK, 50));
+        c.circle(x, y, cap, lit(BODY));
+        c.ring(x, y, cap, 1.0, theme::rgb(KEY_EDGE));
+        c.circle(x, y, cap * 0.7, lit(BODY_EDGE));
+        c.circle(x, y + cap * 0.05, cap * 0.65, lit(KEY));
+        c.ring(x, y, cap * 0.7, 1.0, theme::rgba(theme::BLACK, 22));
     }
 
     fn plastic(&self, x: f32, y: f32, w: f32, h: f32, round: f32) {
@@ -392,28 +408,41 @@ impl Picture<'_> {
         c.outline(rect, round, 1.0, theme::rgb(BODY_EDGE));
     }
 
-    /// The front of the remote, `x` its left edge. The trigger underneath
-    /// looks out at the side.
+    /// Buttons on a side that can't be seen from above: they look out from
+    /// under the edge, with their names on what shows, the last one on top.
+    /// All in millimetres from (x, y).
+    fn tabs(&self, (x, y): At, tabs: &[Tab]) {
+        let (c, s) = (self.c, self.s);
+        let at = |mm: At| (x + mm.0 * s, y + mm.1 * s);
+        for tab in tabs {
+            let (lit, (x, y)) = (self.lit(tab.b), at(tab.name));
+            if lit > 0.0 {
+                c.glow(x, y, 16.0 * s, theme::accent_rgb(), (110.0 * lit) as u8);
+            }
+        }
+        for tab in tabs {
+            let (face, print) = self.ink(self.lit(tab.b));
+            let [dx, dy, w, h] = tab.rect.map(|mm| mm * s);
+            let rect = c.r(x + dx, y + dy, w, h);
+            c.fill(rect, tab.round * s, face);
+            c.outline(rect, tab.round * s, 1.0, theme::rgb(KEY_EDGE));
+            let (x, y) = at(tab.name);
+            self.print(x, y, tab.label, 5.2, print);
+        }
+    }
+
+    /// The front of the remote, `x` its left edge.
     fn remote(&self, x: f32, y: f32, player: impl Fn(u8) -> bool) {
         let c = self.c;
         let s = self.s;
-        let lit = self.lit(Button::B);
-        let tab = c.r(x - 7.0 * s, y + 27.0 * s, 14.0 * s, 17.0 * s);
-        if lit > 0.0 {
-            let at = (x - 3.0 * s, y + 35.0 * s);
-            c.glow(
-                at.0,
-                at.1,
-                16.0 * s,
-                theme::accent_rgb(),
-                (110.0 * lit) as u8,
-            );
-        }
-        let (face, print) = self.ink(lit);
-        c.fill(tab, 3.0 * s, face);
-        c.outline(tab, 3.0 * s, 1.0, theme::rgb(KEY_EDGE));
-        self.print(x - 3.4 * s, y + 35.5 * s, "B", 5.2, print);
-
+        let trigger = Tab {
+            b: Button::B,
+            rect: [-7.0, 27.0, 14.0, 17.0],
+            round: 3.0,
+            name: (-3.4, 35.5),
+            label: "B",
+        };
+        self.tabs((x, y), &[trigger]);
         self.plastic(x, y, WIDTH, LENGTH, 5.0);
         let cx = x + WIDTH / 2.0 * s;
         let at = |dx: f32, dy: f32| (cx + dx * s, y + dy * s);
@@ -453,13 +482,78 @@ impl Picture<'_> {
         }
     }
 
+    /// The Nunchuk from above, the middle of its front at (x, y). C and Z
+    /// are on that front, Z below C.
     fn nunchuk(&self, x: f32, y: f32, stick: (f64, f64)) {
-        let s = self.s;
-        let cx = x + 19.0 * s;
-        self.bar(Button::Z, cx, y + 11.0 * s, 17.0, 14.0, "Z");
-        self.round(Button::C, cx, y + 1.0 * s, 4.6, "C");
-        self.plastic(x, y + 15.0 * s, 38.0, 84.0, 18.0);
-        self.stick(cx, y + 36.0 * s, 11.0, stick);
+        let (c, s) = (self.c, self.s);
+        let under = Tab {
+            b: Button::Z,
+            rect: [-8.6, -15.0, 17.2, 24.0],
+            round: 4.2,
+            name: (0.0, -11.0),
+            label: "Z",
+        };
+        let over = Tab {
+            b: Button::C,
+            rect: [-5.7, -7.4, 11.4, 16.0],
+            round: 5.0,
+            name: (0.0, -3.5),
+            label: "C",
+        };
+        self.tabs((x, y), &[under, over]);
+
+        // The sleeve the cable comes out of, with its grooves.
+        let grey = theme::rgb(BODY_EDGE);
+        let sleeve = |mm: f32, half: f32| [(x - half * s, y + mm * s), (x + half * s, y + mm * s)];
+        let ([a, b], [d, e]) = (sleeve(110.0, 4.2), sleeve(NUNCHUK_TAIL, 2.9));
+        c.polygon(&[a, b, e, d], theme::rgb(BODY));
+        c.closed(&[a, b, e, d], 1.0, grey);
+        for mm in [115.4, 118.0, 120.6] {
+            let [a, b] = sleeve(mm, 3.4);
+            c.segment(a, b, 0.9 * s, grey);
+        }
+
+        // All the way round: down the right side, up the left.
+        let half: Vec<At> = NUNCHUK
+            .map(|c| curve(c).skip(1))
+            .into_iter()
+            .flatten()
+            .collect();
+        let outline = |inset: f32| -> Vec<At> {
+            let (wide, long) = (1.0 - inset / 19.0, 1.0 - 2.0 * inset / 113.0);
+            let place =
+                |side: f32, (dx, dy): At| (x + side * dx * wide * s, y + (inset + dy * long) * s);
+            let right = half.iter().map(|&at| place(1.0, at));
+            let left = half.iter().rev().skip(1).map(|&at| place(-1.0, at));
+            right.chain(left).collect()
+        };
+        let body = outline(0.0);
+        for (dy, half, h) in [(0.0, 19.0, 62.0), (40.0, 14.0, 73.0)] {
+            let part = c.r(x - half * s, y + dy * s, 2.0 * half * s, h * s);
+            let round = half * s;
+            c.soft_shadow(part, round, 12.0, 6.0, theme::rgba(theme::BLACK, 80));
+        }
+        c.polygon(&body, theme::rgb(BODY));
+        c.polygon_gradient(&body, (120, 142, 164), 0, 46);
+        // Unlike the remote it is round to the sides.
+        c.band(&body, &outline(6.5), theme::rgba((120, 142, 164), 84));
+        c.closed(&body, 1.0, grey);
+        self.stick(x, y + 23.0 * s, 12.5, stick);
+    }
+
+    /// The cable of an extension, from (x, y) to the plug in the end of the
+    /// remote, whose middle is at `end`.
+    fn cable(&self, (x, y): At, end: At) {
+        let (c, s) = (self.c, self.s);
+        let plug = 6.0;
+        let low = end.1 + 14.0 * s;
+        let path: Vec<At> =
+            curve([(x, y), (x, low), (end.0, low), (end.0, end.1 + plug * s)]).collect();
+        c.polyline(&path, 3.6 * s, theme::rgb(KEY_EDGE));
+        c.polyline(&path, 2.4 * s, theme::rgb(BODY));
+        let rect = c.r(end.0 - 8.0 * s, end.1 - 3.0 * s, 16.0 * s, (3.0 + plug) * s);
+        c.fill(rect, 1.8 * s, theme::rgb(BODY));
+        c.outline(rect, 1.8 * s, 1.0, theme::rgb(KEY_EDGE));
     }
 
     fn classic(&self, x: f32, y: f32, sticks: [(f64, f64); 2]) {
@@ -497,13 +591,51 @@ impl Picture<'_> {
         }
         for (dx, value) in [(44.0, sticks[0]), (80.0, sticks[1])] {
             let (sx, sy) = at(dx, 47.0);
-            self.stick(sx, sy, 8.5, value);
+            self.stick(sx, sy, 9.2, value);
         }
     }
 }
 
 const WIDTH: f32 = 36.2;
 const LENGTH: f32 = 148.0;
+/// The Classic Controller is shown a little smaller than it is beside them.
+const CLASSIC: f32 = 0.74;
+
+type At = (f32, f32);
+
+/// See [`Picture::tabs`]. `rect` is x, y, width and height.
+struct Tab {
+    b: Button,
+    rect: [f32; 4],
+    round: f32,
+    name: At,
+    label: &'static str,
+}
+
+/// The right half of a Nunchuk from above, 113 by 38 millimetres like the
+/// real one, from the middle of its front to the end of its tail: how far from
+/// the middle, and from the front.
+const NUNCHUK: [[At; 4]; 4] = [
+    [(0.0, 0.0), (8.8, 0.0), (14.2, 2.8), (16.9, 10.5)],
+    [(16.9, 10.5), (18.4, 14.8), (19.0, 19.5), (19.0, 25.0)],
+    [(19.0, 25.0), (19.0, 29.4), (18.75, 33.4), (18.27, 37.4)],
+    [(10.6, 97.0), (9.5, 105.2), (6.2, 113.0), (0.0, 113.0)],
+];
+/// Where the cable leaves it.
+const NUNCHUK_TAIL: f32 = 123.0;
+
+/// Points of a cubic Bézier curve.
+fn curve([a, p, q, b]: [At; 4]) -> impl Iterator<Item = At> {
+    const STEPS: u8 = 24;
+    (0..=STEPS).map(move |i| {
+        let t = f32::from(i) / f32::from(STEPS);
+        let u = 1.0 - t;
+        let at = |a: f32, p: f32, q: f32, b: f32| {
+            u * u * u * a + 3.0 * u * u * t * p + 3.0 * u * t * t * q + t * t * t * b
+        };
+        (at(a.0, p.0, q.0, b.0), at(a.1, p.1, q.1, b.1))
+    })
+}
 
 /// What is drawn next to the remote: what is plugged into it, or what the
 /// buttons in question belong to.
@@ -562,16 +694,25 @@ fn pictures(
 ) -> f32 {
     let s = h / LENGTH;
     let p = Picture { c, id, held, s };
-    p.remote(x, y, |n| light == Some(n));
     let mut end = x + WIDTH * s;
+    let beside = beside(held, remote);
+    let nunchuk = (end + 30.0 + 19.0 * s, y + 17.0 * s);
+    if beside == Extension::Nunchuk {
+        let tail = (nunchuk.0, nunchuk.1 + (NUNCHUK_TAIL - 1.0) * s);
+        p.cable(tail, (x + WIDTH / 2.0 * s, y + h));
+    }
+    p.remote(x, y, |n| light == Some(n));
     let sticks = remote.map_or([(0.0, 0.0); 2], |r| r.sticks);
-    match beside(held, remote) {
+    match beside {
         Extension::Nunchuk => {
-            p.nunchuk(end + 30.0, y + 20.0 * s, sticks[0]);
+            p.nunchuk(nunchuk.0, nunchuk.1, sticks[0]);
             end += 30.0 + 38.0 * s;
         }
         Extension::Classic => {
-            let p = Picture { s: s * 0.74, ..p };
+            let p = Picture {
+                s: s * CLASSIC,
+                ..p
+            };
             p.classic(end + 30.0, y + 30.0 * s, sticks);
             end += 30.0 + 124.0 * p.s;
         }
@@ -1015,7 +1156,7 @@ fn test(
     let quiet = theme::text2();
     let (off, light) = answers(c, v, r);
     let at = (mx + 66.0 + off, y);
-    let end = pictures(c, "wii-test", at, 424.0, r.buttons, Some(r), Some(light)) - off;
+    let end = pictures(c, "wii-test", at, 410.0, r.buttons, Some(r), Some(light)) - off;
 
     // What it says about itself.
     let vx = mx + 640.0;
@@ -1350,7 +1491,7 @@ fn help(c: &C, v: &ShellView, index: usize) {
 /// What the text is about, in the space down to `bottom`.
 fn help_picture(c: &C, v: &ShellView, index: usize, (x, y): (f32, f32), bottom: f32) {
     let h = bottom - y;
-    let remote = |held: ButtonSet, extension: Extension| {
+    let remote = |held: ButtonSet, extension: Extension, h: f32| {
         let shown = Remote {
             id: 0,
             extension,
@@ -1364,7 +1505,7 @@ fn help_picture(c: &C, v: &ShellView, index: usize, (x, y): (f32, f32), bottom: 
             held,
             Some(&shown),
             Some(shown.id),
-        );
+        )
     };
     match index {
         0 => sync_picture(c, x + 40.0, y, h, v.now),
@@ -1378,14 +1519,26 @@ fn help_picture(c: &C, v: &ShellView, index: usize, (x, y): (f32, f32), bottom: 
                 Button::Up,
             ];
             let now = (v.now * 1.6) as usize % all.len();
-            remote(ButtonSet::of(&[all[now]]), Extension::None);
+            remote(ButtonSet::of(&[all[now]]), Extension::None, h);
         }
         2 | 3 => {
             // The TV, the bar below it, and the remote's view to it.
             let w = (h - 92.0) * 16.0 / 9.0;
             tv_picture(c, x + 30.0, y + 6.0, w, v.ctx.sys.wii.config.pointer.bar);
         }
-        5 => remote(ButtonSet::EMPTY, Extension::Classic),
+        5 => {
+            // All there is. The cable hangs down a little.
+            let h = h * 0.92;
+            let end = remote(ButtonSet::EMPTY, Extension::Nunchuk, h);
+            let s = h / LENGTH;
+            let classic = Picture {
+                c,
+                id: "wii-help",
+                held: ButtonSet::EMPTY,
+                s: s * CLASSIC,
+            };
+            classic.classic(end + 30.0, y + 30.0 * s, [(0.0, 0.0); 2]);
+        }
         _ => {}
     }
 }

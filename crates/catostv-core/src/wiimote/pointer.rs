@@ -555,7 +555,6 @@ impl Tracker {
         if self.tracked && !self.sees_bar() {
             self.lamp = true;
             self.tracked = false;
-            self.lost_at = self.bar.map_or(self.lost_at, |b| b.at);
         }
     }
 

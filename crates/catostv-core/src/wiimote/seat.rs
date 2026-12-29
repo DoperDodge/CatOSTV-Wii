@@ -577,6 +577,12 @@ mod tests {
             let now = rig.now;
             let mut outs = rig.seat.disconnect(2, now);
             outs.extend(rig.seat.disconnect(1, now));
+            // It isn't an app yet.
+            let other = Screen {
+                aspect: 1.0,
+                ..Screen::default()
+            };
+            assert_eq!(rig.seat.screen(other, now), vec![]);
             outs
         }));
         for (who, then) in cases {
@@ -599,6 +605,10 @@ mod tests {
             // Once is enough: a mouse may move it from now on.
             let now = rig.now;
             let mut outs = rig.seat.screen(Screen::default(), now);
+            for id in rig.seat.ids() {
+                outs.extend(rig.button(id, Button::Down, true));
+                outs.extend(rig.button(id, Button::Down, false));
+            }
             outs.extend(rig.seat.screen(in_app("vlc", false), now));
             assert!(
                 !outs.iter().any(|(_, o)| *o == Out::Park),

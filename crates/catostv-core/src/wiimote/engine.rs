@@ -2197,6 +2197,29 @@ mod tests {
             rig.tap(Button::Up);
             assert_eq!(rig.did(), vec![Out::Wheel(1)]);
         }
+        // Buttons that scroll next to a D-pad with arrows go on scrolling.
+        let mut c = with_profile(Builtin::Pointer);
+        let p = c.get_mut("pointer").unwrap();
+        for (b, arrow, other, scroll) in [
+            (Button::Up, Action::Up, Button::Plus, Action::ScrollUp),
+            (
+                Button::Down,
+                Action::Down,
+                Button::Minus,
+                Action::ScrollDown,
+            ),
+        ] {
+            p.assign(Trigger::press(&[b]), arrow, true);
+            p.assign(Trigger::press(&[other]), scroll, true);
+        }
+        let mut rig = Rig::new(c, in_app("firefox", false));
+        rig.room.off = true;
+        rig.tap(Button::A);
+        the_d_pad_moves_the_pointer(&mut rig, "with arrows");
+        rig.all();
+        rig.tap(Button::Plus);
+        rig.tap(Button::Minus);
+        assert_eq!(rig.did(), vec![Out::Wheel(1), Out::Wheel(-1)]);
     }
 
     /// Android's own screens are made for a D-pad: it is only taken for the
@@ -2417,6 +2440,17 @@ mod tests {
         rig.all();
         rig.tap(Button::B);
         assert_eq!(rig.did(), vec![Out::MouseMode(false)]);
+
+        // Nothing is in view for a moment, and then the lamp.
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.point(0.5, 0.5);
+        rig.room.off = true;
+        rig.run(0.5);
+        assert_eq!(rig.e.tracker().signal(), (0, false));
+        rig.room.others = vec![[0.5, 0.2, 0.0]];
+        rig.run(0.1);
+        assert_eq!(rig.e.tracker().signal(), (1, true));
+        assert!(!rig.e.sees_bar());
     }
 
     #[test]
@@ -2818,13 +2852,23 @@ mod tests {
                 };
                 let seen: Vec<String> = (0..5).map(|_| press(&mut rig)).collect();
                 assert_eq!(seen, then, "{buttons:?} from {first}");
-                // With a Nunchuk it is held upright again.
+                // With a Nunchuk it is held upright, with "Game controller"
+                // in use or before.
                 for e in [Extension::Nunchuk, Extension::None] {
-                    for _ in 0..3 {
-                        let was = rig.e.profile().id.clone();
+                    for at in ["game", "tv"] {
+                        while rig.e.profile().id != at {
+                            press(&mut rig);
+                        }
                         rig.e.extension(e, rig.now);
-                        assert_ne!(press(&mut rig), was, "{buttons:?} from {first}, {e:?}");
+                        for _ in 0..4 {
+                            let was = rig.e.profile().id.clone();
+                            assert_ne!(press(&mut rig), was, "{buttons:?} from {first}, {e:?}");
+                        }
+                        let other = [Extension::None, Extension::Nunchuk];
+                        let other = other[usize::from(e == Extension::None)];
+                        rig.e.extension(other, rig.now);
                     }
+                    rig.e.extension(e, rig.now);
                 }
             }
         }
@@ -2863,14 +2907,14 @@ mod tests {
 
     #[test]
     fn the_hand_is_there_as_soon_as_an_app_may_have_it() {
-        let c = next_profile_on("tv", &[Button::One]);
+        let c = next_profile_on("tv", &[Button::B]);
         // CatosTV was used with the D-pad, and the profile with the hand is
         // picked in the app.
         let mut rig = Rig::new(c.clone(), in_shell());
         rig.room.off = true;
         rig.tap(Button::Down);
         rig.show(in_app("vlc", false));
-        rig.tap(Button::One);
+        rig.tap(Button::B);
         assert_eq!(rig.e.profile().id, "pointer");
         rig.all();
         rig.tap(Button::A);
@@ -2882,7 +2926,7 @@ mod tests {
         rig.room.off = true;
         rig.run(0.1);
         rig.wait(BAR_SECS);
-        rig.tap(Button::One);
+        rig.tap(Button::B);
         assert_eq!(rig.e.profile().id, "pointer");
         assert!(!rig.e.points());
         rig.all();

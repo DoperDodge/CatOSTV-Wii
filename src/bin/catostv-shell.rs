@@ -4371,6 +4371,10 @@ impl ShellApp {
             Msg::Ipc(cmd, _) => {
                 self.mapper.reset();
                 self.hover.forget();
+                // The splash would hide what was asked for.
+                if cmd != ShellCommand::Reload {
+                    self.end_launch();
+                }
                 // Home, the power key and the like have already taken the
                 // window back to the CatosTV desktop (rc.xml).
                 self.over_app = None;
@@ -5629,9 +5633,11 @@ impl eframe::App for ShellApp {
         if self.launching.is_some()
             && actions
                 .iter()
+                .chain(&self.pending_nav)
                 .any(|a| matches!(a, Action::Back | Action::Home))
         {
             actions.clear();
+            self.pending_nav.clear();
             self.end_launch();
         }
         if !actions.is_empty() || !self.pending_nav.is_empty() {

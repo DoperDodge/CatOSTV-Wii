@@ -49,7 +49,7 @@ named:
 4. `wiimote.conf` is damaged, hand-edited or from a newer version: defaults apply
    per value, user profiles that parse survive, nothing crashes (Task 1).
 5. Two remotes are used at once: one pointer, no fighting, both can press buttons
-   (Task 4).
+   (Task 3).
 
 ## File map
 
@@ -64,6 +64,7 @@ named:
 | `…/wiimote/config.rs` | `wiimote.conf`: versioned text format, bounds, migration |
 | `…/wiimote/pointer.rs` | IR tracking, roll, calibration, smoothing, jitter, motion |
 | `…/wiimote/engine.rs` | Routing per app in front, held state, safety releases |
+| `…/wiimote/seat.rs` | Several remotes: one hand, shared keys |
 | `…/wiimote/status.rs` | Status file, control messages |
 | `crates/catostv-core/src/wayland.rs` | Shared std-only Wayland wire client (from `toplevel.rs`) |
 | `crates/catostv-core/src/wlpointer.rs` | `zwlr_virtual_pointer_v1` client and output layout |
@@ -90,7 +91,7 @@ button::Button; Button::from_key(node: Node, code: u16) -> Option<Button>; butto
 action::Action::{encode() -> String, parse(&str) -> Option<Action>, label() -> String}
 bindings::{Trigger, Binding, Edge}; Matcher::{on_button, tick, next_deadline, release_all}
 profile::{Profile, Conflict}; profile::builtins() -> Vec<Profile>
-config::{Config, PointerSettings}; Config::{parse, to_text, load, save, profile_for}
+config::{Config, PointerSettings}; Config::{parse, to_text, load, save, for_app}
 ```
 
 **Tests** — normalization of every key per node; press/release/repeat/hold/chord
@@ -100,8 +101,9 @@ every built-in profile reaches Home.
 
 ### Task 2: Pointer (pure)
 
-**Produces** `pointer::Tracker::{ir, accel, gyro, tick, recenter}` →
-`Option<Aim { x, y, roll, source }>`, `pointer::Calibration::from_corners`.
+**Produces** `pointer::Tracker::{camera_axis, camera_frame, accel, gyro, nudge,
+recenter, tick}` → `Option<Pose { x, y, roll, source }>`; `pointer::{targets,
+calibrate}` for the two-target calibration.
 
 **Tests** — a simulated remote and sensor bar (3-D projection with the camera model
 Dolphin documents): yaw/pitch/roll sweep, upside down, one dot, reflections, loss and
@@ -110,8 +112,10 @@ calibration maps the corners.
 
 ### Task 3: Engine (pure)
 
-**Produces** `engine::Engine::{handle(Input, now), tick(now), next_deadline()}` →
-`Vec<Out>`; `Out::{Shell, Key, Click, Move, Scroll, Pad, Axis, Hand, Launch, Rumble}`.
+**Produces** `engine::Engine` (one remote): `button`, `axis`, `camera_frame`,
+`accel`, `gyro`, `screen`, `configure`, `capture`, `tick(now)` → `Vec<Out>`,
+`next_deadline()`. `seat::Seat` (all remotes): one hand, shared keys.
+`status::{Status, Control}`: what the service and the shell tell each other.
 
 **Tests** — routing for shell, app, Android; Back is `KEY_BACK` over Android; held
 keys released on front change, profile change, disconnect; way-home rule; capture mode

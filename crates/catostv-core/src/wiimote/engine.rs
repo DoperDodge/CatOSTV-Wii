@@ -1,0 +1,2194 @@
+//! What one remote does, given what is on the screen.
+//!
+//! The same button means different things in different places: OK opens a
+//! tile in CatosTV, clicks where the hand points in a browser, and is the
+//! TV remote's middle button in an Android app. This is where that is
+//! decided. Input goes in with a time in seconds, [`Out`]s come out; there
+//! are no devices and no clock here.
+//!
+//! Every press remembers what it did ([`Holding`]) and letting go undoes
+//! exactly that, whatever has changed in between. When the app in front, the
+//! profile or the remote itself goes away, everything held is let go of
+//! first ([`Engine::release`]).
+
+use super::action::{Action, PadButton};
+use super::bindings::{Edge, Matcher};
+use super::button::{Axis, Button, ButtonSet, Stick, StickState, trigger_value};
+use super::config::Config;
+use super::device::{Extension, Node};
+use super::pointer::{Pose, Source, Tracker};
+use super::profile::{Builtin, Hand, Profile, StickUse};
+use crate::cursor::{Dir, Motion};
+use crate::gamepad::{REPEAT_DELAY, REPEAT_EVERY};
+use crate::input::LONG_PRESS_SECS;
+use crate::ipc::ShellCommand;
+use crate::uinput::{self, Front};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+/// The Home button held this long always goes Home, whatever the profile
+/// says (seconds).
+pub const WAY_HOME_SECS: f64 = 1.5;
+/// The hand is taken off CatosTV's own screens when it rests this long.
+const IDLE_SECS: f64 = 6.0;
+/// It comes back when it moves this far: after resting, and after the D-pad
+/// was used (screen widths).
+const IDLE: f64 = 0.006;
+const ASIDE: f64 = 0.06;
+/// After this long without use the camera is switched off (it costs the
+/// batteries as much as everything else together).
+pub const REST_SECS: f64 = 300.0;
+/// A stick pushed this far is a direction, until it is back below the
+/// second value.
+const STICK_ON: f64 = 0.55;
+const STICK_OFF: f64 = 0.4;
+/// A stick all the way: wheel notches, and screen widths, per second.
+const STICK_SCROLL: f64 = 14.0;
+const STICK_POINTER: f64 = 0.55;
+/// "Scroll by hand" takes hold of the page once the hand moved this far
+/// (screen widths). Let go before that, and before a long press, it was Back.
+const GRAB_MOVED: f64 = 0.012;
+/// Wheel notches of a held scroll button, a second.
+const WHEEL_EVERY: f64 = 0.08;
+
+/// What is on the screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Screen {
+    pub front: Front,
+    /// The app in front, by its id on Home.
+    pub app: Option<String>,
+    /// Mouse mode is on for it (`crate::cursor`).
+    pub mouse: bool,
+    /// It is one of CatosTV's own remote apps (`gamepad::REMOTE_APPS`).
+    pub ours: bool,
+    /// Width divided by height of the display the hand is on.
+    pub aspect: f64,
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        Self {
+            front: Front::Shell,
+            app: None,
+            mouse: false,
+            ours: false,
+            aspect: 16.0 / 9.0,
+        }
+    }
+}
+
+/// Settings is listening instead of acting.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Capture {
+    #[default]
+    Off,
+    /// Waiting for a button, or for a target to be aimed at: no hand.
+    Buttons,
+    /// The test page: buttons are shown, the hand moves.
+    Test,
+}
+
+impl Capture {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Buttons => "buttons",
+            Self::Test => "test",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Off, Self::Buttons, Self::Test]
+            .into_iter()
+            .find(|c| c.name() == s)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PadAxis {
+    LeftX,
+    LeftY,
+    RightX,
+    RightY,
+    LeftTrigger,
+    RightTrigger,
+}
+
+/// The hand on CatosTV's own screens (the shell draws it there itself).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandState {
+    /// Turned clockwise, in whole degrees (-180..=180).
+    pub roll: i16,
+    pub pressed: bool,
+}
+
+/// Something to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Out {
+    /// For CatosTV, wherever it is.
+    Shell(ShellCommand),
+    /// For CatosTV, which has to come to the front first.
+    Raise(ShellCommand),
+    /// Go Home, from anywhere.
+    Home,
+    Key {
+        code: u16,
+        down: bool,
+    },
+    Mouse {
+        button: MouseButton,
+        down: bool,
+    },
+    /// Put the pointer here (0..=1 of the display).
+    Move {
+        x: f64,
+        y: f64,
+    },
+    /// Out of sight: the hand is not used in this app, or points elsewhere.
+    Park,
+    /// Wheel notches, up is positive.
+    Wheel(i32),
+    /// Scroll with the hand: shares of the screen, right and down are
+    /// positive (the page follows the hand).
+    Drag {
+        dx: f64,
+        dy: f64,
+    },
+    /// The hand lets go of the page (which may roll on by itself).
+    DragEnd,
+    Pad {
+        button: PadButton,
+        down: bool,
+    },
+    PadAxis {
+        axis: PadAxis,
+        value: f64,
+    },
+    /// The hand on CatosTV's screens; `None` = gone.
+    Hand(Option<HandState>),
+    /// Mouse mode for the app in front.
+    MouseMode(bool),
+    /// Open an app on Home.
+    Launch(String),
+    /// Another profile is used now (its name).
+    Profile(String),
+    /// A short buzz (milliseconds).
+    Rumble(u16),
+}
+
+/// What a held action is doing, and so what ends it.
+#[derive(Debug, Clone, PartialEq)]
+enum Holding {
+    Nothing,
+    Key(u16),
+    Mouse(MouseButton),
+    Pad(PadButton),
+    /// A command to CatosTV that repeats.
+    Repeat(ShellCommand, f64),
+    Wheel(i32, f64),
+    /// OK in CatosTV: a press when let go, options when held.
+    Ok {
+        since: f64,
+        by_hand: bool,
+    },
+    Grab {
+        since: f64,
+        /// Where the page was taken along to; `moved`: at all.
+        at: Option<(f64, f64)>,
+        moved: bool,
+    },
+    /// An arrow moves the pointer (mouse mode without a sensor bar).
+    Steer(Dir),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Held {
+    action: Action,
+    what: Holding,
+}
+
+/// The hand waits out of sight until it is moved on purpose.
+#[derive(Debug, Clone, Copy)]
+struct Waiting {
+    /// Drifts after the hand, so that only a quick movement counts. `None`
+    /// = wherever it is seen next.
+    anchor: Option<(f64, f64)>,
+    /// How far that movement has to be (screen widths).
+    far: f64,
+}
+
+/// One remote.
+pub struct Engine {
+    config: Config,
+    screen: Screen,
+    profile: Profile,
+    /// Profiles picked with the remote ("next profile"), by app.
+    picked: BTreeMap<Option<String>, String>,
+    capture: Capture,
+    extension: Extension,
+
+    matcher: Matcher,
+    /// What is physically down.
+    buttons: ButtonSet,
+    home_since: Option<f64>,
+    held: Vec<Held>,
+
+    sticks: [(Stick, StickState); 3],
+    /// Directions the sticks press now.
+    stick_dirs: [Option<Action>; 2],
+    /// Sticks must come back to the middle before they act (a new app).
+    stick_armed: bool,
+    triggers: [f64; 2],
+    axes_sent: [f64; 6],
+    scroll_rest: f64,
+
+    tracker: Tracker,
+    /// The bar was in view since the remote connected.
+    bar_known: bool,
+    /// This remote moves the hand (another one may be connected).
+    owner: bool,
+    /// "Hand pointer on / off" on CatosTV's screens.
+    hand_off: bool,
+    steer: Motion,
+    waiting: Option<Waiting>,
+    /// Where the pointer was put last, and whether it is on the screen.
+    placed: Option<(f64, f64)>,
+    parked: bool,
+    look: Option<HandState>,
+    pose: Option<Pose>,
+    moved_at: f64,
+    /// Last use of any kind, and last button.
+    used_at: f64,
+    pressed_at: f64,
+    last_tick: f64,
+}
+
+impl Engine {
+    pub fn new(config: Config, screen: Screen, now: f64) -> Self {
+        let tracker = Tracker::new(&config.pointer, screen.aspect);
+        let profile = config.active().clone();
+        let mut e = Self {
+            matcher: Matcher::new(profile.bindings.clone()),
+            profile,
+            config,
+            screen,
+            picked: BTreeMap::new(),
+            capture: Capture::Off,
+            extension: Extension::None,
+            buttons: ButtonSet::EMPTY,
+            home_since: None,
+            held: Vec::new(),
+            sticks: [Stick::Nunchuk, Stick::ClassicLeft, Stick::ClassicRight]
+                .map(|s| (s, StickState::new(s))),
+            stick_dirs: [None, None],
+            stick_armed: true,
+            triggers: [0.0; 2],
+            axes_sent: [0.0; 6],
+            scroll_rest: 0.0,
+            tracker,
+            bar_known: false,
+            owner: true,
+            hand_off: false,
+            steer: Motion::default(),
+            waiting: None,
+            placed: None,
+            parked: true,
+            look: None,
+            pose: None,
+            moved_at: now,
+            used_at: now,
+            pressed_at: now,
+            last_tick: now,
+        };
+        e.pick_profile();
+        e
+    }
+
+    // ------------------------------------------------- circumstances
+
+    pub fn configure(&mut self, config: &Config, now: f64) -> Vec<Out> {
+        let mut out = Vec::new();
+        if self.config.profile != config.profile || self.config.apps != config.apps {
+            self.picked.clear();
+        }
+        self.config = config.clone();
+        self.tracker
+            .configure(&self.config.pointer, self.screen.aspect);
+        // A slider in Settings is moved with this very remote: what is held
+        // only ends when the buttons mean something else now.
+        if *self.current() != self.profile {
+            out = self.release(now);
+            self.pick_profile();
+        }
+        if !self.hand_allowed() {
+            self.hide(&mut out);
+        }
+        self.show(now, &mut out);
+        out
+    }
+
+    /// Something else is on the screen.
+    pub fn screen(&mut self, screen: &Screen, now: f64) -> Vec<Out> {
+        if self.screen == *screen {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if self.screen.aspect != screen.aspect {
+            self.tracker.configure(&self.config.pointer, screen.aspect);
+        }
+        let only_shape = Screen {
+            aspect: screen.aspect,
+            ..self.screen.clone()
+        } == *screen;
+        if only_shape {
+            self.screen = screen.clone();
+        } else {
+            out = self.release(now);
+            self.screen = screen.clone();
+            self.pick_profile();
+            self.tracker.put_away();
+            // Whoever used the D-pad in CatosTV before still does after an
+            // app without the hand.
+            if screen.front != Front::Shell && self.hand_allowed() {
+                self.waiting = None;
+            }
+            if !self.hand_allowed() {
+                self.hide(&mut out);
+            }
+        }
+        self.show(now, &mut out);
+        out
+    }
+
+    pub fn capture(&mut self, capture: Capture, now: f64) -> Vec<Out> {
+        if self.capture == capture {
+            return Vec::new();
+        }
+        let mut out = self.release(now);
+        self.capture = capture;
+        self.waiting = None;
+        self.used_at = now;
+        if !self.hand_allowed() {
+            self.hide(&mut out);
+        }
+        self.show(now, &mut out);
+        out
+    }
+
+    pub fn extension(&mut self, extension: Extension, now: f64) -> Vec<Out> {
+        if self.extension == extension {
+            return Vec::new();
+        }
+        // Its buttons and sticks are gone with it, held or not.
+        for b in Button::ALL {
+            if b.key().0 != Node::Core {
+                self.buttons.remove(b);
+            }
+        }
+        if !self.buttons.contains(Button::Home) {
+            self.home_since = None;
+        }
+        self.sticks = self.sticks.map(|(s, _)| (s, StickState::new(s)));
+        self.triggers = [0.0; 2];
+        let out = self.release(now);
+        self.extension = extension;
+        out
+    }
+
+    /// A part of the remote is gone (unplugged, or switched off).
+    pub fn part_gone(&mut self, node: Node, now: f64) {
+        match node {
+            Node::Ir => self.tracker.camera_gone(now),
+            Node::MotionPlus => self.tracker.gyro_gone(),
+            _ => {}
+        }
+    }
+
+    /// The app whose profile is used: none on CatosTV's own screens.
+    fn app(&self) -> Option<String> {
+        match self.screen.front {
+            Front::Shell => None,
+            _ => self.screen.app.clone(),
+        }
+    }
+
+    /// The profile for what is on the screen.
+    fn current(&self) -> Cow<'_, Profile> {
+        let app = self.app();
+        let profile = match self.picked.get(&app).and_then(|id| self.config.get(id)) {
+            Some(picked) => picked,
+            None => self.config.for_app(app.as_deref()),
+        };
+        if self.screen.front == Front::Shell && profile.base == Builtin::HandsOff {
+            // CatosTV itself always needs a remote.
+            Cow::Owned(Builtin::Standard.profile())
+        } else {
+            Cow::Borrowed(profile)
+        }
+    }
+
+    fn pick_profile(&mut self) {
+        let profile = self.current().into_owned();
+        self.matcher = Matcher::new(profile.bindings.clone());
+        self.profile = profile;
+    }
+
+    // -------------------------------------------- what is needed
+
+    /// The hand may be on the screen, and this remote moves it.
+    fn hand_allowed(&self) -> bool {
+        self.owner && self.hand_wanted()
+    }
+
+    fn hand_wanted(&self) -> bool {
+        match self.capture {
+            Capture::Buttons => return false,
+            Capture::Test => return true,
+            Capture::Off => {}
+        }
+        self.config.pointer.enabled
+            && match self.profile.hand {
+                Hand::Never => false,
+                Hand::Always => true,
+                Hand::Auto => match self.screen.front {
+                    Front::Shell => !self.hand_off,
+                    Front::App => self.screen.mouse,
+                    Front::Android => false,
+                },
+            }
+    }
+
+    /// The camera and the accelerometer have to run. Not needing them, or
+    /// not using the remote for a while, saves its batteries.
+    pub fn camera_wanted(&self, now: f64) -> bool {
+        self.capture != Capture::Off || now - self.used_at < REST_SECS && self.hand_wanted()
+    }
+
+    /// The app reads the remote itself.
+    pub fn hands_off(&self) -> bool {
+        self.capture == Capture::Off && self.profile.base == Builtin::HandsOff
+    }
+
+    /// The app gets a game controller.
+    pub fn pad_wanted(&self) -> bool {
+        self.screen.front != Front::Shell
+            && (self.profile.stick == StickUse::Pad
+                || self
+                    .profile
+                    .bindings
+                    .iter()
+                    .any(|b| matches!(b.action, Action::Pad(_))))
+    }
+
+    pub fn profile(&self) -> &Profile {
+        &self.profile
+    }
+
+    pub fn tracker(&self) -> &Tracker {
+        &self.tracker
+    }
+
+    /// The hand, while it is on the screen.
+    pub fn hand(&self) -> Option<Pose> {
+        self.pose
+    }
+
+    pub fn buttons(&self) -> ButtonSet {
+        self.buttons
+    }
+
+    pub fn stick(&self, stick: Stick) -> (f64, f64) {
+        self.sticks
+            .iter()
+            .find(|(s, _)| *s == stick)
+            .map_or((0.0, 0.0), |(_, st)| st.value(self.dead()))
+    }
+
+    fn dead(&self) -> f64 {
+        0.05 + f64::from(self.config.pointer.dead_zone) / 100.0 * 0.35
+    }
+
+    // ------------------------------------------------------ buttons
+
+    /// A button of any part of the remote (evdev key code).
+    pub fn key(&mut self, node: Node, code: u16, down: bool, now: f64) -> Vec<Out> {
+        match Button::from_key(node, code) {
+            Some(b) => self.button(b, down, now),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn button(&mut self, b: Button, down: bool, now: f64) -> Vec<Out> {
+        let mut out = Vec::new();
+        if down == self.buttons.contains(b) {
+            return out;
+        }
+        if down {
+            self.buttons.insert(b);
+        } else {
+            self.buttons.remove(b);
+        }
+        if matches!(b, Button::Home | Button::ClassicHome) {
+            self.home_since = down.then_some(now);
+        }
+        let rested = now - self.used_at >= REST_SECS;
+        self.used_at = now;
+        self.pressed_at = now;
+        self.moved_at = now;
+        if self.capture != Capture::Off {
+            out.push(Out::Shell(ShellCommand::WiiButton(b, down)));
+            return out;
+        }
+        if self.hands_off() {
+            return out;
+        }
+        let b = if self.profile.sideways && self.extension != Extension::Nunchuk {
+            b.sideways()
+        } else {
+            b
+        };
+        // The camera was asleep: this press wakes the hand and does nothing
+        // else, or it would press whatever happened to be selected.
+        let wakes = rested
+            && down
+            && self.bar_known
+            && self.hand_allowed()
+            && matches!(
+                self.profile
+                    .action_of(super::bindings::Trigger::press(&[b])),
+                Some(Action::Select | Action::Click)
+            );
+        if wakes {
+            out.push(Out::Shell(ShellCommand::Wake));
+            if self.screen.front != Front::Shell {
+                // Movement, for a display that was switched off.
+                out.push(Out::Park);
+            }
+            out.push(Out::Rumble(40));
+            return out;
+        }
+        for edge in self.matcher.on_button(b, down, now) {
+            self.edge(edge, now, &mut out);
+        }
+        out
+    }
+
+    /// The kernel dropped events: these are down now.
+    pub fn resync(&mut self, down: ButtonSet, now: f64) -> Vec<Out> {
+        let mut out = Vec::new();
+        for b in Button::ALL {
+            if down.contains(b) != self.buttons.contains(b) {
+                out.extend(self.button(b, down.contains(b), now));
+            }
+        }
+        out
+    }
+
+    fn edge(&mut self, edge: Edge, now: f64, out: &mut Vec<Out>) {
+        match edge {
+            Edge::Down(a) => self.press(a, now, out),
+            Edge::Up(a) => self.let_go(&a, now, out),
+        }
+    }
+
+    fn press(&mut self, action: Action, now: f64, out: &mut Vec<Out>) {
+        let what = if self.screen.front == Front::Shell {
+            self.press_in_shell(&action, now, out)
+        } else {
+            self.press_in_app(&action, now, out)
+        };
+        if what != Holding::Nothing {
+            self.held.push(Held { action, what });
+        }
+        // The hand shows that it presses.
+        self.show_look(out);
+    }
+
+    /// What is the same everywhere; `None` when it depends.
+    fn press_anywhere(&mut self, a: &Action, now: f64, out: &mut Vec<Out>) -> Option<Holding> {
+        let repeat = |cmd: ShellCommand, out: &mut Vec<Out>| {
+            out.push(Out::Shell(cmd));
+            Holding::Repeat(cmd, now + REPEAT_DELAY)
+        };
+        Some(match a {
+            Action::Home => {
+                out.push(Out::Home);
+                Holding::Nothing
+            }
+            Action::Quick => {
+                out.push(Out::Shell(ShellCommand::Quick));
+                Holding::Nothing
+            }
+            Action::Power => {
+                out.push(Out::Raise(ShellCommand::Power));
+                Holding::Nothing
+            }
+            Action::VolumeUp => repeat(ShellCommand::VolumeUp, out),
+            Action::VolumeDown => repeat(ShellCommand::VolumeDown, out),
+            Action::Mute => {
+                out.push(Out::Shell(ShellCommand::Mute));
+                Holding::Nothing
+            }
+            Action::Launch(id) => {
+                out.push(Out::Launch(id.clone()));
+                Holding::Nothing
+            }
+            Action::Recenter => {
+                self.tracker.recenter();
+                self.waiting = None;
+                self.moved_at = now;
+                Holding::Nothing
+            }
+            Action::NextProfile => {
+                let next = self.config.next_after(&self.profile.id).to_string();
+                self.picked.insert(self.app(), next);
+                out.extend(self.release(now));
+                self.pick_profile();
+                out.push(Out::Profile(self.profile.name.clone()));
+                if !self.hand_allowed() {
+                    self.hide(out);
+                }
+                Holding::Nothing
+            }
+            Action::Pointer => {
+                if self.screen.front == Front::Shell {
+                    self.hand_off = !self.hand_off;
+                    if self.hand_off {
+                        self.hide(out);
+                    }
+                } else if self.screen.front == Front::App {
+                    out.push(Out::MouseMode(!self.screen.mouse));
+                }
+                Holding::Nothing
+            }
+            Action::PlayPause
+            | Action::Stop
+            | Action::Rewind
+            | Action::Forward
+            | Action::Previous
+            | Action::Next
+            | Action::Key(_) => self.press_key(a.app_key(), out),
+            _ => return None,
+        })
+    }
+
+    fn press_key(&mut self, code: Option<u16>, out: &mut Vec<Out>) -> Holding {
+        let Some(code) = code else {
+            return Holding::Nothing;
+        };
+        let code = uinput::translate(code, self.screen.front);
+        out.push(Out::Key { code, down: true });
+        Holding::Key(code)
+    }
+
+    fn press_in_shell(&mut self, a: &Action, now: f64, out: &mut Vec<Out>) -> Holding {
+        // A game controller navigates CatosTV like any other.
+        let nav = match a {
+            Action::Pad(b) => match b {
+                PadButton::Up => Action::Up,
+                PadButton::Down => Action::Down,
+                PadButton::Left => Action::Left,
+                PadButton::Right => Action::Right,
+                PadButton::A => Action::Select,
+                PadButton::B => Action::Back,
+                PadButton::Y | PadButton::Menu => Action::Options,
+                PadButton::X | PadButton::View => Action::Quick,
+                PadButton::Guide => Action::Home,
+                _ => return Holding::Nothing,
+            },
+            // The wheel moves the selection there.
+            Action::ScrollUp => Action::Up,
+            Action::ScrollDown => Action::Down,
+            Action::Click => Action::Select,
+            Action::RightClick => Action::Options,
+            Action::Grab => Action::Back,
+            other => other.clone(),
+        };
+        let direction = |cmd: ShellCommand, out: &mut Vec<Out>| {
+            out.push(Out::Shell(cmd));
+            Holding::Repeat(cmd, now + REPEAT_DELAY)
+        };
+        match nav {
+            Action::Up | Action::Down | Action::Left | Action::Right => {
+                // The D-pad has it now: the hand would take the selection
+                // back with the next tremor.
+                self.put_aside(ASIDE, out);
+                direction(
+                    match nav {
+                        Action::Up => ShellCommand::NavUp,
+                        Action::Down => ShellCommand::NavDown,
+                        Action::Left => ShellCommand::NavLeft,
+                        _ => ShellCommand::NavRight,
+                    },
+                    out,
+                )
+            }
+            Action::Select => {
+                self.tracker.grip(now);
+                Holding::Ok {
+                    since: now,
+                    by_hand: self.pose.is_some(),
+                }
+            }
+            Action::Back => {
+                out.push(Out::Shell(ShellCommand::NavBack));
+                Holding::Nothing
+            }
+            Action::Options => {
+                out.push(Out::Shell(ShellCommand::NavMenu));
+                Holding::Nothing
+            }
+            other => self
+                .press_anywhere(&other, now, out)
+                .unwrap_or(Holding::Nothing),
+        }
+    }
+
+    fn press_in_app(&mut self, a: &Action, now: f64, out: &mut Vec<Out>) -> Holding {
+        if let Some(h) = self.press_anywhere(a, now, out) {
+            return h;
+        }
+        let mouse = |button: MouseButton, out: &mut Vec<Out>| {
+            out.push(Out::Mouse { button, down: true });
+            Holding::Mouse(button)
+        };
+        let steering = self.steering();
+        match a {
+            Action::Up | Action::Down | Action::Left | Action::Right if steering => {
+                let d = match a {
+                    Action::Up => Dir::Up,
+                    Action::Down => Dir::Down,
+                    Action::Left => Dir::Left,
+                    _ => Dir::Right,
+                };
+                let (dx, dy) = self.steer.press(d, now);
+                self.steer_by(dx, dy);
+                Holding::Steer(d)
+            }
+            Action::Select | Action::Options if steering && self.pose.is_none() => {
+                // There is no telling where a press would land.
+                self.tracker.appear();
+                self.show(now, out);
+                Holding::Nothing
+            }
+            Action::Select if self.pose.is_some() => {
+                self.tracker.grip(now);
+                mouse(MouseButton::Left, out)
+            }
+            // Like every remote in mouse mode.
+            Action::Back if steering && self.profile.hand == Hand::Auto => {
+                out.push(Out::MouseMode(false));
+                Holding::Nothing
+            }
+            // Options is the right button, as in mouse mode; without a
+            // pointer the context menu key (CatosTV's own apps know F2).
+            Action::Options if self.pose.is_some() => {
+                self.tracker.grip(now);
+                mouse(MouseButton::Right, out)
+            }
+            Action::Options if !self.screen.ours && self.screen.front == Front::App => {
+                self.press_key(Some(crate::cursor::KEY_COMPOSE), out)
+            }
+            Action::Options if self.screen.front == Front::Android => {
+                self.press_key(Some(crate::cursor::KEY_MENU), out)
+            }
+            Action::Click => {
+                self.tracker.grip(now);
+                mouse(MouseButton::Left, out)
+            }
+            Action::RightClick => {
+                self.tracker.grip(now);
+                mouse(MouseButton::Right, out)
+            }
+            Action::MiddleClick => {
+                self.tracker.grip(now);
+                mouse(MouseButton::Middle, out)
+            }
+            Action::ScrollUp | Action::ScrollDown => {
+                let n = if *a == Action::ScrollUp { 1 } else { -1 };
+                out.push(Out::Wheel(n));
+                Holding::Wheel(n, now + REPEAT_DELAY / 2.0)
+            }
+            Action::Grab => Holding::Grab {
+                since: now,
+                at: self.pose.map(|p| (p.x, p.y)),
+                moved: false,
+            },
+            Action::Pad(b) => {
+                out.push(Out::Pad {
+                    button: *b,
+                    down: true,
+                });
+                Holding::Pad(*b)
+            }
+            other => self.press_key(other.app_key(), out),
+        }
+    }
+
+    fn let_go(&mut self, a: &Action, now: f64, out: &mut Vec<Out>) {
+        let Some(i) = self.held.iter().position(|h| h.action == *a) else {
+            return;
+        };
+        let h = self.held.remove(i);
+        match h.what {
+            // Let go in time: a press after all.
+            Holding::Ok { by_hand: true, .. } => {
+                for down in [true, false] {
+                    out.push(Out::Mouse {
+                        button: MouseButton::Left,
+                        down,
+                    });
+                }
+            }
+            Holding::Ok { by_hand: false, .. } => out.push(Out::Shell(ShellCommand::NavOk)),
+            Holding::Grab {
+                since,
+                moved: false,
+                ..
+            } if now - since < LONG_PRESS_SECS => {
+                if let Holding::Key(code) = self.press_key(Action::Back.app_key(), out) {
+                    out.push(Out::Key { code, down: false });
+                }
+            }
+            what => self.end(what, now, out),
+        }
+        self.show_look(out);
+    }
+
+    /// Undo what is held, without what letting go would do.
+    fn end(&mut self, what: Holding, now: f64, out: &mut Vec<Out>) {
+        match what {
+            Holding::Key(code) => out.push(Out::Key { code, down: false }),
+            Holding::Mouse(button) => out.push(Out::Mouse {
+                button,
+                down: false,
+            }),
+            Holding::Pad(button) => out.push(Out::Pad {
+                button,
+                down: false,
+            }),
+            Holding::Steer(d) => self.steer.release(d, now),
+            Holding::Grab { moved: true, .. } => out.push(Out::DragEnd),
+            Holding::Nothing
+            | Holding::Repeat(..)
+            | Holding::Wheel(..)
+            | Holding::Ok { .. }
+            | Holding::Grab { .. } => {}
+        }
+    }
+
+    /// Let go of everything: the app in front changes, the buttons mean
+    /// something else from now on, or the remote is gone. Nothing acts.
+    pub fn release(&mut self, now: f64) -> Vec<Out> {
+        let mut out = Vec::new();
+        self.matcher.release_all();
+        for h in std::mem::take(&mut self.held) {
+            self.end(h.what, now, &mut out);
+        }
+        self.stick_dirs = [None, None];
+        self.stick_armed = self
+            .stick_values()
+            .iter()
+            .all(|v| v.0.hypot(v.1) < STICK_OFF);
+        self.scroll_rest = 0.0;
+        self.steer = Motion::default();
+        for (i, axis) in AXES.into_iter().enumerate() {
+            if self.axes_sent[i] != 0.0 {
+                self.axes_sent[i] = 0.0;
+                out.push(Out::PadAxis { axis, value: 0.0 });
+            }
+        }
+        out
+    }
+
+    /// The remote is gone, or the program ends.
+    pub fn disconnect(&mut self, now: f64) -> Vec<Out> {
+        let mut out = self.release(now);
+        self.buttons = ButtonSet::EMPTY;
+        self.home_since = None;
+        self.hide(&mut out);
+        out
+    }
+
+    // ------------------------------------------------ analog input
+
+    /// A value of an extension's stick or shoulder button.
+    pub fn axis(&mut self, node: Node, code: u16, value: i32, now: f64) -> Vec<Out> {
+        let mut out = Vec::new();
+        match Axis::from_code(node, code) {
+            Some(Axis::X(s)) => self.set_stick(s, false, value),
+            Some(Axis::Y(s)) => self.set_stick(s, true, value),
+            Some(Axis::TriggerL) => self.triggers[0] = trigger_value(value),
+            Some(Axis::TriggerR) => self.triggers[1] = trigger_value(value),
+            None => return out,
+        }
+        self.sticks_moved(now, &mut out);
+        out
+    }
+
+    fn set_stick(&mut self, stick: Stick, vertical: bool, value: i32) {
+        if let Some((_, s)) = self.sticks.iter_mut().find(|(s, _)| *s == stick) {
+            s.set(vertical, value);
+        }
+    }
+
+    /// The stick for the profile's stick use, and the Classic Controller's
+    /// other one.
+    fn stick_values(&self) -> [(f64, f64); 2] {
+        match self.extension {
+            Extension::Classic => [
+                self.stick(Stick::ClassicLeft),
+                self.stick(Stick::ClassicRight),
+            ],
+            _ => [self.stick(Stick::Nunchuk), (0.0, 0.0)],
+        }
+    }
+
+    fn stick_uses(&self) -> [StickUse; 2] {
+        let main = self.profile.stick;
+        let other = match (self.extension, main) {
+            (Extension::Classic, StickUse::Pad) => StickUse::Pad,
+            (Extension::Classic, StickUse::Off) => StickUse::Off,
+            (Extension::Classic, _) => StickUse::Scroll,
+            _ => StickUse::Off,
+        };
+        [main, other]
+    }
+
+    fn sticks_moved(&mut self, now: f64, out: &mut Vec<Out>) {
+        let values = self.stick_values();
+        if values.iter().any(|v| v.0.hypot(v.1) > 0.3) {
+            self.used_at = now;
+        }
+        if !self.stick_armed {
+            self.stick_armed = values.iter().all(|v| v.0.hypot(v.1) < STICK_OFF);
+            if !self.stick_armed {
+                return;
+            }
+        }
+        if self.capture != Capture::Off || self.hands_off() {
+            return;
+        }
+        let in_shell = self.screen.front == Front::Shell;
+        let mut axes = [0.0; 6];
+        for (i, ((x, y), using)) in values.into_iter().zip(self.stick_uses()).enumerate() {
+            // CatosTV has no sticks: they navigate there.
+            let navigates = using == StickUse::Navigate
+                || in_shell && matches!(using, StickUse::Pad | StickUse::Scroll);
+            let dir = navigates.then(|| self.direction(i, x, y)).flatten();
+            if dir != self.stick_dirs[i] {
+                if let Some(old) = self.stick_dirs[i].take() {
+                    self.let_go(&old, now, out);
+                }
+                if let Some(new) = dir.clone() {
+                    self.press(new, now, out);
+                }
+                self.stick_dirs[i] = dir;
+            }
+            if using == StickUse::Pad && !in_shell {
+                axes[2 * i] = x;
+                axes[2 * i + 1] = y;
+            }
+        }
+        if self.extension == Extension::Classic && self.profile.stick == StickUse::Pad && !in_shell
+        {
+            axes[4] = self.triggers[0];
+            axes[5] = self.triggers[1];
+        }
+        for (i, axis) in AXES.into_iter().enumerate() {
+            // A hundredth is finer than any of these sticks.
+            let value = (axes[i] * 100.0).round() / 100.0;
+            if value != self.axes_sent[i] {
+                self.axes_sent[i] = value;
+                out.push(Out::PadAxis { axis, value });
+            }
+        }
+    }
+
+    /// A stick as an arrow, with some slack so that it does not flicker.
+    fn direction(&self, i: usize, x: f64, y: f64) -> Option<Action> {
+        let held = self.stick_dirs[i].as_ref();
+        let along = |a: &Action| match a {
+            Action::Right => x,
+            Action::Left => -x,
+            Action::Down => y,
+            _ => -y,
+        };
+        if let Some(a) = held
+            && along(a) > STICK_OFF
+            && along(a) >= 0.7 * x.abs().max(y.abs())
+        {
+            return held.cloned();
+        }
+        [Action::Left, Action::Right, Action::Up, Action::Down]
+            .into_iter()
+            .find(|a| along(a) > STICK_ON && along(a) >= x.abs().max(y.abs()))
+    }
+
+    // --------------------------------------------------- the hand
+
+    pub fn camera_axis(&mut self, code: u16, value: i32) {
+        self.tracker.camera_axis(code, value);
+    }
+
+    /// The camera's report is complete.
+    pub fn camera_frame(&mut self, now: f64) -> Vec<Out> {
+        self.tracker.camera_frame(now);
+        self.bar_known |= self.tracker.signal().1;
+        self.tick(now)
+    }
+
+    pub fn accel(&mut self, raw: [i32; 3], now: f64) -> Vec<Out> {
+        self.tracker.accel(raw, now);
+        if self.config.pointer.motion && !self.tracker.signal().1 {
+            return self.tick(now);
+        }
+        Vec::new()
+    }
+
+    pub fn gyro(&mut self, raw: [i32; 3], now: f64) -> Vec<Out> {
+        self.tracker.gyro(raw, now);
+        if self.config.pointer.motion && !self.tracker.signal().1 {
+            return self.tick(now);
+        }
+        Vec::new()
+    }
+
+    /// In mouse mode, with a remote that never saw a sensor bar, the arrows
+    /// move the pointer, like those of every other remote.
+    fn steering(&self) -> bool {
+        self.screen.front == Front::App
+            && self.hand_allowed()
+            && !self.bar_known
+            && !self.config.pointer.motion
+            && self.profile.stick != StickUse::Pointer
+    }
+
+    /// Mouse mode's own steps are in pixels of a 1080p screen.
+    fn steer_by(&mut self, dx: i32, dy: i32) {
+        self.tracker
+            .nudge(f64::from(dx) / 1920.0, f64::from(dy) / 1080.0);
+    }
+
+    /// Take the hand away until it moves by more than `far`.
+    fn put_aside(&mut self, far: f64, out: &mut Vec<Out>) {
+        let anchor = self.tracker.shown().then(|| self.tracker.place());
+        self.waiting = Some(Waiting { anchor, far });
+        self.hide(out);
+    }
+
+    fn pressing(&self) -> bool {
+        if self.capture == Capture::Test {
+            return self.buttons.contains(Button::A);
+        }
+        self.held.iter().any(|h| {
+            matches!(
+                h.what,
+                Holding::Ok { by_hand: true, .. } | Holding::Mouse(_) | Holding::Grab { .. }
+            )
+        })
+    }
+
+    /// Tell the shell how its hand looks, when that changed.
+    fn show_look(&mut self, out: &mut Vec<Out>) {
+        let look = self
+            .pose
+            .filter(|_| self.screen.front == Front::Shell)
+            .map(|p| HandState {
+                roll: p.roll.to_degrees().round() as i16,
+                pressed: self.pressing(),
+            });
+        // A degree is not worth a message on its own.
+        let same = match (look, self.look) {
+            (Some(a), Some(b)) => a.pressed == b.pressed && (a.roll - b.roll).abs() < 2,
+            (a, b) => a == b,
+        };
+        if !same {
+            self.look = look;
+            out.push(Out::Hand(look));
+        }
+    }
+
+    /// Take the hand off the screen.
+    fn hide(&mut self, out: &mut Vec<Out>) {
+        self.pose = None;
+        self.show_look(out);
+        if self.screen.front != Front::Shell && !self.parked && self.placed.is_some() {
+            // An app shows the pointer where it is left.
+            self.parked = true;
+            self.placed = None;
+            out.push(Out::Park);
+        }
+    }
+
+    /// Bring the hand up to date.
+    fn show(&mut self, now: f64, out: &mut Vec<Out>) {
+        let pose = self.tracker.tick(now).filter(|_| self.hand_allowed());
+        let Some(p) = pose else {
+            if self.pose.is_some() {
+                self.hide(out);
+            }
+            if let Some(w) = &mut self.waiting {
+                w.anchor = None;
+            }
+            return;
+        };
+        let across = |a: (f64, f64), b: (f64, f64)| {
+            (a.0 - b.0).hypot((a.1 - b.1) / self.screen.aspect.max(0.1))
+        };
+        let at = (p.x, p.y);
+        if let Some(w) = &mut self.waiting {
+            let anchor = w.anchor.get_or_insert(at);
+            if across(at, *anchor) <= w.far {
+                let k = 1.0 - (-(now - self.last_tick).clamp(0.0, 0.1) / 0.8).exp();
+                anchor.0 += (at.0 - anchor.0) * k;
+                anchor.1 += (at.1 - anchor.1) * k;
+                return;
+            }
+            self.waiting = None;
+        }
+        let moved = self.placed.is_none_or(|q| q != at);
+        if moved {
+            // The page follows the hand.
+            for h in &mut self.held {
+                if let Holding::Grab {
+                    at: from, moved, ..
+                } = &mut h.what
+                {
+                    let last = *from.get_or_insert(at);
+                    if *moved || across(at, last) > GRAB_MOVED {
+                        *moved = true;
+                        *from = Some(at);
+                        out.push(Out::Drag {
+                            dx: at.0 - last.0,
+                            dy: at.1 - last.1,
+                        });
+                    }
+                }
+            }
+            self.placed = Some(at);
+            self.parked = false;
+            self.moved_at = now;
+            // A remote that lies still does not move the hand: this one is
+            // in use.
+            self.used_at = now;
+            out.push(Out::Move { x: at.0, y: at.1 });
+        }
+        if self.screen.front == Front::Shell
+            && self.capture == Capture::Off
+            && now - self.moved_at > IDLE_SECS
+            && !self.pressing()
+        {
+            self.put_aside(IDLE, out);
+            return;
+        }
+        self.pose = Some(p);
+        self.show_look(out);
+    }
+
+    // ------------------------------------------------------- time
+
+    /// Time passes: long presses, repeats, the hand on its way.
+    pub fn tick(&mut self, now: f64) -> Vec<Out> {
+        let mut out = Vec::new();
+        for edge in self.matcher.tick(now) {
+            self.edge(edge, now, &mut out);
+        }
+        if let Some(t) = self.home_since
+            && now - t >= WAY_HOME_SECS
+        {
+            self.home_since = None;
+            if self.capture != Capture::Off || !self.profile.reaches_home() {
+                out.extend(self.release(now));
+                out.push(Out::Home);
+            }
+        }
+        let mut longer = false;
+        for h in &mut self.held {
+            match &mut h.what {
+                Holding::Repeat(cmd, next) if now >= *next => {
+                    out.push(Out::Shell(*cmd));
+                    // A late loop does not catch up on missed repeats.
+                    *next = now + REPEAT_EVERY;
+                }
+                Holding::Wheel(n, next) if now >= *next => {
+                    out.push(Out::Wheel(*n));
+                    *next = now + WHEEL_EVERY;
+                }
+                Holding::Ok { since, .. } if now - *since >= LONG_PRESS_SECS => {
+                    out.push(Out::Shell(ShellCommand::NavMenu));
+                    h.what = Holding::Nothing;
+                    longer = true;
+                }
+                _ => {}
+            }
+        }
+        if longer {
+            self.show_look(&mut out);
+        }
+        let dt = (now - self.last_tick).clamp(0.0, 0.05);
+        self.analog(dt, now, &mut out);
+        self.show(now, &mut out);
+        self.last_tick = now;
+        out
+    }
+
+    /// Sticks and arrows that move or scroll for as long as they are held.
+    fn analog(&mut self, dt: f64, now: f64, out: &mut Vec<Out>) {
+        if self.steer.moving(now) {
+            let (dx, dy) = self.steer.step(now);
+            self.steer_by(dx, dy);
+        }
+        if !self.stick_armed || self.capture != Capture::Off || self.hands_off() {
+            return;
+        }
+        let in_shell = self.screen.front == Front::Shell;
+        for ((x, y), using) in self.stick_values().into_iter().zip(self.stick_uses()) {
+            match using {
+                StickUse::Scroll if !in_shell => {
+                    // Stick up (negative) scrolls up.
+                    self.scroll_rest -= y * STICK_SCROLL * dt;
+                    let n = self.scroll_rest.trunc();
+                    if n != 0.0 {
+                        self.scroll_rest -= n;
+                        out.push(Out::Wheel(n as i32));
+                    }
+                }
+                StickUse::Pointer if (x, y) != (0.0, 0.0) && self.hand_allowed() => {
+                    let len = x.hypot(y);
+                    let accel = f64::from(self.config.pointer.acceleration) / 100.0 * 2.0;
+                    let k = 2f64.powf((f64::from(self.config.pointer.sensitivity) - 50.0) / 50.0)
+                        * STICK_POINTER
+                        * len.powf(accel)
+                        * dt;
+                    self.tracker.nudge(x * k, y * k * self.screen.aspect);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// When [`Self::tick`] has something to do without new input.
+    pub fn next_deadline(&self) -> Option<f64> {
+        let held = self.held.iter().filter_map(|h| match h.what {
+            Holding::Repeat(_, next) | Holding::Wheel(_, next) => Some(next),
+            Holding::Ok { since, .. } => Some(since + LONG_PRESS_SECS),
+            _ => None,
+        });
+        let home = self.home_since.map(|t| t + WAY_HOME_SECS);
+        let idle = (self.pose.is_some()
+            && self.screen.front == Front::Shell
+            && self.capture == Capture::Off)
+            .then_some(self.moved_at + IDLE_SECS + 0.01);
+        let running = (self.steer.moving(self.last_tick) || self.stick_running())
+            .then_some(self.last_tick + 0.008);
+        let hand = self
+            .hand_allowed()
+            .then(|| self.tracker.next_deadline())
+            .flatten();
+        held.chain(self.matcher.next_deadline())
+            .chain(home)
+            .chain(idle)
+            .chain(running)
+            .chain(hand)
+            .min_by(f64::total_cmp)
+    }
+
+    fn stick_running(&self) -> bool {
+        self.stick_armed
+            && self.capture == Capture::Off
+            && self
+                .stick_values()
+                .into_iter()
+                .zip(self.stick_uses())
+                .any(|(v, using)| {
+                    v != (0.0, 0.0)
+                        && match using {
+                            StickUse::Scroll => self.screen.front != Front::Shell,
+                            StickUse::Pointer => self.hand_allowed(),
+                            _ => false,
+                        }
+                })
+    }
+
+    /// What moves the hand, for the settings page.
+    pub fn source(&self) -> Option<Source> {
+        self.pose.map(|p| p.source)
+    }
+
+    pub fn bar_known(&self) -> bool {
+        self.bar_known
+    }
+
+    pub fn current_capture(&self) -> Capture {
+        self.capture
+    }
+
+    pub fn current_extension(&self) -> Extension {
+        self.extension
+    }
+
+    /// When a button was last pressed, for choosing between two remotes.
+    pub fn pressed_at(&self) -> f64 {
+        self.pressed_at
+    }
+
+    /// This remote moves the hand from now on, or no longer does.
+    pub fn own_the_hand(&mut self, owner: bool, now: f64) -> Vec<Out> {
+        let mut out = Vec::new();
+        if self.owner != owner {
+            self.owner = owner;
+            if !owner {
+                self.hide(&mut out);
+            }
+            self.show(now, &mut out);
+        }
+        out
+    }
+}
+
+const AXES: [PadAxis; 6] = [
+    PadAxis::LeftX,
+    PadAxis::LeftY,
+    PadAxis::RightX,
+    PadAxis::RightY,
+    PadAxis::LeftTrigger,
+    PadAxis::RightTrigger,
+];
+
+#[cfg(test)]
+mod tests {
+    use super::super::bindings::{Binding, Trigger};
+    use super::super::sim::{Remote, Room};
+    use super::*;
+    use crate::cursor::{KEY_BACK, KEY_COMPOSE, KEY_ENTER, KEY_ESC, KEY_F2, KEY_MENU, KEY_UP};
+
+    const DT: f64 = 0.01;
+
+    /// A remote in a room, in front of some screen.
+    struct Rig {
+        e: Engine,
+        room: Room,
+        r: Remote,
+        now: f64,
+        outs: Vec<Out>,
+    }
+
+    fn in_shell() -> Screen {
+        Screen::default()
+    }
+
+    fn in_app(app: &str, mouse: bool) -> Screen {
+        Screen {
+            front: Front::App,
+            app: Some(app.into()),
+            mouse,
+            ours: crate::gamepad::REMOTE_APPS.contains(&app),
+            ..Screen::default()
+        }
+    }
+
+    fn on_android() -> Screen {
+        Screen {
+            front: Front::Android,
+            app: Some("com.example.tv".into()),
+            ..Screen::default()
+        }
+    }
+
+    fn with_profile(b: Builtin) -> Config {
+        Config {
+            profile: b.id().into(),
+            ..Config::default()
+        }
+    }
+
+    impl Rig {
+        fn new(config: Config, screen: Screen) -> Self {
+            Self {
+                e: Engine::new(config, screen, 1.0),
+                room: Room::default(),
+                r: Remote::default(),
+                now: 1.0,
+                outs: Vec::new(),
+            }
+        }
+
+        /// The camera runs and sees what there is to see.
+        fn run(&mut self, secs: f64) {
+            for _ in 0..(secs / DT).round() as usize {
+                self.now += DT;
+                self.outs.extend(self.e.accel(self.r.accel(), self.now));
+                for (i, (x, y)) in self.r.dots(&self.room).into_iter().enumerate() {
+                    self.e.camera_axis(0x10 + 2 * i as u16, x);
+                    self.e.camera_axis(0x11 + 2 * i as u16, y);
+                }
+                self.outs.extend(self.e.camera_frame(self.now));
+            }
+        }
+
+        /// Only time passes, as the device side lets it: from one deadline
+        /// to the next.
+        fn wait(&mut self, secs: f64) {
+            let end = self.now + secs;
+            for _ in 0..100_000 {
+                let Some(t) = self.e.next_deadline().filter(|t| *t <= end) else {
+                    self.now = end;
+                    return;
+                };
+                self.now = t.max(self.now);
+                self.outs.extend(self.e.tick(self.now));
+            }
+            panic!("it never comes to rest: {:?}", self.e.next_deadline());
+        }
+
+        fn point(&mut self, x: f64, y: f64) {
+            self.r.aim_at(&self.room, x, y);
+            self.run(0.6);
+        }
+
+        fn down(&mut self, b: Button) {
+            self.outs.extend(self.e.button(b, true, self.now));
+        }
+        fn up(&mut self, b: Button) {
+            self.outs.extend(self.e.button(b, false, self.now));
+        }
+        fn tap(&mut self, b: Button) {
+            self.down(b);
+            self.wait(0.1);
+            self.up(b);
+        }
+
+        fn show(&mut self, screen: Screen) {
+            self.outs.extend(self.e.screen(&screen, self.now));
+        }
+
+        fn stick(&mut self, x: i32, y: i32) {
+            for (code, v) in [(0x10, x), (0x11, y)] {
+                self.outs
+                    .extend(self.e.axis(Node::Nunchuk, code, v, self.now));
+            }
+        }
+
+        /// Everything since the last call.
+        fn all(&mut self) -> Vec<Out> {
+            std::mem::take(&mut self.outs)
+        }
+
+        /// The same without the movements of the hand.
+        fn did(&mut self) -> Vec<Out> {
+            let mut all = self.all();
+            all.retain(|o| !matches!(o, Out::Move { .. } | Out::Hand(_)));
+            all
+        }
+    }
+
+    fn cmd(c: ShellCommand) -> Out {
+        Out::Shell(c)
+    }
+
+    fn key(code: u16) -> [Out; 2] {
+        [true, false].map(|down| Out::Key { code, down })
+    }
+
+    fn click(button: MouseButton) -> [Out; 2] {
+        [true, false].map(|down| Out::Mouse { button, down })
+    }
+
+    /// What is still down after all of this.
+    fn still_down(outs: &[Out]) -> Vec<String> {
+        let mut down: Vec<String> = Vec::new();
+        for o in outs {
+            let (name, pressed) = match o {
+                Out::Key { code, down } => (format!("key {code}"), *down),
+                Out::Mouse { button, down } => (format!("{button:?}"), *down),
+                Out::Pad { button, down } => (format!("pad {button:?}"), *down),
+                Out::PadAxis { axis, value } => (format!("{axis:?}"), *value != 0.0),
+                Out::Drag { .. } => ("page".into(), true),
+                Out::DragEnd => ("page".into(), false),
+                _ => continue,
+            };
+            down.retain(|d| *d != name);
+            if pressed {
+                down.push(name);
+            }
+        }
+        down
+    }
+
+    // ------------------------------------------------ CatosTV itself
+
+    #[test]
+    fn without_a_sensor_bar_it_is_a_complete_remote() {
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.room.off = true;
+        rig.run(1.0);
+        assert_eq!(rig.all(), vec![], "no bar, no hand");
+        rig.tap(Button::Down);
+        rig.tap(Button::Right);
+        rig.tap(Button::A);
+        rig.tap(Button::B);
+        rig.tap(Button::One);
+        rig.tap(Button::Plus);
+        assert_eq!(
+            rig.did(),
+            [
+                ShellCommand::NavDown,
+                ShellCommand::NavRight,
+                ShellCommand::NavOk,
+                ShellCommand::NavBack,
+                ShellCommand::NavMenu,
+                ShellCommand::VolumeUp,
+            ]
+            .map(cmd)
+        );
+    }
+
+    #[test]
+    fn holding_repeats_and_letting_go_ends_it() {
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.down(Button::Down);
+        rig.wait(REPEAT_DELAY - 0.02);
+        assert_eq!(rig.did(), vec![cmd(ShellCommand::NavDown)]);
+        rig.wait(3.0 * REPEAT_EVERY);
+        assert_eq!(rig.did(), vec![cmd(ShellCommand::NavDown); 3]);
+        rig.up(Button::Down);
+        rig.wait(5.0);
+        assert_eq!(rig.did(), vec![]);
+        assert_eq!(rig.e.next_deadline(), None, "nothing left to do");
+    }
+
+    #[test]
+    fn ok_held_opens_the_options_and_does_not_press_as_well() {
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.down(Button::A);
+        rig.wait(LONG_PRESS_SECS + 0.5);
+        rig.up(Button::A);
+        assert_eq!(rig.did(), vec![cmd(ShellCommand::NavMenu)]);
+    }
+
+    #[test]
+    fn home_and_quick_settings_from_everywhere() {
+        for screen in [in_shell(), in_app("firefox", true), on_android()] {
+            for b in [
+                Builtin::Standard,
+                Builtin::Tv,
+                Builtin::Pointer,
+                Builtin::Game,
+            ] {
+                let mut rig = Rig::new(with_profile(b), screen.clone());
+                rig.tap(Button::Home);
+                assert_eq!(rig.did(), vec![Out::Home], "{b:?} {screen:?}");
+                rig.down(Button::Home);
+                rig.wait(3.0);
+                rig.up(Button::Home);
+                assert_eq!(rig.did(), vec![cmd(ShellCommand::Quick)], "{b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_hand_presses_where_it_points() {
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.point(0.5, 0.5);
+        rig.point(0.25, 0.4);
+        let hand = rig.e.hand().expect("the hand is there");
+        assert!((hand.x - 0.25).abs() < 0.12 && (hand.y - 0.4).abs() < 0.2);
+        assert!(matches!(
+            rig.outs.iter().find(|o| matches!(o, Out::Hand(_))),
+            Some(Out::Hand(Some(HandState { pressed: false, .. })))
+        ));
+        rig.all();
+
+        rig.down(Button::A);
+        assert!(
+            matches!(
+                rig.all()[..],
+                [Out::Hand(Some(HandState { pressed: true, .. }))]
+            ),
+            "it shows the press and waits: it may become a long one"
+        );
+        rig.wait(0.1);
+        rig.up(Button::A);
+        assert_eq!(rig.did(), click(MouseButton::Left));
+        // Held it is the options of what it points at.
+        rig.down(Button::A);
+        rig.run(LONG_PRESS_SECS + 0.1);
+        rig.up(Button::A);
+        assert_eq!(rig.did(), vec![cmd(ShellCommand::NavMenu)]);
+    }
+
+    #[test]
+    fn the_d_pad_puts_the_hand_away_until_it_is_moved_on_purpose() {
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.point(0.5, 0.5);
+        assert!(rig.e.hand().is_some());
+        rig.all();
+        rig.tap(Button::Right);
+        assert_eq!(
+            rig.all(),
+            vec![Out::Hand(None), cmd(ShellCommand::NavRight)],
+        );
+        // OK is the button again, not a click where the hand was.
+        rig.tap(Button::A);
+        assert_eq!(rig.did(), vec![cmd(ShellCommand::NavOk)]);
+        // Holding a remote is not moving it: drifting along for ten seconds.
+        for i in 0..10 {
+            rig.r.aim_at(&rig.room, 0.5 + 0.015 * f64::from(i % 3), 0.5);
+            rig.run(1.0);
+        }
+        assert!(rig.e.hand().is_none());
+        assert!(!rig.all().iter().any(|o| matches!(o, Out::Move { .. })));
+        rig.point(0.7, 0.5);
+        assert!(rig.e.hand().is_some());
+        // The same after an app: whoever navigates with the D-pad does
+        // not get the hand on Home.
+        rig.tap(Button::Left);
+        rig.show(on_android());
+        rig.run(0.5);
+        rig.show(in_shell());
+        rig.run(0.5);
+        assert!(rig.e.hand().is_none());
+        rig.point(0.4, 0.5);
+        assert!(rig.e.hand().is_some());
+    }
+
+    #[test]
+    fn a_resting_hand_leaves_the_screen_and_comes_back() {
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.point(0.5, 0.5);
+        rig.all();
+        // The remote lies on the table and reports nothing new.
+        rig.wait(IDLE_SECS + 1.0);
+        assert_eq!(rig.all(), vec![Out::Hand(None)]);
+        assert_eq!(rig.e.next_deadline(), None);
+        // The camera runs until the remote has not been used for minutes.
+        assert!(rig.e.camera_wanted(rig.now));
+        rig.point(0.52, 0.5);
+        assert!(rig.e.hand().is_some());
+        rig.wait(REST_SECS + 1.0);
+        assert!(!rig.e.camera_wanted(rig.now));
+    }
+
+    #[test]
+    fn the_first_press_after_a_long_rest_only_wakes_the_hand() {
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.point(0.5, 0.5);
+        rig.wait(REST_SECS + 1.0);
+        rig.e.part_gone(Node::Ir, rig.now);
+        rig.wait(1.0);
+        rig.all();
+        rig.tap(Button::A);
+        assert_eq!(rig.did(), vec![cmd(ShellCommand::Wake), Out::Rumble(40)]);
+        assert!(rig.e.camera_wanted(rig.now));
+        rig.tap(Button::A);
+        assert_eq!(rig.did(), vec![cmd(ShellCommand::NavOk)]);
+        // Other buttons work at once, and so does a remote without a bar.
+        rig.wait(REST_SECS + 1.0);
+        rig.tap(Button::B);
+        assert_eq!(rig.did(), vec![cmd(ShellCommand::NavBack)]);
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.wait(REST_SECS + 1.0);
+        rig.tap(Button::A);
+        assert_eq!(rig.did(), vec![cmd(ShellCommand::NavOk)]);
+    }
+
+    #[test]
+    fn a_game_controllers_buttons_navigate_catostv() {
+        let mut rig = Rig::new(with_profile(Builtin::Game), in_shell());
+        // Held sideways, the D-pad is under the left thumb: its right end is
+        // up.
+        rig.tap(Button::Right);
+        rig.tap(Button::Two);
+        rig.tap(Button::A);
+        assert_eq!(
+            rig.did(),
+            [
+                ShellCommand::NavUp,
+                ShellCommand::NavOk,
+                ShellCommand::NavBack
+            ]
+            .map(cmd)
+        );
+        assert!(!rig.e.pad_wanted());
+        // With a Nunchuk it is held upright.
+        rig.e.extension(Extension::Nunchuk, rig.now);
+        rig.tap(Button::Right);
+        assert_eq!(rig.did(), vec![cmd(ShellCommand::NavRight)]);
+    }
+
+    // --------------------------------------------------------- apps
+
+    #[test]
+    fn an_android_app_gets_a_tv_remotes_keys() {
+        let mut rig = Rig::new(Config::default(), on_android());
+        rig.point(0.5, 0.5);
+        assert_eq!(rig.all(), vec![], "no hand over an Android app");
+        rig.tap(Button::Up);
+        rig.tap(Button::A);
+        rig.tap(Button::B);
+        rig.tap(Button::One);
+        let want: Vec<Out> = [KEY_UP, KEY_ENTER, KEY_BACK, KEY_MENU]
+            .into_iter()
+            .flat_map(key)
+            .collect();
+        assert_eq!(rig.did(), want);
+        // Held is held: Android's own long press and repeat.
+        rig.down(Button::A);
+        rig.wait(2.0);
+        assert_eq!(rig.did(), key(KEY_ENTER)[..1]);
+        rig.up(Button::A);
+        assert_eq!(rig.did(), key(KEY_ENTER)[1..]);
+    }
+
+    #[test]
+    fn linux_apps_get_keys_until_mouse_mode_is_on() {
+        let mut rig = Rig::new(Config::default(), in_app("firefox", false));
+        rig.point(0.5, 0.5);
+        assert_eq!(rig.all(), vec![]);
+        rig.tap(Button::A);
+        rig.tap(Button::B);
+        rig.tap(Button::One);
+        let want: Vec<Out> = [KEY_ENTER, KEY_ESC, KEY_COMPOSE]
+            .into_iter()
+            .flat_map(key)
+            .collect();
+        assert_eq!(rig.did(), want);
+        // CatosTV's own apps have their options on F2.
+        rig.show(in_app("cattube", false));
+        rig.tap(Button::One);
+        assert_eq!(rig.did(), key(KEY_F2));
+
+        rig.show(in_app("firefox", true));
+        rig.point(0.5, 0.5);
+        assert!(rig.all().iter().any(|o| matches!(o, Out::Move { .. })));
+        rig.tap(Button::A);
+        rig.tap(Button::One);
+        rig.tap(Button::B);
+        let want: Vec<Out> = click(MouseButton::Left)
+            .into_iter()
+            .chain(click(MouseButton::Right))
+            .chain(key(KEY_ESC))
+            .collect();
+        assert_eq!(rig.did(), want);
+        // A press lasts as long as the button: dragging works.
+        rig.down(Button::A);
+        rig.point(0.7, 0.6);
+        assert_eq!(rig.did(), click(MouseButton::Left)[..1]);
+        rig.up(Button::A);
+        assert_eq!(rig.did(), click(MouseButton::Left)[1..]);
+    }
+
+    #[test]
+    fn the_pointer_is_never_left_lying_on_the_picture() {
+        // From CatosTV into an app without the hand.
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.point(0.5, 0.5);
+        rig.all();
+        rig.show(on_android());
+        assert_eq!(rig.all(), vec![Out::Hand(None), Out::Park]);
+        // Also when it was resting there.
+        rig.show(in_shell());
+        rig.run(0.5);
+        rig.wait(IDLE_SECS + 1.0);
+        rig.all();
+        rig.show(in_app("vlc", false));
+        assert_eq!(rig.all(), vec![Out::Park]);
+        // Pointing elsewhere, mouse mode off.
+        rig.show(in_app("firefox", true));
+        rig.point(0.5, 0.5);
+        rig.all();
+        rig.r.yaw = 1.2;
+        rig.run(1.0);
+        assert_eq!(rig.did(), vec![Out::Park]);
+        rig.point(0.5, 0.5);
+        rig.all();
+        rig.show(in_app("firefox", false));
+        assert_eq!(rig.all(), vec![Out::Park]);
+        rig.run(1.0);
+        assert_eq!(rig.all(), vec![]);
+    }
+
+    #[test]
+    fn mouse_mode_without_a_sensor_bar_works_like_with_any_remote() {
+        let mut rig = Rig::new(Config::default(), in_app("firefox", true));
+        rig.room.off = true;
+        rig.run(0.5);
+        assert_eq!(rig.all(), vec![]);
+        // The first press shows where the pointer is instead of pressing
+        // something unseen.
+        rig.tap(Button::A);
+        assert_eq!(rig.all(), vec![Out::Move { x: 0.5, y: 0.5 }]);
+        rig.down(Button::Right);
+        rig.wait(1.0);
+        rig.up(Button::Right);
+        let x = rig.e.hand().unwrap().x;
+        assert!((0.6..0.9).contains(&x), "{x}");
+        assert!(!rig.did().iter().any(|o| matches!(o, Out::Key { .. })));
+        rig.tap(Button::A);
+        assert_eq!(rig.did(), click(MouseButton::Left));
+        rig.tap(Button::B);
+        assert_eq!(rig.did(), vec![Out::MouseMode(false)]);
+        // Home does not show a hand that nothing points with.
+        rig.show(in_shell());
+        rig.wait(0.1);
+        assert!(rig.e.hand().is_none());
+        // Once it saw a bar, the arrows are arrows.
+        rig.room.off = false;
+        rig.show(in_app("firefox", true));
+        rig.point(0.5, 0.5);
+        rig.all();
+        rig.tap(Button::Up);
+        assert_eq!(rig.did(), key(KEY_UP));
+    }
+
+    #[test]
+    fn scrolling_by_hand() {
+        let mut rig = Rig::new(with_profile(Builtin::Pointer), in_app("firefox", true));
+        rig.point(0.5, 0.5);
+        rig.all();
+        // A short press is Back.
+        rig.tap(Button::B);
+        assert_eq!(rig.did(), key(KEY_ESC));
+        // With a tremor too, but not when it was held for long.
+        rig.down(Button::B);
+        rig.run(1.0);
+        rig.up(Button::B);
+        assert_eq!(rig.did(), vec![]);
+        // The page goes as far as the hand.
+        let from = rig.e.hand().unwrap().y;
+        rig.down(Button::B);
+        rig.point(0.5, 0.8);
+        rig.up(Button::B);
+        let to = rig.e.hand().unwrap().y;
+        let did = rig.did();
+        let dragged: f64 = did
+            .iter()
+            .filter_map(|o| match o {
+                Out::Drag { dy, .. } => Some(*dy),
+                _ => None,
+            })
+            .sum();
+        assert!((dragged - (to - from)).abs() < 0.03, "{dragged}");
+        assert_eq!(did.last(), Some(&Out::DragEnd));
+        assert!(!did.iter().any(|o| matches!(o, Out::Key { .. })));
+        // The wheel buttons repeat.
+        rig.down(Button::Up);
+        rig.wait(1.0);
+        rig.up(Button::Up);
+        let n = rig.did().iter().filter(|o| **o == Out::Wheel(1)).count();
+        assert!((8..=12).contains(&n), "{n}");
+    }
+
+    #[test]
+    fn sticks_navigate_scroll_and_point() {
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.e.extension(Extension::Nunchuk, rig.now);
+        rig.stick(0, 90);
+        rig.wait(REPEAT_DELAY + 0.05);
+        assert_eq!(rig.did(), vec![cmd(ShellCommand::NavUp); 2]);
+        // Not quite back in the middle is not a new direction.
+        rig.stick(10, 45);
+        rig.wait(1.0);
+        rig.all();
+        rig.stick(0, 0);
+        rig.wait(1.0);
+        assert_eq!(rig.did(), vec![]);
+        // Held while an app comes to the front: nothing until it was back.
+        rig.stick(90, 0);
+        rig.all();
+        rig.show(on_android());
+        rig.stick(92, 0);
+        rig.wait(1.0);
+        assert_eq!(rig.did(), vec![]);
+        rig.stick(0, 0);
+        rig.stick(90, 0);
+        rig.stick(0, 0);
+        assert_eq!(rig.did(), key(crate::cursor::KEY_RIGHT));
+
+        // Scrolling: up is up, faster further out.
+        let mut rig = Rig::new(with_profile(Builtin::Pointer), in_app("firefox", true));
+        rig.e.extension(Extension::Nunchuk, rig.now);
+        rig.stick(0, 100);
+        rig.wait(1.0);
+        rig.stick(0, 0);
+        rig.wait(0.5);
+        let up: i32 = rig
+            .did()
+            .iter()
+            .map(|o| match o {
+                Out::Wheel(n) => *n,
+                other => panic!("{other:?}"),
+            })
+            .sum();
+        assert!((8..=16).contains(&up), "{up}");
+        assert_eq!(rig.e.next_deadline(), None);
+
+        // A stick can move the hand when there is no sensor bar.
+        let mut c = Config::default();
+        c.get_mut("standard").unwrap().stick = StickUse::Pointer;
+        let mut rig = Rig::new(c, in_shell());
+        rig.e.extension(Extension::Nunchuk, rig.now);
+        rig.stick(100, 0);
+        rig.wait(0.5);
+        rig.stick(0, 0);
+        let hand = rig.e.hand().unwrap();
+        assert!(hand.x > 0.6 && hand.source == Source::Stick, "{hand:?}");
+        rig.all();
+        rig.tap(Button::A);
+        assert_eq!(rig.did(), click(MouseButton::Left));
+    }
+
+    #[test]
+    fn a_game_gets_a_controller() {
+        let mut rig = Rig::new(with_profile(Builtin::Game), in_app("retroarch", false));
+        assert!(rig.e.pad_wanted());
+        rig.down(Button::Two);
+        rig.down(Button::Right);
+        let pad = |button, down| Out::Pad { button, down };
+        assert_eq!(
+            rig.did(),
+            vec![pad(PadButton::A, true), pad(PadButton::Up, true)]
+        );
+        rig.up(Button::Two);
+        rig.up(Button::Right);
+        assert_eq!(
+            rig.did(),
+            vec![pad(PadButton::A, false), pad(PadButton::Up, false)]
+        );
+        // Classic Controller: both sticks and the shoulder buttons.
+        rig.e.extension(Extension::Classic, rig.now);
+        for (code, v) in [(0x12, 30), (0x15, -30), (0x17, 62)] {
+            rig.outs.extend(rig.e.axis(Node::Classic, code, v, rig.now));
+        }
+        let axes: Vec<Out> = rig.did();
+        assert_eq!(
+            axes,
+            vec![
+                Out::PadAxis {
+                    axis: PadAxis::LeftX,
+                    value: 1.0
+                },
+                Out::PadAxis {
+                    axis: PadAxis::RightY,
+                    value: 1.0
+                },
+                Out::PadAxis {
+                    axis: PadAxis::LeftTrigger,
+                    value: 1.0
+                },
+            ]
+        );
+        // Unplugged with the stick pushed: it is let go of.
+        rig.outs = axes;
+        rig.outs.extend(rig.e.extension(Extension::None, rig.now));
+        assert_eq!(still_down(&rig.all()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn hands_off_leaves_the_app_alone_but_not_catostv() {
+        let mut rig = Rig::new(with_profile(Builtin::HandsOff), in_app("dolphin-emu", true));
+        assert!(rig.e.hands_off());
+        assert!(!rig.e.camera_wanted(rig.now));
+        rig.tap(Button::A);
+        rig.tap(Button::Home);
+        assert_eq!(rig.all(), vec![]);
+        // The way Home that no profile can take away.
+        rig.down(Button::Home);
+        rig.wait(WAY_HOME_SECS + 0.1);
+        assert_eq!(rig.did(), vec![Out::Home]);
+        rig.up(Button::Home);
+        rig.show(in_shell());
+        assert!(!rig.e.hands_off());
+        rig.tap(Button::A);
+        assert_eq!(rig.did(), vec![cmd(ShellCommand::NavOk)]);
+    }
+
+    #[test]
+    fn an_app_can_have_its_own_profile() {
+        let mut c = Config::default();
+        c.apps.insert("retroarch".into(), "game".into());
+        let mut rig = Rig::new(c, in_shell());
+        assert_eq!(rig.e.profile().id, "standard");
+        rig.show(in_app("retroarch", false));
+        assert_eq!(rig.e.profile().id, "game");
+        rig.show(in_app("vlc", false));
+        assert_eq!(rig.e.profile().id, "standard");
+    }
+
+    #[test]
+    fn the_next_profile_is_for_this_app_only() {
+        let mut c = Config::default();
+        c.get_mut("standard").unwrap().bindings.push(Binding {
+            trigger: Trigger::press(&[Button::One, Button::Two]),
+            action: Action::NextProfile,
+        });
+        let mut rig = Rig::new(c, in_app("vlc", false));
+        rig.down(Button::One);
+        rig.down(Button::Two);
+        rig.up(Button::One);
+        rig.up(Button::Two);
+        assert_eq!(rig.did(), vec![Out::Profile("TV navigation".into())]);
+        assert_eq!(rig.e.profile().id, "tv");
+        rig.show(in_shell());
+        assert_eq!(rig.e.profile().id, "standard");
+        rig.show(in_app("vlc", false));
+        assert_eq!(rig.e.profile().id, "tv");
+    }
+
+    // ------------------------------------------------------- safety
+
+    #[test]
+    fn nothing_stays_pressed_whatever_happens() {
+        type Happening = fn(&mut Rig);
+        let happenings: [(&str, Happening); 7] = [
+            ("another app", |r| r.show(on_android())),
+            ("home", |r| r.show(in_shell())),
+            ("mouse mode off", |r| r.show(in_app("firefox", false))),
+            ("the remote is gone", |r| {
+                let outs = r.e.disconnect(r.now);
+                r.outs.extend(outs);
+            }),
+            ("another profile", |r| {
+                let outs = r.e.configure(&with_profile(Builtin::Tv), r.now);
+                r.outs.extend(outs);
+            }),
+            ("settings listens", |r| {
+                let outs = r.e.capture(Capture::Buttons, r.now);
+                r.outs.extend(outs);
+            }),
+            ("the extension is pulled", |r| {
+                let outs = r.e.extension(Extension::None, r.now);
+                r.outs.extend(outs);
+            }),
+        ];
+        for b in [Builtin::Standard, Builtin::Pointer, Builtin::Game] {
+            for (what, happen) in &happenings {
+                let mut rig = Rig::new(with_profile(b), in_app("firefox", true));
+                rig.e.extension(Extension::Nunchuk, rig.now);
+                rig.point(0.5, 0.5);
+                rig.all();
+                rig.stick(100, 0);
+                for button in Button::ALL {
+                    // Home would go there.
+                    if !matches!(button, Button::Home | Button::ClassicHome) {
+                        rig.down(button);
+                    }
+                }
+                rig.point(0.5, 0.7);
+                assert_ne!(still_down(&rig.outs), Vec::<String>::new());
+                happen(&mut rig);
+                assert_eq!(still_down(&rig.outs), Vec::<String>::new(), "{b:?}: {what}");
+                // Letting go of the real buttons later does nothing at all.
+                rig.all();
+                for button in Button::ALL {
+                    rig.up(button);
+                }
+                rig.stick(0, 0);
+                rig.wait(1.0);
+                let outs = rig.did();
+                assert!(
+                    outs.iter()
+                        .all(|o| matches!(o, Out::Shell(ShellCommand::WiiButton(..)))),
+                    "{b:?}: {what}: {outs:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_slider_in_settings_can_be_held() {
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.down(Button::Right);
+        let mut c = Config::default();
+        for i in 0..5 {
+            rig.wait(REPEAT_EVERY);
+            c.pointer.sensitivity = 50 + i;
+            rig.outs.extend(rig.e.configure(&c, rig.now));
+        }
+        rig.wait(1.0);
+        assert!(rig.did().len() > 5, "saving a setting let go of the button");
+    }
+
+    #[test]
+    fn settings_listens_and_nothing_acts() {
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.point(0.5, 0.5);
+        rig.all();
+        rig.outs.extend(rig.e.capture(Capture::Buttons, rig.now));
+        assert_eq!(rig.all(), vec![Out::Hand(None)]);
+        rig.tap(Button::A);
+        rig.down(Button::Down);
+        rig.run(1.0);
+        rig.up(Button::Down);
+        let edge = |b, down| cmd(ShellCommand::WiiButton(b, down));
+        assert_eq!(
+            rig.all(),
+            vec![
+                edge(Button::A, true),
+                edge(Button::A, false),
+                edge(Button::Down, true),
+                edge(Button::Down, false)
+            ]
+        );
+        assert!(rig.e.tracker().aim().is_some(), "calibration needs it");
+        // Even then Home, held, is Home.
+        rig.down(Button::Home);
+        rig.wait(WAY_HOME_SECS + 0.1);
+        rig.up(Button::Home);
+        assert!(rig.did().contains(&Out::Home));
+
+        // The test page shows the hand, and what A does to it.
+        rig.outs.extend(rig.e.capture(Capture::Test, rig.now));
+        rig.run(0.3);
+        assert!(rig.e.hand().is_some());
+        rig.all();
+        rig.down(Button::A);
+        rig.run(0.1);
+        let outs = rig.all();
+        assert!(
+            outs.iter()
+                .any(|o| matches!(o, Out::Hand(Some(HandState { pressed: true, .. }))))
+        );
+        assert!(!outs.iter().any(|o| matches!(o, Out::Mouse { .. })));
+    }
+
+    #[test]
+    fn dropped_events_are_made_up_for() {
+        let mut rig = Rig::new(Config::default(), on_android());
+        rig.down(Button::Up);
+        // The kernel's buffer ran over: Up came up, A went down.
+        rig.outs
+            .extend(rig.e.resync(Button::A.into(), rig.now + 0.1));
+        assert_eq!(still_down(&rig.all()), vec![format!("key {KEY_ENTER}")]);
+        rig.outs
+            .extend(rig.e.resync(ButtonSet::EMPTY, rig.now + 0.2));
+        assert_eq!(rig.did(), key(KEY_ENTER)[1..]);
+    }
+
+    #[test]
+    fn turning_the_wrist_turns_the_hand_but_not_with_every_degree() {
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.point(0.5, 0.5);
+        rig.all();
+        rig.r.roll = 0.5;
+        rig.run(1.0);
+        let rolls: Vec<i16> = rig
+            .all()
+            .iter()
+            .filter_map(|o| match o {
+                Out::Hand(Some(h)) => Some(h.roll),
+                _ => None,
+            })
+            .collect();
+        assert!((27..=30).contains(rolls.last().unwrap()), "{rolls:?}");
+        assert!(rolls.len() <= 16, "{rolls:?}");
+    }
+}

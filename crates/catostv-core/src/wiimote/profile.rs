@@ -146,7 +146,6 @@ impl Builtin {
                     arrows(),
                     vec![
                         press(A, Action::Select),
-                        hold(A, Action::Options),
                         press(B, Action::Back),
                         press(One, Action::Rewind),
                         press(Two, Action::Forward),

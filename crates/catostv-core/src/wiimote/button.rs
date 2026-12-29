@@ -153,6 +153,18 @@ impl Button {
         unreachable!("every button comes from a key")
     }
 
+    /// The D-pad of a remote held sideways, the camera to the left: up is up
+    /// again.
+    pub fn sideways(self) -> Self {
+        match self {
+            Self::Right => Self::Up,
+            Self::Up => Self::Left,
+            Self::Left => Self::Down,
+            Self::Down => Self::Right,
+            other => other,
+        }
+    }
+
     /// Name in the configuration file.
     pub fn name(self) -> &'static str {
         match self {

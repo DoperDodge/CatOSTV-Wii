@@ -53,6 +53,10 @@ const MARGIN: f64 = 0.25;
 const MARGIN_GUESS: f64 = 0.5;
 /// No bar for this long: motion takes over, when it is allowed to.
 const MOTION_AFTER: f64 = 1.0;
+/// Pressing a button may move the aim this far (screen widths) for this
+/// long (seconds) without moving the hand; then it lets go as slowly.
+const GRIP: f64 = 0.015;
+const GRIP_SECS: f64 = 0.25;
 /// The next step when no new input comes (seconds). A little longer than the
 /// remote's own rate (100 a second), so usually its input sets the pace.
 const STEP: f64 = 0.012;
@@ -356,6 +360,8 @@ pub struct Tracker {
     shown: bool,
     /// Moves the screen under the aim ([`Self::recenter`]).
     offset: P,
+    /// A button went down: hold the hand steady ([`Self::grip`]).
+    grip: Option<f64>,
     /// Roll and pitch when tilting last moved the hand.
     tilt: Option<P>,
 }
@@ -387,6 +393,7 @@ impl Tracker {
             away_since: None,
             shown: false,
             offset: (0.0, 0.0),
+            grip: None,
             tilt: None,
         }
     }
@@ -706,6 +713,31 @@ impl Tracker {
         self.land();
     }
 
+    /// Show the hand without a sensor bar, in the middle, for
+    /// [`Self::nudge`] to move.
+    pub fn appear(&mut self) {
+        if !self.tracked && !self.shown {
+            self.source = Source::Stick;
+            self.target = (0.5, 0.5);
+            self.land();
+        }
+    }
+
+    /// Take a hand that was moved with [`Self::nudge`] off the screen until
+    /// it is moved again.
+    pub fn put_away(&mut self) {
+        if self.source == Source::Stick {
+            self.source = Source::Infrared;
+            self.shown = false;
+        }
+    }
+
+    /// A button goes down: a press must land where the hand was, however
+    /// hard it is pressed.
+    pub fn grip(&mut self, now: f64) {
+        self.grip = Some(now);
+    }
+
     /// Put the hand on its target at once.
     fn land(&mut self) {
         self.blend = (0.0, 0.0);
@@ -808,7 +840,17 @@ impl Tracker {
         }
         // The hand hangs on the aim by a short thread: slack, it rests. The
         // faster it goes, the shorter the thread.
-        let slack = f64::from(self.settings.jitter) / 100.0 * 0.01 / (1.0 + self.speed * 6.0);
+        let mut slack = f64::from(self.settings.jitter) / 100.0 * 0.01 / (1.0 + self.speed * 6.0);
+        // Pressing a button nudges the remote: until it is over, only a
+        // real movement counts.
+        if let Some(since) = self.grip {
+            let over = (now - since - GRIP_SECS) / GRIP_SECS;
+            if over < 1.0 {
+                slack = slack.max(GRIP * (1.0 - over.max(0.0)));
+            } else {
+                self.grip = None;
+            }
+        }
         let pull = sub(self.smooth, self.hand);
         let far = self.across(pull);
         // The edges can always be reached.
@@ -872,7 +914,9 @@ impl Tracker {
         if !self.shown {
             return None;
         }
-        let leaving = !self.tracked && self.source == Source::Infrared || self.away_since.is_some();
+        let leaving = !self.tracked && self.source == Source::Infrared
+            || self.away_since.is_some()
+            || self.grip.is_some();
         let moving = self.smooth != inside(add(self.target, self.blend)) || self.speed > 0.01;
         (leaving || moving).then_some(self.stepped_at + STEP)
     }
@@ -891,6 +935,11 @@ impl Tracker {
 
     pub fn roll(&self) -> f64 {
         self.roll
+    }
+
+    /// Where the hand is, whether it is shown or not.
+    pub fn place(&self) -> (f64, f64) {
+        self.hand
     }
 
     pub fn shown(&self) -> bool {
@@ -1127,6 +1176,27 @@ mod tests {
         rig.hold(1.0);
         assert_eq!(rig.t.next_deadline(), None);
         assert!(rig.t.tick(rig.now + 60.0).is_some(), "no news is no loss");
+    }
+
+    #[test]
+    fn pressing_a_button_does_not_move_the_hand() {
+        let mut rig = Rig::new(PointerSettings::default());
+        let at = rig.point(0.5, 0.5);
+        rig.t.grip(rig.now);
+        // The press tips the remote by a third of a degree and back.
+        for i in 0..20 {
+            rig.r.pitch += if i < 10 { -0.0006 } else { 0.0006 };
+            let p = rig.report().unwrap();
+            assert_eq!((p.x, p.y), (at.x, at.y));
+        }
+        // A real movement still counts at once.
+        rig.t.grip(rig.now);
+        rig.r.aim_at(&rig.room, 0.6, 0.5);
+        assert!(rig.hold(0.1).unwrap().x > at.x + 0.06);
+        // And it all ends by itself.
+        rig.hold(1.0);
+        assert!(rig.t.grip.is_none());
+        assert_eq!(rig.t.next_deadline(), None);
     }
 
     #[test]

@@ -211,7 +211,7 @@ fn main() {
     }
     // A key code only comes through `mapped-key` above; `key-captured` is
     // catostv-inputd's alone.
-    let Some(cmd) = ShellCommand::parse(&arg).filter(|c| !c.has_code()) else {
+    let Some(cmd) = ShellCommand::parse(&arg).filter(|c| !c.has_code() && !c.is_wii()) else {
         eprintln!("{}", ShellCommand::usage());
         std::process::exit(2);
     };

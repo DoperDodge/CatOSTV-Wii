@@ -14,6 +14,9 @@
 //! | [`profile`]  | Named sets of bindings, conflicts, the way Home |
 //! | [`config`]   | `wiimote.conf`: settings and profiles on disk |
 //! | [`pointer`]  | Infrared dots (or motion, or a stick) → the hand |
+//! | [`engine`]   | What a press or movement does, given what is on screen |
+//! | [`seat`]     | Several remotes, one screen |
+//! | [`status`]   | Messages between the service and the shell |
 //!
 //! See `docs/WII-REMOTE-ARCHITECTURE.md` for how it fits together.
 
@@ -22,7 +25,10 @@ pub mod bindings;
 pub mod button;
 pub mod config;
 pub mod device;
+pub mod engine;
 pub mod pointer;
 pub mod profile;
+pub mod seat;
 #[cfg(test)]
 pub(crate) mod sim;
+pub mod status;

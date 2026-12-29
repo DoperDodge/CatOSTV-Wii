@@ -63,11 +63,22 @@ pub enum ShellCommand {
     KeyCaptured(u16),
     /// A mapped button was released in inputd or labwc.
     MappedKey(u16),
+    /// A button of a Wii Remote went down or up while Settings listens
+    /// (`crate::wiimote::engine::Capture`).
+    WiiButton(crate::wiimote::button::Button, bool),
+    /// How the Wii Remote's hand looks on CatosTV's screens; `None` = it is
+    /// gone. Where it is comes from the compositor, like any pointer.
+    WiiHand(Option<crate::wiimote::engine::HandState>),
+    /// A Wii Remote, its extension or its state changed: read
+    /// `crate::wiimote::status` again.
+    WiiChanged,
+    /// Open the app named in `crate::wiimote::status::launch_path`.
+    WiiLaunch,
 }
 
 impl ShellCommand {
-    /// Every command without a key code.
-    pub const ALL: [ShellCommand; 22] = [
+    /// Every command that is only a name.
+    pub const ALL: [ShellCommand; 24] = [
         Self::Home,
         Self::Quick,
         Self::Settings,
@@ -90,6 +101,8 @@ impl ShellCommand {
         Self::VolumeDown,
         Self::Mute,
         Self::VolumeOutputs,
+        Self::WiiChanged,
+        Self::WiiLaunch,
     ];
 
     /// The command's name (without its key code; see [`Self::encode`]).
@@ -119,14 +132,30 @@ impl ShellCommand {
             Self::VolumeOutputs => "volume-outputs",
             Self::KeyCaptured(_) => "key-captured",
             Self::MappedKey(_) => "mapped-key",
+            Self::WiiButton(..) => "wii-button",
+            Self::WiiHand(_) => "wii-hand",
+            Self::WiiChanged => "wii-changed",
+            Self::WiiLaunch => "wii-launch",
         }
     }
 
-    /// The datagram: the name, then the key code if there is one.
+    /// The datagram: the name, then what it carries.
     pub fn encode(self) -> String {
         match self {
             Self::KeyCaptured(code) | Self::MappedKey(code) => {
                 format!("{} {code}", self.as_str())
+            }
+            Self::WiiButton(b, down) => {
+                format!(
+                    "wii-button {} {}",
+                    b.name(),
+                    if down { "down" } else { "up" }
+                )
+            }
+            Self::WiiHand(None) => "wii-hand off".into(),
+            Self::WiiHand(Some(h)) => {
+                let how = if h.pressed { "pressed" } else { "open" };
+                format!("wii-hand {} {how}", h.roll)
             }
             _ => self.as_str().to_string(),
         }
@@ -141,6 +170,15 @@ impl ShellCommand {
         parse_code(code)
             .filter(|&c| crate::key_mapper::remote_key_supported(c))
             .map(Self::MappedKey)
+    }
+
+    /// Sent by the Wii Remote service about itself; nothing a script or a
+    /// key binding would use.
+    pub fn is_wii(self) -> bool {
+        matches!(
+            self,
+            Self::WiiButton(..) | Self::WiiHand(_) | Self::WiiChanged | Self::WiiLaunch
+        )
     }
 
     /// The navigation action of a `nav-*` command.
@@ -171,12 +209,42 @@ impl ShellCommand {
                 })
                 .map(Self::KeyCaptured),
             "mapped-key" => Self::mapped_key(code),
+            "wii-button" => {
+                let (name, state) = code.split_once(' ')?;
+                let down = match state {
+                    "down" => true,
+                    "up" => false,
+                    _ => return None,
+                };
+                Some(Self::WiiButton(
+                    crate::wiimote::button::Button::parse(name)?,
+                    down,
+                ))
+            }
+            "wii-hand" if code == "off" => Some(Self::WiiHand(None)),
+            "wii-hand" => {
+                let (roll, how) = code.split_once(' ')?;
+                let pressed = match how {
+                    "pressed" => true,
+                    "open" => false,
+                    _ => return None,
+                };
+                let roll = roll.parse().ok().filter(|r| (-180..=180).contains(r))?;
+                Some(Self::WiiHand(Some(crate::wiimote::engine::HandState {
+                    roll,
+                    pressed,
+                })))
+            }
             _ => None,
         }
     }
 
     pub fn usage() -> String {
-        let names: Vec<&str> = Self::ALL.iter().map(|c| c.as_str()).collect();
+        let names: Vec<&str> = Self::ALL
+            .iter()
+            .filter(|c| !c.is_wii())
+            .map(|c| c.as_str())
+            .collect();
         format!("usage: catostv-ctl <{}|mapped-key CODE>", names.join("|"))
     }
 }
@@ -279,6 +347,36 @@ mod tests {
         assert!(ShellCommand::usage().contains("home|quick|settings"));
         assert!(ShellCommand::usage().contains("|mapped-key CODE>"));
         assert!(ShellCommand::ALL.iter().all(|c| !c.has_code()));
+    }
+
+    #[test]
+    fn wii_remote_messages_round_trip() {
+        use crate::wiimote::{button::Button, engine::HandState};
+        let mut all = vec![ShellCommand::WiiHand(None)];
+        for (roll, pressed) in [(0, false), (-180, true), (37, false)] {
+            all.push(ShellCommand::WiiHand(Some(HandState { roll, pressed })));
+        }
+        for b in Button::ALL {
+            all.push(ShellCommand::WiiButton(b, true));
+            all.push(ShellCommand::WiiButton(b, false));
+        }
+        for c in all {
+            assert_eq!(ShellCommand::parse(&c.encode()), Some(c), "{}", c.encode());
+            assert!(c.is_wii());
+        }
+        for bad in [
+            "wii-hand",
+            "wii-hand 200 open",
+            "wii-hand 10",
+            "wii-hand 1 shut",
+            "wii-button a",
+            "wii-button q down",
+            "wii-button a down up",
+        ] {
+            assert_eq!(ShellCommand::parse(bad), None, "{bad:?}");
+        }
+        // They are not part of catostv-ctl's help.
+        assert!(!ShellCommand::usage().contains("wii"));
     }
 
     #[test]

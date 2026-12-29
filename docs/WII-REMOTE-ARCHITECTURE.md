@@ -100,11 +100,17 @@ Checked against the sources on 2026-12-29:
   timestamped input and returns a list of outputs. It is tested with a simulated
   remote and sensor bar. The device layer only moves bytes.
 * **Pointer**: IR dots → one tracking point (two dots, or one dot plus the last known
-  bar shape) → roll-corrected aim → calibrated screen position → One-Euro
-  smoothing → elastic jitter filter → absolute motion on the chosen display.
+  bar shape) → roll-corrected aim → calibrated screen position → smoothing that
+  follows quicker the further the hand is behind → a small radius the aim can wander
+  in without moving the hand → absolute motion on the chosen display. In a simulated
+  hand's movements the smoothing lagged 10–20 ms where a One-Euro filter of the same
+  steadiness lagged 20–50 ms. Pressing a button holds the hand still for a moment, so
+  that a click lands where the hand was.
 * **Where the hand is active** follows mouse mode: always in CatosTV itself; in an
   app only while mouse mode is on for it (Control Center → Mouse), or when the
   app's own Wii profile says so. That keeps it off protected playback.
+* **Several remotes**: each has its own buttons and its own game controller, up to
+  four. There is one hand; the remote whose button was pressed last moves it.
 * **Safety**: every held key, mouse button, gamepad button and the rumble motor are
   released when the app in front changes, the remote disconnects, the profile
   changes, or the service ends. A profile without a way Home still goes Home when

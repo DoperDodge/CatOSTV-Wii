@@ -29,6 +29,7 @@
 //! | LAN daemons     | `http`, `ssdp`, `signal` (castd / remoted plumbing)  |
 //! | Casting         | `dlna` (MediaRenderer), `mpv` (player), `dial` (YouTube) |
 //! | Phone remote    | `remote` (web remote), `kdeconnect` (KDE Connect)    |
+//! | Wii Remote      | `wiimote` (buttons, pointer, profiles, engine)       |
 
 pub mod env;
 pub mod error;

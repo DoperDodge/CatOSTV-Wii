@@ -2285,7 +2285,11 @@ impl Shell {
             | ShellCommand::VolumeUp
             | ShellCommand::VolumeDown
             | ShellCommand::Mute
-            | ShellCommand::VolumeOutputs => {}
+            | ShellCommand::VolumeOutputs
+            | ShellCommand::WiiButton(..)
+            | ShellCommand::WiiHand(_)
+            | ShellCommand::WiiChanged
+            | ShellCommand::WiiLaunch => {}
         }
         vec![]
     }

@@ -195,7 +195,7 @@ def on_device(_c, _s, path, _i, method, _params, inv):
     if "Name" not in devices[path] and not (fails and SCENARIO == "away"):
         change(path, Name=NAMES[path])
     # (A joystick may wait for someone to confirm that it is the right one.)
-    if (path, SCENARIO) != (JOYSTICK, "joystick"):
+    if (path, SCENARIO) not in ((JOYSTICK, "joystick"), (REMOTE, "hangs")):
         later(100, answer, inv, fails)
 
 

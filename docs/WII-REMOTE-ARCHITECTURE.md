@@ -204,7 +204,8 @@ remote answers for no more than twenty. So the helper starts as soon as a device
 Wii Remote's kind answers (class `0x002504` or `0x000508`), and the connection brings
 the name. Only with the right one is the device trusted. Anything else is dropped and
 forgotten again, and the search goes on. BlueZ would rest for five seconds after each
-search; the helper starts the next one at once.
+search; the helper starts the next one at once. A remote whose pairing fails or is
+called off is forgotten too, or BlueZ would keep it in its list.
 
 **Several Bluetooth adapters** (`bluetooth/adapters.rs`), such as a USB stick beside a
 built-in one. The helper searches with all that are on. `bluetoothctl`, which CatosTV

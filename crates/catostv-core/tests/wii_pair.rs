@@ -218,7 +218,7 @@ fn wii_pair_finds_pairs_and_connects() {
         failed("no-adapter", &["failed no-adapter"]);
         failed("off", &["failed off"]);
         failed("not-ready", &["failed off"]);
-        failed("refuses", &["found", "failed refused"]);
+        let refuses = failed("refuses", &["found", "failed refused"]);
         failed("never-connects", &["found", "failed no-connection"]);
         // Nobody answers, or only a remote that is being used right now.
         let nobody = failed("nobody", &["failed not-found"]);
@@ -229,12 +229,31 @@ fn wii_pair_finds_pairs_and_connects() {
             assert!(o.took >= Duration::from_secs(5), "{:?}", o.took);
         }
 
-        // The dialog is closed: the search ends long before its time is up
-        // and says nothing.
-        s.spawn(move || {
-            let o = run(python, "nobody", Some(Duration::from_millis(1500)));
-            assert!(o.said.is_empty(), "{:?}", o.said);
-            assert!(o.took < Duration::from_secs(5), "{:?}", o.took);
-        });
+        // BlueZ would keep a trusted device in its list, paired or not.
+        let gone = format!("RemoveDevice /org/bluez/hci0/{DEVICE}");
+        let o = refuses.join().unwrap();
+        assert_eq!(o.asked.last(), Some(&gone), "{:?}", o.asked);
+
+        // The dialog is closed: the helper ends long before its time is up,
+        // and a pairing under way leaves nothing behind. One that is done
+        // stays.
+        for (scenario, said, forgets) in [
+            ("nobody", &[][..], false),
+            ("hangs", &["found"], true),
+            ("never-connects", &["found"], false),
+        ] {
+            let gone = gone.clone();
+            s.spawn(move || {
+                let o = run(python, scenario, Some(Duration::from_millis(1500)));
+                assert_eq!(o.said, said, "{scenario}");
+                assert!(o.took < Duration::from_secs(4), "{scenario}: {:?}", o.took);
+                assert_eq!(
+                    o.asked.contains(&gone),
+                    forgets,
+                    "{scenario}: {:?}",
+                    o.asked
+                );
+            });
+        }
     });
 }

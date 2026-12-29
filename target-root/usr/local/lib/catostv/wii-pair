@@ -16,8 +16,8 @@
 #
 # The search ends with this program: on the first remote, when the time is
 # up, or when stdin closes, which it does when the dialog is closed and when
-# the shell ends. BlueZ drops a search and a half-made pairing by itself when
-# the program that asked for them is gone.
+# the shell ends. BlueZ drops a search by itself when the program that asked
+# for it is gone; a pairing that did not work out is taken back here.
 #
 # No PIN and no pairing agent: BlueZ's autopair plugin answers a Wii Remote
 # itself (the PIN is the adapter's own address). This TV is never made
@@ -67,8 +67,8 @@ def adapter_of(path):
 
 
 class Finder:
-    def __init__(self, bus):
-        self.bus = bus
+    def __init__(self):
+        self.bus = None
         self.loop = GLib.MainLoop()
         # Those that are on. A USB stick may be there besides a built-in one.
         self.adapters = []
@@ -79,6 +79,8 @@ class Finder:
         self.certain = False
         # Of the same kind, but something else.
         self.others = set()
+        # Trusted, but not paired yet.
+        self.unfinished = None
 
     def call(self, path, iface, method, args=None, timeout=10):
         return self.bus.call_sync(
@@ -87,6 +89,7 @@ class Finder:
 
     def start(self):
         try:
+            self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
             objects = self.call("/", OBJECTS, "GetManagedObjects").unpack()[0]
         except GLib.Error:
             raise Failed("service") from None
@@ -174,6 +177,13 @@ class Finder:
         except GLib.Error:
             pass
 
+    def abandon(self):
+        """BlueZ keeps a trusted device in its list, paired or not. One that
+        nobody got to work does not belong there."""
+        path, self.unfinished = self.unfinished, None
+        if path:
+            self.forget(path)
+
     def search(self, until):
         """Look for a remote until then."""
 
@@ -215,6 +225,7 @@ class Finder:
             self.loop.quit()
             return
         self.certain = True
+        self.unfinished = self.found
         say("found")
         # Trusted before it is paired: from then on the remote may connect by
         # itself, and BlueZ has nobody to ask whether it may.
@@ -260,9 +271,11 @@ class Finder:
             if not error or not self.certain:
                 break
             if not tries_left:
+                self.abandon()
                 raise Failed("refused")
             time.sleep(1)
         if self.certain:
+            self.unfinished = None
             return True
         if not error and self.found not in self.others:
             # It never said its name.
@@ -292,10 +305,11 @@ class Finder:
         return self.found.rsplit("/dev_", 1)[1].replace("_", ":")
 
 
-def leave_with_stdin():
+def leave_with_stdin(finder):
     # Not sys.stdin: Python cannot end while a thread waits in its buffer.
     while os.read(0, 64):
         pass
+    finder.abandon()
     os._exit(1)
 
 
@@ -304,13 +318,9 @@ def main():
         print("usage: wii-pair SECONDS", file=sys.stderr)
         return 2
     seconds = min(max(int(sys.argv[1]), 5), 60)
-    threading.Thread(target=leave_with_stdin, daemon=True).start()
+    finder = Finder()
+    threading.Thread(target=leave_with_stdin, args=(finder,), daemon=True).start()
     try:
-        try:
-            bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
-        except GLib.Error:
-            raise Failed("service") from None
-        finder = Finder(bus)
         finder.start()
         until = time.monotonic() + seconds
         finder.search(until)

@@ -240,7 +240,7 @@ impl Light {
         );
         if len(sub(self.area.1, self.area.0)) > FLICKER {
             self.area = (mean, mean);
-            self.since = now;
+            self.since = seen;
         }
     }
 
@@ -431,8 +431,8 @@ pub struct Tracker {
     /// ([`Self::give_way`]).
     lamp: bool,
     lost_at: f64,
-    /// The lights of the bar, also while one is out of view, and whether
-    /// those in view were at rest when they were last seen.
+    /// The lights of the bar, also while one is out of view, and whether they
+    /// were at rest when there was one in view last.
     lights: [Option<Light>; 2],
     lies: bool,
     gravity: Gravity,
@@ -566,8 +566,7 @@ impl Tracker {
                 (light, seen) => *light = seen.map(|at| Light::new(at, now)),
             }
         }
-        let mut in_view = (self.lights.iter().flatten()).filter(|l| l.seen.is_some());
-        self.lies = in_view.all(|l| l.rests(now));
+        self.lies = self.lights.iter().flatten().all(|l| l.rests(now));
         if self.lies {
             // So does the hand, also when they were out of view meanwhile.
             self.tracked = true;
@@ -1604,6 +1603,13 @@ mod tests {
         }
         light.goes_to((112.0, 50.0), 60.0);
         assert!(!light.rests(60.0));
+        // It lay there from the time it got there, although nothing was
+        // reported any more.
+        light.goes_to((130.0, 50.0), 70.0);
+        light.goes_out(80.0);
+        light.goes_to((130.0, 50.0), 81.0);
+        assert!(light.rests(81.0), "{light:?}");
+        assert!(!light.rests(72.0));
     }
 
     /// What moved the hand while the bar was out of view has no say when it
@@ -1850,7 +1856,9 @@ mod tests {
         // Just beside it the hand waits at the edge.
         rig.r.aim_at(&rig.room, 1.1, 0.5);
         assert_eq!(rig.hold(1.0).unwrap().x, 1.0);
+        // Further out it goes, but not for a slip.
         rig.r.aim_at(&rig.room, 1.6, 0.5);
+        assert!(rig.hold(LOST_SECS - 0.05).is_some());
         assert_eq!(rig.hold(1.0), None);
         assert_eq!(rig.t.signal(), (2, true));
         assert!((rig.point(0.5, 0.5).x - 0.5).abs() < 0.03);

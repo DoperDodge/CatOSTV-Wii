@@ -1344,11 +1344,11 @@ impl Engine {
 
     /// Bring the hand up to date.
     fn show(&mut self, now: f64, out: &mut Vec<Out>) {
-        let seen = self.tracker.tick(now);
-        let Some(p) = seen.filter(|_| self.hand_wanted()) else {
+        let pose = self.tracker.tick(now).filter(|_| self.hand_wanted());
+        let Some(p) = pose else {
             if self.pose.is_some() {
                 self.hide(out);
-                if seen.is_none() && self.tracker.lies() {
+                if self.tracker.lies() {
                     // Nobody moved it. A bar that comes and goes would show
                     // it there over and over again.
                     self.waiting = Some(Waiting {
@@ -3281,6 +3281,7 @@ mod tests {
                 }
                 13 => {
                     rig.room.off = any(3) == 0;
+                    rig.room.covered = any(4).checked_sub(2);
                     rig.run(0.05);
                 }
                 14 => rig.show(screens[any(screens.len())].clone()),

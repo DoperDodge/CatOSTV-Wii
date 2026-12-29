@@ -758,8 +758,10 @@ mod tests {
                         rig.seat.screen(screen, now)
                     }
                     2 => {
-                        rig.room.off = !rig.room.off;
-                        story.push(format!("bar {}", !rig.room.off));
+                        rig.room.off = any(3) == 0;
+                        rig.room.covered = any(4).checked_sub(2);
+                        let covered = rig.room.covered;
+                        story.push(format!("bar {}, covered {covered:?}", !rig.room.off));
                         Vec::new()
                     }
                     3 => {

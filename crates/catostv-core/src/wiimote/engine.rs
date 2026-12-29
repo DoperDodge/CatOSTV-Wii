@@ -1101,7 +1101,7 @@ impl Engine {
 
     /// Take the hand away until it moves by more than `far`.
     fn put_aside(&mut self, far: f64, out: &mut Vec<Out>) {
-        let anchor = self.tracker.shown().then(|| self.tracker.place());
+        let anchor = self.tracker.shown().then(|| self.tracker.at());
         self.waiting = Some(Waiting { anchor, far });
         self.hide(out);
     }

@@ -113,51 +113,61 @@ impl HandLook {
 }
 
 /// The part of the remote's view that is the screen, from calibration: where
-/// the remote aims (see `pointer::Aim`) at each edge.
+/// the remote aims (see `pointer::Aim`) at its corners, clockwise from the
+/// top left. Seen from a seat to the side it leans.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bounds {
-    pub left: f64,
-    pub top: f64,
-    pub right: f64,
-    pub bottom: f64,
+    pub corners: [(f64, f64); 4],
 }
 
 impl Bounds {
-    /// Smallest and largest share of the camera's width a screen can take.
+    /// Smallest and largest share of the camera's width a side can take.
     const SIZE: std::ops::RangeInclusive<f64> = 0.06..=1.4;
+    /// How far a side can lean: twice what a seat 35° to the side makes.
+    const LEAN: f64 = 0.7;
 
-    /// `None` when no screen looks like this (a corner was skipped, both
+    /// `None` when no screen looks like this (a corner was skipped, two
     /// presses hit the same spot, left and right are swapped).
-    pub fn new(left: f64, top: f64, right: f64, bottom: f64) -> Option<Self> {
-        let ok = [left, top, right, bottom]
-            .iter()
-            .all(|v| v.is_finite() && v.abs() < 3.0)
-            && Self::SIZE.contains(&(right - left))
-            && Self::SIZE.contains(&(bottom - top));
-        ok.then_some(Self {
-            left,
-            top,
-            right,
-            bottom,
-        })
+    pub fn new(corners: [(f64, f64); 4]) -> Option<Self> {
+        // As exact as the file: what is saved is what is used.
+        let round = |v: f64| (v * 1e4).round() / 1e4;
+        let corners = corners.map(|(x, y)| (round(x), round(y)));
+        // Two opposite sides, each as (how far along, how far across).
+        let sides = |a: (f64, f64), b: (f64, f64)| {
+            [a, b].iter().all(|(along, across)| {
+                Self::SIZE.contains(along) && across.abs() <= Self::LEAN * along
+            }) && a.0 <= 2.0 * b.0
+                && b.0 <= 2.0 * a.0
+        };
+        let [tl, tr, br, bl] = corners;
+        let ok = corners.iter().all(|(x, y)| x.abs() < 3.0 && y.abs() < 3.0)
+            && sides((tr.0 - tl.0, tr.1 - tl.1), (br.0 - bl.0, br.1 - bl.1))
+            && sides((bl.1 - tl.1, bl.0 - tl.0), (br.1 - tr.1, br.0 - tr.0));
+        ok.then_some(Self { corners })
+    }
+
+    /// An upright one, as it is.
+    pub const fn upright(left: f64, top: f64, right: f64, bottom: f64) -> Self {
+        Self {
+            corners: [(left, top), (right, top), (right, bottom), (left, bottom)],
+        }
     }
 
     fn encode(&self) -> String {
-        format!(
-            "{:.4},{:.4},{:.4},{:.4}",
-            self.left, self.top, self.right, self.bottom
-        )
+        self.corners
+            .map(|(x, y)| format!("{x:.4},{y:.4}"))
+            .join(" ")
     }
 
     fn parse(s: &str) -> Option<Self> {
-        let v: Vec<f64> = s
-            .split(',')
-            .map(|p| p.trim().parse().ok())
+        let v: Vec<(f64, f64)> = s
+            .split_whitespace()
+            .map(|p| {
+                let (x, y) = p.split_once(',')?;
+                Some((x.parse().ok()?, y.parse().ok()?))
+            })
             .collect::<Option<_>>()?;
-        match v[..] {
-            [l, t, r, b] => Self::new(l, t, r, b),
-            _ => None,
-        }
+        Self::new(v.try_into().ok()?)
     }
 }
 
@@ -626,7 +636,7 @@ mod tests {
             acceleration: 100,
             bar: Bar::Above,
             display: "HDMI-A-1".into(),
-            bounds: Bounds::new(0.2, 0.31, 0.79, 0.64),
+            bounds: Bounds::new([(0.2, 0.31), (0.79, 0.28), (0.78, 0.64), (0.25, 0.61)]),
             invert_x: true,
             invert_y: true,
             motion: true,
@@ -809,11 +819,32 @@ mod tests {
 
     #[test]
     fn bounds_must_look_like_a_screen() {
-        assert!(Bounds::new(0.2, 0.3, 0.8, 0.64).is_some());
+        let new = |l, t, r, b| Bounds::new(Bounds::upright(l, t, r, b).corners);
+        assert!(new(0.2, 0.3, 0.8, 0.64).is_some());
         // Swapped, empty, or not numbers.
-        assert_eq!(Bounds::new(0.8, 0.3, 0.2, 0.64), None);
-        assert_eq!(Bounds::new(0.5, 0.5, 0.5, 0.5), None);
-        assert_eq!(Bounds::new(f64::NAN, 0.3, 0.8, 0.6), None);
-        assert_eq!(Bounds::parse("1,2,3"), None);
+        assert_eq!(new(0.8, 0.3, 0.2, 0.64), None);
+        assert_eq!(new(0.5, 0.5, 0.5, 0.5), None);
+        assert_eq!(new(f64::NAN, 0.3, 0.8, 0.6), None);
+        assert_eq!(new(0.2, f64::NEG_INFINITY, 0.8, 0.6), None);
+        // One corner that was taken somewhere else entirely.
+        for corner in 0..4 {
+            for off in [(0.5, 0.0), (-0.5, 0.0), (0.0, 0.5), (0.0, -0.5)] {
+                let mut c = Bounds::upright(-0.28, -0.35, 0.28, -0.03).corners;
+                c[corner].0 += off.0;
+                c[corner].1 += off.1;
+                assert_eq!(Bounds::new(c), None, "corner {corner} off by {off:?}");
+            }
+        }
+        for bad in [
+            "1,2,3",
+            "",
+            "0.5,0.5,0.4,0.6",
+            "0,0 1,0 1,1",
+            "0,0 1,0 1,1 0,x",
+        ] {
+            assert_eq!(Bounds::parse(bad), None, "{bad}");
+        }
+        let b = new(-0.28, -0.35, 0.28, -0.03).unwrap();
+        assert_eq!(Bounds::parse(&b.encode()), Some(b));
     }
 }

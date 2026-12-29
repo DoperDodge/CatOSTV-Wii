@@ -121,6 +121,12 @@ fn scale(a: P, k: f64) -> P {
 fn len(a: P) -> f64 {
     a.0.hypot(a.1)
 }
+fn cross(a: P, b: P) -> f64 {
+    a.0 * b.1 - a.1 * b.0
+}
+fn dot(a: P, b: P) -> f64 {
+    a.0 * b.0 + a.1 * b.1
+}
 /// Turn what a remote rolled by `r` sees level again.
 fn level(p: P, r: f64) -> P {
     let (s, c) = r.sin_cos();
@@ -491,12 +497,10 @@ impl Tracker {
         }
         let v = scale(v, (speed - dead) / speed);
         let faster = 1.0 + f64::from(self.settings.acceleration) / 100.0 * (speed / 90.0).min(1.5);
-        let b = self.bounds();
-        self.relative(
-            v.0 * dt * faster / ((b.right - b.left) * FOV_DEG),
-            v.1 * dt * faster / ((b.bottom - b.top) * FOV_DEG),
-            Source::Gyro,
-        );
+        // As far as pointing would move it.
+        let (w, h) = self.screen().size();
+        let far = dt * faster * self.gain() / FOV_DEG;
+        self.relative(v.0 * far / w, v.1 * far / h, Source::Gyro);
     }
 
     /// The MotionPlus or an extension was unplugged.
@@ -644,38 +648,41 @@ impl Tracker {
     // ---------------------------------------------------- the screen
 
     /// The part of the camera's view that is the screen.
-    pub fn bounds(&self) -> Bounds {
-        let s = &self.settings;
-        let b = s.bounds.unwrap_or_else(|| {
+    fn screen(&self) -> Bounds {
+        self.settings.bounds.unwrap_or_else(|| {
             let y = SCREEN_H / 2.0 + BAR_GAP;
             // The bar above the middle of the screen is lower than the aim.
-            let y = match s.bar {
+            let y = match self.settings.bar {
                 Bar::Above => y,
                 Bar::Below => -y,
             };
-            Bounds {
-                left: -SCREEN_W / 2.0,
-                right: SCREEN_W / 2.0,
-                top: y - SCREEN_H / 2.0,
-                bottom: y + SCREEN_H / 2.0,
-            }
-        });
-        // 50 = as it is, 100 = twice as far for the same movement.
-        let k = 2f64.powf((50.0 - f64::from(s.sensitivity)) / 50.0) / 2.0;
-        let (cx, cy) = ((b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0);
-        let (w, h) = ((b.right - b.left) * k, (b.bottom - b.top) * k);
-        Bounds {
-            left: cx - w + self.offset.0,
-            right: cx + w + self.offset.0,
-            top: cy - h + self.offset.1,
-            bottom: cy + h + self.offset.1,
-        }
+            let (w, h) = (SCREEN_W / 2.0, SCREEN_H / 2.0);
+            Bounds::upright(-w, y - h, w, y + h)
+        })
+    }
+
+    /// 50 = as it is, 100 = twice as far for the same movement.
+    fn gain(&self) -> f64 {
+        2f64.powf((f64::from(self.settings.sensitivity) - 50.0) / 50.0)
+    }
+
+    /// The place for an aim, as the user has set it up. The sides of the
+    /// screen are at 0 and 1, but it goes on beyond them.
+    fn place(&self, aim: P) -> P {
+        let from_middle = sub(self.screen().place(aim), (0.5, 0.5));
+        add(
+            add(scale(from_middle, self.gain()), (0.5, 0.5)),
+            self.offset,
+        )
     }
 
     fn on_screen(&self, aim: P) -> P {
-        let b = self.bounds();
-        let mut x = place(aim.0, b.left, b.right, VIEW.0);
-        let mut y = place(aim.1, b.top, b.bottom, VIEW.1);
+        let (x, y) = self.place(aim);
+        // Straight across and straight up, as far as the camera follows.
+        let across = |x: f64| self.place((x, aim.1)).0;
+        let up = |y: f64| self.place((aim.0, y)).1;
+        let mut x = stretch(x, across(-VIEW.0), across(VIEW.0));
+        let mut y = stretch(y, up(-VIEW.1), up(VIEW.1));
         if self.settings.invert_x {
             x = 1.0 - x;
         }
@@ -699,14 +706,8 @@ impl Tracker {
             && let Some(b) = self.bar
         {
             let c = level(b.centre(), self.roll);
-            let s = self.bounds();
-            self.offset = add(
-                self.offset,
-                (
-                    c.0 / CAM_W - (s.left + s.right) / 2.0,
-                    c.1 / CAM_W - (s.top + s.bottom) / 2.0,
-                ),
-            );
+            let here = self.place((c.0 / CAM_W, c.1 / CAM_W));
+            self.offset = add(self.offset, sub((0.5, 0.5), here));
         }
         self.target = (0.5, 0.5);
         self.tilt = None;
@@ -774,7 +775,7 @@ impl Tracker {
         if len(d) < dead {
             return;
         }
-        let k = 2f64.powf((f64::from(self.settings.sensitivity) - 50.0) / 50.0);
+        let k = self.gain();
         // Slip along behind the movement, so it does not come in steps.
         let part = scale(d, (len(d) - dead) / len(d));
         self.tilt = Some(add(from, part));
@@ -938,7 +939,7 @@ impl Tracker {
     }
 
     /// Where the hand is, whether it is shown or not.
-    pub fn place(&self) -> (f64, f64) {
+    pub fn at(&self) -> (f64, f64) {
         self.hand
     }
 
@@ -951,36 +952,78 @@ fn inside(p: P) -> P {
     (p.0.clamp(0.0, 1.0), p.1.clamp(0.0, 1.0))
 }
 
-/// Where on the screen the two calibration targets are: top left, then
-/// bottom right. They keep away from the edge opposite the bar, where the
-/// camera would lose the bar on a large TV close by.
-pub fn targets(bar: Bar) -> [(f64, f64); 2] {
-    match bar {
-        Bar::Above => [(0.2, 0.15), (0.8, 0.65)],
-        Bar::Below => [(0.2, 0.35), (0.8, 0.85)],
+/// Between places on the screen and where the remote aims. The corners say
+/// it all: what is between them is spread evenly.
+impl Bounds {
+    /// Where the remote aims for a place on the screen.
+    fn aim(&self, (x, y): P) -> P {
+        let [tl, tr, br, bl] = self.corners;
+        let between = |a: P, b: P, k: f64| add(scale(a, 1.0 - k), scale(b, k));
+        between(between(tl, tr, x), between(bl, br, x), y)
+    }
+
+    /// The place on the screen for an aim, or beside it.
+    fn place(&self, aim: P) -> P {
+        // aim = tl + x·e + y·f + x·y·g: a quadratic equation for y, then x.
+        // Upright (g = 0) it is a linear one, which this form allows.
+        let [tl, tr, br, bl] = self.corners;
+        let (e, f) = (sub(tr, tl), sub(bl, tl));
+        let g = sub(sub(br, bl), e);
+        let h = sub(aim, tl);
+        // Positive for every screen and as far as the camera sees.
+        let b = (cross(e, f) + cross(h, g)).max(1e-9);
+        let c = cross(h, e);
+        let y = -2.0 * c / (b + (b * b - 4.0 * cross(g, f) * c).max(0.0).sqrt());
+        let along = add(e, scale(g, y));
+        let x = dot(sub(h, scale(f, y)), along) / dot(along, along).max(1e-9);
+        (x, y)
+    }
+
+    /// Width and height, in the middle.
+    fn size(&self) -> P {
+        let [tl, tr, br, bl] = self.corners;
+        (
+            (tr.0 - tl.0 + br.0 - bl.0) / 2.0,
+            (bl.1 - tl.1 + br.1 - tr.1) / 2.0,
+        )
     }
 }
 
-/// The screen, from aiming at the two [`targets`]. `None` when that cannot
-/// be a screen (the same spot twice, the targets swapped).
-pub fn calibrate(bar: Bar, top_left: Aim, bottom_right: Aim) -> Option<Bounds> {
-    let [a, b] = targets(bar);
-    let w = (bottom_right.x - top_left.x) / (b.0 - a.0);
-    let h = (bottom_right.y - top_left.y) / (b.1 - a.1);
-    let (left, top) = (top_left.x - w * a.0, top_left.y - h * a.1);
-    Bounds::new(left, top, left + w, top + h)
+/// Where on the screen the calibration targets are, clockwise from the top
+/// left. They keep away from the edge opposite the bar, where the camera
+/// would lose the bar on a large TV close by.
+pub fn targets(bar: Bar) -> [(f64, f64); 4] {
+    let (top, bottom) = match bar {
+        Bar::Above => (0.1, 0.55),
+        Bar::Below => (0.45, 0.9),
+    };
+    [(0.2, top), (0.8, top), (0.8, bottom), (0.2, bottom)]
 }
 
-/// A place on the screen from the aim, along one side (0..=1 is on it).
+/// The screen, from aiming at the [`targets`]. `None` when that cannot be a
+/// screen (the same spot twice, two targets swapped).
 ///
-/// Exactly where the remote points, except when the camera would lose the
-/// bar before an edge is reached (`view`: the furthest aim it can follow, a
-/// large TV close by): then the hand runs ahead over the last stretch, so
-/// that every edge can be reached.
-fn place(aim: f64, from: f64, to: f64, view: f64) -> f64 {
-    let at = |v: f64| (v - from) / (to - from);
-    let (first, last) = (at(-view), at(view));
-    let y = at(aim);
+/// Two targets would do for someone right in front of the TV. From the side
+/// the bar looks tilted, more so the further away from it the remote points,
+/// and only all four corners show that.
+pub fn calibrate(bar: Bar, aims: [Aim; 4]) -> Option<Bounds> {
+    let [from, _, to, _] = targets(bar);
+    let between = Bounds {
+        corners: aims.map(|a| (a.x, a.y)),
+    };
+    // From the targets on to the corners.
+    Bounds::new(Bounds::upright(0.0, 0.0, 1.0, 1.0).corners.map(|corner| {
+        let (dx, dy) = sub(corner, from);
+        between.aim((dx / (to.0 - from.0), dy / (to.1 - from.1)))
+    }))
+}
+
+/// Along one side of the screen (0..=1): exactly where the remote points,
+/// except when the camera would lose the bar before an edge is reached
+/// (`first` and `last`: how far it can follow; a large TV close by). Then
+/// the hand runs ahead over the last stretch, so that every edge can be
+/// reached.
+fn stretch(y: f64, first: f64, last: f64) -> f64 {
     const STRETCH: f64 = 0.35;
     if last < 1.0 && last > STRETCH && y > last - STRETCH {
         let s = last - STRETCH;
@@ -1053,12 +1096,12 @@ mod tests {
         /// Set up like the calibration page does.
         fn calibrate(&mut self) {
             let mut s = self.t.settings.clone();
-            let [a, b] = targets(s.bar).map(|(x, y)| {
+            let aims = targets(s.bar).map(|(x, y)| {
                 self.r.aim_at(&self.room, x, y);
                 self.hold(0.6);
                 self.t.aim().expect("the bar is in view")
             });
-            s.bounds = Some(calibrate(s.bar, a, b).expect("a screen"));
+            s.bounds = Some(calibrate(s.bar, aims).expect("a screen"));
             self.t.configure(&s, 16.0 / 9.0);
         }
     }
@@ -1136,6 +1179,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn it_can_be_calibrated_from_every_seat() {
+        let (mut seats, mut compared) = (0, 0);
+        for bar in [Bar::Above, Bar::Below] {
+            for x in [-1.4f64, -0.7, -0.3, 0.0, 0.5, 1.0] {
+                for y in [-0.3, 0.0, 0.3] {
+                    for z in [1.5, 2.0, 2.7, 4.5] {
+                        if x.abs() > 0.7 * z {
+                            continue; // more than 35° to the side
+                        }
+                        let mut rig = Rig::new(settings(bar));
+                        rig.r.at = [x, y, z];
+                        // Nobody holds it quite level.
+                        rig.r.roll = 0.17 * x.signum();
+                        rig.calibrate();
+                        seats += 1;
+                        let points = [0.1, 0.5, 0.9].map(|y| [0.1, 0.5, 0.9].map(|x| (x, y)));
+                        for (px, py) in points.into_iter().flatten() {
+                            rig.r.aim_at(&rig.room, px, py);
+                            let p = rig.hold(0.6);
+                            // Too far for the camera, or on the last
+                            // stretch before that: there the hand runs
+                            // ahead, which another test is about.
+                            let runs = rig.t.aim().is_none_or(|a| {
+                                let a = (a.x, a.y);
+                                len(sub(rig.t.place(a), rig.t.on_screen(a))) > 0.001
+                            });
+                            if rig.t.signal() != (2, true) || runs {
+                                continue;
+                            }
+                            compared += 1;
+                            let p = p.unwrap();
+                            // A finger's width on a 50" TV, two in the
+                            // corners seen from far to the side.
+                            let ok = if x.abs() < 0.36 * z { 0.045 } else { 0.07 };
+                            let off = (p.x - px).hypot((p.y - py) * 9.0 / 16.0) * 16.0 / 9.0;
+                            assert!(off < ok, "{bar:?} {:?}: {px} {py} {p:?}", rig.r.at);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(seats > 120 && compared > 900, "{seats} {compared}");
     }
 
     #[test]
@@ -1397,13 +1485,50 @@ mod tests {
 
     #[test]
     fn corners_make_a_screen_or_nothing() {
-        let aim = |x, y| Aim { x, y };
-        let c = |a, b| calibrate(Bar::Above, a, b);
-        let b = c(aim(-0.15, 0.1), aim(0.15, 0.2)).unwrap();
-        assert!((b.left + 0.25).abs() < 1e-9 && (b.right - 0.25).abs() < 1e-9);
-        assert!((b.top - 0.07).abs() < 1e-9 && (b.bottom - 0.27).abs() < 1e-9);
-        assert_eq!(c(aim(0.2, 0.1), aim(-0.2, 0.3)), None);
-        assert_eq!(c(aim(0.1, 0.1), aim(0.1, 0.1)), None);
+        let c = |aims: [(f64, f64); 4]| calibrate(Bar::Above, aims.map(|(x, y)| Aim { x, y }));
+        // Targets from 0.2 to 0.8 across, from 0.1 to 0.55 down.
+        let seen = [(-0.15, 0.1), (0.15, 0.1), (0.15, 0.19), (-0.15, 0.19)];
+        assert_eq!(c(seen), Some(Bounds::upright(-0.25, 0.08, 0.25, 0.28)));
+        // In the wrong order, or without having moved.
+        for (a, b) in [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)] {
+            let mut swapped = seen;
+            swapped.swap(a, b);
+            assert_eq!(c(swapped), None, "{a} for {b}");
+            let mut twice = seen;
+            twice[b] = twice[a];
+            assert_eq!(c(twice), None, "{a} twice");
+        }
+        assert_eq!(c([seen[0]; 4]), None);
+    }
+
+    #[test]
+    fn a_leaning_screen_is_undone() {
+        for b in [
+            Bounds::upright(-0.28, -0.35, 0.28, -0.03),
+            Bounds {
+                corners: [(-0.3, -0.32), (0.25, -0.38), (0.3, -0.02), (-0.2, -0.04)],
+            },
+            Bounds {
+                corners: [(-0.2, 0.1), (0.2, 0.0), (0.32, 0.2), (-0.34, 0.35)],
+            },
+        ] {
+            assert!(Bounds::new(b.corners).is_some());
+            for x in [-0.5, 0.0, 0.25, 0.5, 1.0, 1.4] {
+                for y in [-0.3, 0.0, 0.5, 0.75, 1.0, 1.3] {
+                    let (px, py) = b.place(b.aim((x, y)));
+                    assert!(
+                        (px - x).abs() < 1e-9 && (py - y).abs() < 1e-9,
+                        "{b:?}: {x} {y} -> {px} {py}"
+                    );
+                }
+            }
+        }
+        // Whatever comes in, a number comes out.
+        let b = Bounds {
+            corners: [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        };
+        let (x, y) = b.place((0.3, -0.2));
+        assert!(x.is_finite() && y.is_finite());
     }
 
     // ------------------------------------------------ without the bar
@@ -1528,17 +1653,19 @@ mod tests {
     fn the_last_stretch_has_no_gap_and_never_turns_back() {
         for (from, to) in [(-0.05, 0.42), (-0.42, 0.05), (-0.17, 0.17), (0.0, 0.6)] {
             let mut last = f64::NEG_INFINITY;
+            let at = |v: f64| (v - from) / (to - from);
+            let place = |v: f64| stretch(at(v), at(-VIEW.1), at(VIEW.1));
             for i in -400..=400 {
-                let p = place(f64::from(i) / 1000.0, from, to, VIEW.1);
+                let p = place(f64::from(i) / 1000.0);
                 assert!(p > last, "{from}..{to} at {i}");
                 assert!(last.is_infinite() || p - last < 0.02, "{from}..{to} at {i}");
                 last = p;
             }
             // Both edges are inside the view.
-            assert!(place(-VIEW.1, from, to, VIEW.1) < 1e-9);
-            assert!(place(VIEW.1, from, to, VIEW.1) > 1.0 - 1e-9);
+            assert!(place(-VIEW.1) < 1e-9);
+            assert!(place(VIEW.1) > 1.0 - 1e-9);
         }
         // Everything in view: exactly where the remote points.
-        assert!((place(0.1, 0.0, 0.3, VIEW.1) - 1.0 / 3.0).abs() < 1e-12);
+        assert_eq!(stretch(1.0 / 3.0, -0.2, 1.1), 1.0 / 3.0);
     }
 }

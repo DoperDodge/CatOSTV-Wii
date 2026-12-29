@@ -13,6 +13,8 @@ pub struct Facts<'a> {
     pub status: Option<&'a Status>,
     pub config: &'a Config,
     pub bluetooth: BluetoothStatus,
+    /// How many Bluetooth adapters there are.
+    pub adapters: usize,
     /// The Bluetooth devices this TV knows.
     pub known: &'a [Device],
     /// The kernel can drive a Wii Remote ([`super::parts::driver`]).
@@ -31,6 +33,10 @@ pub fn report(f: &Facts) -> String {
         (true, true) => "on",
         (true, false) => "off",
     };
+    let bluetooth = match f.adapters {
+        0 | 1 => bluetooth.to_string(),
+        n => format!("{bluetooth}, {n} adapters"),
+    };
     let known = [Kind::Remote, Kind::RemotePlus].map(|kind| {
         let same = |d: &&Device| Kind::of(&d.name) == Some(kind);
         format!("{} {}", f.known.iter().filter(same).count(), kind.label())
@@ -44,7 +50,7 @@ pub fn report(f: &Facts) -> String {
         None => "not seen (run this as the TV account, without sudo)".into(),
     };
     let rows = [
-        ("Bluetooth", bluetooth.to_string()),
+        ("Bluetooth", bluetooth),
         ("Driver", if f.driver { "found" } else { "missing" }.into()),
         (
             "Lights",
@@ -244,12 +250,13 @@ mod tests {
                 available: true,
                 powered: true,
             },
+            adapters: 2,
             known: &known,
             driver: true,
             lights_rule: true,
         });
         for part in [
-            "  Bluetooth  on\n  Driver     found\n  Lights     rule found\n",
+            "  Bluetooth  on, 2 adapters\n  Driver     found\n  Lights     rule found\n",
             "  Known      2 Wii Remote, 1 Wii Remote Plus\n",
             "  Service    running, sends keys: yes, moves the pointer: yes\n",
             "\nPlayer 1: Wii Remote Plus (RVL-CNT-01-TR)\n  Battery    3 of 4\n  \
@@ -284,6 +291,7 @@ mod tests {
             status: None,
             config: &Config::default(),
             bluetooth: BluetoothStatus::default(),
+            adapters: 0,
             known: &[],
             driver: false,
             lights_rule: false,
@@ -309,6 +317,7 @@ mod tests {
                 available: true,
                 powered: false,
             },
+            adapters: 1,
             known: &[],
             driver: true,
             lights_rule: true,

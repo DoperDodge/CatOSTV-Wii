@@ -5,10 +5,14 @@
 //! [`Runner`] with a short timeout and must never run on the UI thread.
 //!
 //! Pairing (`scan`, `pair`, `trust`, `connect`, …) is documented in the
-//! "Discovery and pairing" section below.
+//! "Discovery and pairing" section below, and what is different on a TV with
+//! several adapters in [`adapters`].
+
+mod adapters;
 
 use crate::error::{Error, Result};
 use crate::process::{Cmd, Output, Runner};
+use adapters::Objects;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -53,7 +57,23 @@ pub fn parse_devices(text: &str) -> Vec<Device> {
         .collect()
 }
 
+/// How many Bluetooth adapters this TV has.
+pub fn adapter_count() -> usize {
+    #[cfg(test)]
+    return tests::ADAPTERS.get();
+    #[cfg(not(test))]
+    adapters::count(std::path::Path::new("/sys/class/bluetooth"))
+}
+
+/// All that BlueZ knows, if this TV has several adapters.
+fn several(r: &mut dyn Runner) -> Option<Objects> {
+    (adapter_count() > 1).then(|| Objects::read(r)).flatten()
+}
+
 pub fn status(r: &mut dyn Runner) -> BluetoothStatus {
+    if let Some(all) = several(r) {
+        return all.status();
+    }
     match r.run(&Cmd::new("bluetoothctl").arg("show")) {
         Ok(out) if !out.timed_out => parse_show(&out.stdout),
         _ => BluetoothStatus::default(),
@@ -61,11 +81,17 @@ pub fn status(r: &mut dyn Runner) -> BluetoothStatus {
 }
 
 pub fn set_power(r: &mut dyn Runner, on: bool) -> Result<()> {
+    if let Some(all) = several(r) {
+        return run_all(r, "Switching Bluetooth", all.set_power(on));
+    }
     r.run_ok(&Cmd::new("bluetoothctl").args(["power", if on { "on" } else { "off" }]))?;
     Ok(())
 }
 
 pub fn paired_devices(r: &mut dyn Runner) -> Vec<Device> {
+    if let Some(all) = several(r) {
+        return all.paired();
+    }
     // BlueZ ≥ 5.65 uses `devices Paired`; older versions `paired-devices`.
     for args in [&["devices", "Paired"][..], &["paired-devices"][..]] {
         if let Ok(out) = r.run(&Cmd::new("bluetoothctl").args(args.iter().copied()))
@@ -83,6 +109,9 @@ pub fn paired_devices(r: &mut dyn Runner) -> Vec<Device> {
 /// would vanish from the lists although the user added it. Those come last
 /// and show as "Pair again" (`DeviceInfo::paired` is false).
 pub fn known_devices(r: &mut dyn Runner) -> Vec<Device> {
+    if let Some(all) = several(r) {
+        return all.known();
+    }
     let mut v = paired_devices(r);
     if let Ok(out) = r.run(&Cmd::new("bluetoothctl").args(["devices", "Trusted"]))
         && out.success()
@@ -274,7 +303,7 @@ fn friendly_failure(action: &str, text: &str, out: &Output) -> Error {
     if text.contains("ConnectionAttemptFailed") || text.contains("Page Timeout") {
         return Error::msg("The device did not respond. Put it in pairing mode and retry.");
     }
-    if text.contains("NotReady") {
+    if text.contains("NotReady") || text.contains("Not Ready") {
         return Error::msg("Bluetooth is off");
     }
     let detail = text
@@ -311,6 +340,19 @@ fn device_cmd(
     } else {
         Err(friendly_failure(action, &text, &out))
     }
+}
+
+/// Run these; one that fails counts.
+fn run_all(r: &mut dyn Runner, action: &str, cmds: Vec<Cmd>) -> Result<()> {
+    let mut result = Ok(());
+    for cmd in cmds {
+        let out = r.run(&cmd.timeout(SMALL_TIMEOUT))?;
+        if !out.success() {
+            let text = format!("{}\n{}", out.stdout, out.stderr);
+            result = Err(friendly_failure(action, &text, &out));
+        }
+    }
+    result
 }
 
 /// Discover nearby devices for `secs` seconds (clamped to 3–60) and return
@@ -394,21 +436,29 @@ const CONNECT_WAIT_SECS: u32 = 25;
 /// fact connecting.
 pub fn connect(r: &mut dyn Runner, mac: &str) -> Result<()> {
     let mac = check_mac(mac)?;
-    let out = r.run(
-        &Cmd::new("bluetoothctl")
-            .args(["connect", &mac])
-            .timeout(CONNECT_TIMEOUT),
-    )?;
+    let place = several(r).and_then(|all| all.find(&mac).map(|(path, _)| path.clone()));
+    // `mac` passed check_mac: only hex digits and colons.
+    let (cmd, connected) = match &place {
+        Some(path) => (adapters::connect(path), adapters::is_connected(path)),
+        None => (
+            Cmd::new("bluetoothctl").args(["connect", &mac]),
+            format!("bluetoothctl info {mac} | grep -q 'Connected: yes'"),
+        ),
+    };
+    let out = r.run(&cmd.timeout(CONNECT_TIMEOUT))?;
     let text = strip_ansi(&format!("{}\n{}", out.stdout, out.stderr));
     if text.contains("Connection successful")
         || text.contains("AlreadyConnected")
+        || text.contains("Already Connected")
         || (out.success() && !text.contains("Failed") && !text.contains("not available"))
     {
         return Ok(());
     }
-    let still_going =
-        out.timed_out || text.contains("InProgress") || text.contains("br-connection-busy");
-    if still_going && wait_connected(r, &mac) {
+    let still_going = out.timed_out
+        || text.contains("InProgress")
+        || text.contains("In Progress")
+        || text.contains("br-connection-busy");
+    if still_going && wait_connected(r, &connected) {
         return Ok(());
     }
     if still_going
@@ -423,12 +473,12 @@ pub fn connect(r: &mut dyn Runner, mac: &str) -> Result<()> {
     Err(friendly_failure("Connecting", &text, &out))
 }
 
-/// Watch `mac` for up to [`CONNECT_WAIT_SECS`]; true once it is connected.
-fn wait_connected(r: &mut dyn Runner, mac: &str) -> bool {
-    // `mac` passed check_mac: only hex digits and colons.
+/// Ask for up to [`CONNECT_WAIT_SECS`]; true once the shell command
+/// `connected` says that it is.
+fn wait_connected(r: &mut dyn Runner, connected: &str) -> bool {
     let script = format!(
         "for i in $(seq {CONNECT_WAIT_SECS}); do \
-         bluetoothctl info {mac} | grep -q 'Connected: yes' && exit 0; sleep 1; done; exit 1"
+         {connected} && exit 0; sleep 1; done; exit 1"
     );
     r.run(
         &Cmd::new("sh")
@@ -440,6 +490,10 @@ fn wait_connected(r: &mut dyn Runner, mac: &str) -> bool {
 
 /// `bluetoothctl disconnect MAC`.
 pub fn disconnect(r: &mut dyn Runner, mac: &str) -> Result<()> {
+    let cmds = several(r).map_or(vec![], |all| all.disconnect(mac));
+    if !cmds.is_empty() {
+        return run_all(r, "Disconnecting", cmds);
+    }
     device_cmd(
         r,
         "Disconnecting",
@@ -452,6 +506,10 @@ pub fn disconnect(r: &mut dyn Runner, mac: &str) -> Result<()> {
 
 /// `bluetoothctl remove MAC`, unpair and forget the device.
 pub fn remove(r: &mut dyn Runner, mac: &str) -> Result<()> {
+    let cmds = several(r).map_or(vec![], |all| all.remove(mac));
+    if !cmds.is_empty() {
+        return run_all(r, "Removing the device", cmds);
+    }
     device_cmd(
         r,
         "Removing the device",
@@ -571,6 +629,9 @@ pub fn parse_info(text: &str) -> Option<DeviceInfo> {
 /// `bluetoothctl info MAC`.
 pub fn info(r: &mut dyn Runner, mac: &str) -> Result<DeviceInfo> {
     let mac = check_mac(mac)?;
+    if let Some((_, info)) = several(r).as_ref().and_then(|all| all.find(&mac)) {
+        return Ok(info.clone());
+    }
     let out = r.run(&Cmd::new("bluetoothctl").args(["info", &mac]))?;
     let text = strip_ansi(&format!("{}\n{}", out.stdout, out.stderr));
     match parse_info(&text) {
@@ -608,6 +669,115 @@ mod tests {
 
     use super::*;
     use crate::process::{Output, fake::FakeRunner};
+    use adapters::tests::OBJECTS;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// How many adapters the TV of a test has.
+        pub static ADAPTERS: Cell<usize> = const { Cell::new(1) };
+    }
+
+    /// With two adapters: what `f` does, and the commands it took.
+    fn with_two<T>(answers: &[&str], f: impl Fn(&mut FakeRunner) -> T) -> (T, Vec<String>) {
+        let mut r = FakeRunner::new();
+        for a in answers {
+            r.push(match a.strip_prefix("Call failed: ") {
+                Some(_) => Output::failed(1, *a),
+                None => Output::ok(*a),
+            });
+        }
+        ADAPTERS.set(2);
+        let result = f(&mut r);
+        ADAPTERS.set(1);
+        (result, r.seen.iter().map(Cmd::display).collect())
+    }
+
+    const ASK: &str =
+        "busctl --json=short call org.bluez / org.freedesktop.DBus.ObjectManager GetManagedObjects";
+    const REMOTE: &str = "00:1F:32:AA:BB:CC";
+    const AT: &str = "org.bluez /org/bluez/hci0/dev_00_1F_32_AA_BB_CC org.bluez.Device1";
+
+    #[test]
+    fn with_two_adapters_nothing_is_missing() {
+        let (s, asked) = with_two(&[OBJECTS], |r| status(r));
+        assert!(s.available && s.powered);
+        assert_eq!(asked, [ASK]);
+        let (known, asked) = with_two(&[OBJECTS], |r| known_devices(r));
+        assert_eq!(known.len(), 3);
+        assert_eq!(asked, [ASK]);
+        let (i, asked) = with_two(&[OBJECTS], |r| info(r, REMOTE).unwrap());
+        assert!(i.connected && i.is_input());
+        assert_eq!(asked, [ASK]);
+        let (done, asked) = with_two(&[OBJECTS], |r| set_power(r, true));
+        done.unwrap();
+        assert_eq!(asked.len(), 2);
+        assert!(asked[1].ends_with("/org/bluez/hci1 org.bluez.Adapter1 Powered b true"));
+        // What one of them is paired with is nothing new to the other.
+        let nearby = format!("Device {REMOTE} Nintendo RVL-CNT-01\nDevice 11:22:33:44:55:66 Pad\n");
+        let (found, asked) = with_two(&["Discovery started", &nearby, OBJECTS], |r| {
+            scan(r, 3).unwrap()
+        });
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "Pad");
+        assert_eq!(asked[2], ASK);
+    }
+
+    #[test]
+    fn with_two_adapters_a_device_is_reached_at_its_own() {
+        let (done, asked) = with_two(&[OBJECTS], |r| disconnect(r, REMOTE));
+        done.unwrap();
+        assert_eq!(asked, [ASK, &format!("busctl call {AT} Disconnect")]);
+        let (done, asked) = with_two(&[OBJECTS], |r| remove(r, REMOTE));
+        done.unwrap();
+        assert_eq!(asked.len(), 3, "{asked:?}");
+        let (done, asked) = with_two(&[OBJECTS], |r| connect(r, REMOTE));
+        done.unwrap();
+        assert_eq!(asked, [ASK, &format!("busctl call {AT} Connect")]);
+        // One that is still being connected is waited for.
+        let (done, asked) = with_two(&[OBJECTS, "Call failed: In Progress"], |r| {
+            connect(r, REMOTE)
+        });
+        done.unwrap();
+        assert!(
+            asked[2].contains(&format!(
+                "busctl get-property {AT} Connected | grep -q true"
+            )),
+            "{asked:?}"
+        );
+    }
+
+    #[test]
+    fn with_two_adapters_failures_are_readable() {
+        let fails = |answer, f: fn(&mut FakeRunner) -> Result<()>| {
+            let (done, _) = with_two(&[OBJECTS, answer], f);
+            done.unwrap_err().message().to_string()
+        };
+        assert_eq!(
+            fails("Call failed: Resource Not Ready", |r| disconnect(r, REMOTE)),
+            "Bluetooth is off"
+        );
+        assert!(
+            fails("Call failed: br-connection-page-timeout", |r| connect(
+                r, REMOTE
+            ))
+            .starts_with("The device didn't answer.")
+        );
+        assert!(
+            fails("Call failed: Blocked through rfkill", |r| set_power(
+                r, true
+            ))
+            .contains("Blocked through rfkill")
+        );
+        // BlueZ doesn't answer busctl, or doesn't know the device: as ever.
+        let old = format!("bluetoothctl disconnect {REMOTE}");
+        let (_, asked) = with_two(&["", "Successful disconnected"], |r| disconnect(r, REMOTE));
+        assert_eq!(asked, [ASK, &old]);
+        let (done, asked) = with_two(&[OBJECTS, "Device not available"], |r| {
+            disconnect(r, "11:22:33:44:55:66")
+        });
+        assert_eq!(asked.len(), 2);
+        assert!(done.unwrap_err().message().contains("no longer visible"));
+    }
 
     const SHOW: &str = "Controller 00:1A:7D:DA:71:13 (public)\n\tName: catostv\n\tPowered: yes\n\tDiscoverable: no\n";
 

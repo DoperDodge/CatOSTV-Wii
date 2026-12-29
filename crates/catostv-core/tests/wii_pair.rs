@@ -181,6 +181,22 @@ fn wii_pair_finds_pairs_and_connects() {
         connected("joystick-refuses", calls(&once, 1, 1));
         // (That one shows up a round later still.)
         connected("joystick", calls(&[&once[..], &again].concat(), 1, 1));
+        // Every adapter that is on searches, and ends its search.
+        let on_second = |calls: &[&str]| calls.iter().map(|c| format!("{c} on hci1")).collect();
+        let second: Vec<String> = on_second(&SEARCH);
+        let mut both = calls(&[], 1, 1);
+        both.splice(2..2, second);
+        let stop = both.len() - 1;
+        both.insert(stop, "StopDiscovery on hci1".into());
+        connected("second-adapter", both.clone());
+        // One that can't search doesn't keep the other from it.
+        both.retain(|c| c != "StopDiscovery");
+        connected("first-fails", both);
+        let mut only: Vec<String> = calls(&[], 1, 1);
+        for call in only.iter_mut().filter(|c| c.contains("Discovery")) {
+            call.push_str(" on hci1");
+        }
+        connected("first-is-off", only);
         // Out of reach before it could say its name: the next answer counts.
         connected("away", calls(&[&format!("Pair {DEVICE}")], 1, 1));
 
@@ -195,6 +211,7 @@ fn wii_pair_finds_pairs_and_connects() {
         failed("no-service", &["failed service"]);
         failed("no-adapter", &["failed no-adapter"]);
         failed("off", &["failed off"]);
+        failed("not-ready", &["failed off"]);
         failed("refuses", &["found", "failed refused"]);
         failed("never-connects", &["found", "failed no-connection"]);
         // Nobody answers, or only a remote that is being used right now.

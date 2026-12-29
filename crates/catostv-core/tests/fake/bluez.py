@@ -1,5 +1,5 @@
-# A stand-in for BlueZ with one adapter, for testing `wii-pair` without
-# Bluetooth (see ../wii_pair.rs).
+# A stand-in for BlueZ, for testing `wii-pair` without Bluetooth (see
+# ../wii_pair.rs).
 #
 #   bluez.py SCENARIO
 #
@@ -12,7 +12,9 @@ from gi.repository import Gio, GLib
 
 SCENARIO = sys.argv[1]
 ADAPTER = "/org/bluez/hci0"
-REMOTE = ADAPTER + "/dev_00_1F_32_AA_BB_CC"
+# Another one, in the scenarios for it. Only this one hears the remote.
+SECOND = "/org/bluez/hci1" if SCENARIO in ("second-adapter", "first-is-off", "first-fails") else None
+REMOTE = (SECOND or ADAPTER) + "/dev_00_1F_32_AA_BB_CC"
 SPEAKER = ADAPTER + "/dev_11_22_33_44_55_66"
 JOYSTICK = ADAPTER + "/dev_66_55_44_33_22_11"
 XML = """
@@ -101,9 +103,12 @@ def again(path, **properties):
         add(path, **properties)
 
 
-def discovery():
+def discovery(adapter):
     """What the search turns up."""
-    later(50, add, SPEAKER, Name="Speaker", RSSI=-40)
+    if adapter == ADAPTER:
+        later(50, add, SPEAKER, Name="Speaker", RSSI=-40)
+        if SECOND:
+            return
     if SCENARIO == "known":
         # Paired long ago, and now in pairing mode. Once forgotten, only the
         # next search finds it.
@@ -133,20 +138,27 @@ def discovery():
 def on_root(_c, _s, _p, _i, method, _params, inv):
     objects = {}
     if SCENARIO != "no-adapter":
-        objects[ADAPTER] = {"org.bluez.Adapter1": variants({"Powered": SCENARIO != "off"})}
+        on = SCENARIO not in ("off", "first-is-off")
+        objects[ADAPTER] = {"org.bluez.Adapter1": variants({"Powered": on})}
+    if SECOND:
+        objects[SECOND] = {"org.bluez.Adapter1": variants({"Powered": True})}
     for path, properties in devices.items():
         objects[path] = {"org.bluez.Device1": variants(properties)}
     inv.return_value(GLib.Variant("(a{oa{sa{sv}}})", (objects,)))
 
 
-def on_adapter(_c, _s, _p, _i, method, params, inv):
+def on_adapter(_c, _s, path, _i, method, params, inv):
     global searches
     args = params.unpack()
-    say(method, *[a if isinstance(a, str) else sorted(a.items()) for a in args])
+    where = ["on", "hci1"] if path == SECOND else []
+    say(method, *[a if isinstance(a, str) else sorted(a.items()) for a in args], *where)
+    if method == "StartDiscovery" and path == ADAPTER and SCENARIO in ("first-fails", "not-ready"):
+        inv.return_dbus_error("org.bluez.Error.NotReady", "Resource Not Ready")
+        return
     inv.return_value(None)
     if method == "StartDiscovery":
         searches += 1
-        discovery()
+        discovery(path)
     elif method == "RemoveDevice":
         devices.pop(args[0])
         emit(
@@ -196,7 +208,8 @@ if SCENARIO in ("known", "in-use"):
     known = {"Name": "Nintendo RVL-CNT-01", "Paired": True, "Connected": SCENARIO == "in-use"}
     add(REMOTE, **known)
 bus.register_object("/", INFO.lookup_interface("org.freedesktop.DBus.ObjectManager"), on_root, None, None)
-bus.register_object(ADAPTER, INFO.lookup_interface("org.bluez.Adapter1"), on_adapter, None, None)
+for adapter in filter(None, (ADAPTER, SECOND)):
+    bus.register_object(adapter, INFO.lookup_interface("org.bluez.Adapter1"), on_adapter, None, None)
 if SCENARIO != "no-service":
     Gio.bus_own_name_on_connection(
         bus, "org.bluez", Gio.BusNameOwnerFlags.NONE, lambda *_: say("ready"), lambda *_: loop.quit()

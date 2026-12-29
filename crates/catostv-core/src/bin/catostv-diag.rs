@@ -585,6 +585,7 @@ fn wiimote_report() -> i32 {
         status: WiiStatus::read().as_ref(),
         config: &WiiConfig::load(),
         bluetooth: bluetooth::status(&mut r),
+        adapters: bluetooth::adapter_count(),
         known: &bluetooth::known_devices(&mut r),
         driver: wiimote::parts::driver(root),
         lights_rule: root.join(LIGHTS_RULE).exists(),

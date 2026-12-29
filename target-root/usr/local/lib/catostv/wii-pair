@@ -5,8 +5,9 @@
 #
 # Settings → Bluetooth → Wii Remote → Connect runs this while its dialog is
 # open. It searches (Bluetooth Classic only, so every inquiry counts) for at
-# most SECONDS, takes the first Wii Remote that answers, pairs, trusts and
-# connects it, and says how it goes, one line each on stdout:
+# most SECONDS with every adapter that is on, takes the first Wii Remote that
+# answers, pairs, trusts and connects it, and says how it goes, one line each
+# on stdout:
 #
 #   found                 a remote answered; it is being connected
 #   connected ADDRESS     done
@@ -61,12 +62,17 @@ def error_name(e):
     return (Gio.DBusError.get_remote_error(e) or "").removeprefix("org.bluez.Error.")
 
 
+def adapter_of(path):
+    return path.partition("/dev_")[0]
+
+
 class Finder:
     def __init__(self, bus):
         self.bus = bus
         self.loop = GLib.MainLoop()
-        self.adapter = None
-        # What BlueZ says about each device of the adapter.
+        # Those that are on. A USB stick may be there besides a built-in one.
+        self.adapters = []
+        # What BlueZ says about each device of these adapters.
         self.devices = {}
         self.found = None
         # The found one has said its name, and it is a Wii Remote's.
@@ -87,10 +93,9 @@ class Finder:
         adapters = [(p, o[ADAPTER]) for p, o in sorted(objects.items()) if ADAPTER in o]
         if not adapters:
             raise Failed("no-adapter")
-        on = [p for p, a in adapters if a.get("Powered")]
-        if not on:
+        self.adapters = [p for p, a in adapters if a.get("Powered")]
+        if not self.adapters:
             raise Failed("off")
-        self.adapter = on[0]
         for path, o in objects.items():
             if self.ours(path) and DEVICE in o:
                 self.devices[path] = dict(o[DEVICE])
@@ -100,19 +105,24 @@ class Finder:
         self.bus.signal_subscribe(
             BLUEZ, PROPERTIES, "PropertiesChanged", None, DEVICE, Gio.DBusSignalFlags.NONE, self.on_changed
         )
-        try:
-            self.call(
-                self.adapter,
-                ADAPTER,
-                "SetDiscoveryFilter",
-                GLib.Variant("(a{sv})", ({"Transport": GLib.Variant("s", "bredr")},)),
-            )
-            self.call(self.adapter, ADAPTER, "StartDiscovery", timeout=30)
-        except GLib.Error as e:
-            raise Failed("off" if error_name(e) == "NotReady" else "service") from None
+        for adapter in list(self.adapters):
+            try:
+                self.call(
+                    adapter,
+                    ADAPTER,
+                    "SetDiscoveryFilter",
+                    GLib.Variant("(a{sv})", ({"Transport": GLib.Variant("s", "bredr")},)),
+                )
+                self.call(adapter, ADAPTER, "StartDiscovery", timeout=30)
+            except GLib.Error as e:
+                # Another one may do.
+                self.adapters.remove(adapter)
+                reason = "off" if error_name(e) == "NotReady" else "service"
+        if not self.adapters:
+            raise Failed(reason)
 
     def ours(self, path):
-        return path.startswith(self.adapter + "/dev_")
+        return "/dev_" in path and adapter_of(path) in self.adapters
 
     def on_added(self, _bus, _sender, _path, _iface, _signal, params):
         path, interfaces = params.unpack()
@@ -160,7 +170,7 @@ class Finder:
         """Pairing it, if that is under way, ends too."""
         self.devices.pop(path, None)
         try:
-            self.call(self.adapter, ADAPTER, "RemoveDevice", GLib.Variant("(o)", (path,)))
+            self.call(adapter_of(path), ADAPTER, "RemoveDevice", GLib.Variant("(o)", (path,)))
         except GLib.Error:
             pass
 
@@ -184,11 +194,12 @@ class Finder:
             raise Failed("not-found")
 
     def search_again(self):
-        for method in ("StopDiscovery", "StartDiscovery"):
-            try:
-                self.call(self.adapter, ADAPTER, method)
-            except GLib.Error:
-                pass
+        for adapter in self.adapters:
+            for method in ("StopDiscovery", "StartDiscovery"):
+                try:
+                    self.call(adapter, ADAPTER, method)
+                except GLib.Error:
+                    pass
         return True
 
     def check_name(self):
@@ -259,10 +270,11 @@ class Finder:
         return False
 
     def connect(self):
-        try:
-            self.call(self.adapter, ADAPTER, "StopDiscovery")
-        except GLib.Error:
-            pass
+        for adapter in self.adapters:
+            try:
+                self.call(adapter, ADAPTER, "StopDiscovery")
+            except GLib.Error:
+                pass
         # Pairing leaves the link up; this is what starts it as a remote.
         for tries_left in reversed(range(CONNECT_TRIES)):
             try:

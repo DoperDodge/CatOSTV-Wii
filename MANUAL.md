@@ -228,8 +228,9 @@ to twelve of your own:
 | **Hands off** | Games that read the remote themselves, such as Dolphin |
 
 **Profiles for single apps** gives an app its own, for example *Game controller*
-for one game. The Home button always leads back to CatosTV. If a profile leaves
-it to the game, hold it for a moment.
+for one game. A button with the job *Next button profile* goes through the profiles
+from the sofa, and keeps that job in each of them. The Home button always leads back
+to CatosTV. If a profile leaves it to the game, hold it for a moment.
 
 ### The hand in apps
 

@@ -281,8 +281,11 @@ impl Seat {
 
 #[cfg(test)]
 mod tests {
+    use super::super::action::Action;
+    use super::super::bindings::Trigger;
     use super::super::button::Button;
     use super::super::device::Node;
+    use super::super::engine::WAY_HOME_SECS;
     use super::super::profile::Builtin;
     use super::super::sim::{Remote as Sim, Room};
     use super::*;
@@ -338,6 +341,18 @@ mod tests {
             self.now += 0.05;
             let now = self.now;
             self.seat.with(id, now, |e| e.button(b, down, now))
+        }
+
+        /// Only time passes.
+        fn wait(&mut self, secs: f64) -> Outs {
+            let end = self.now + secs;
+            let mut outs = Vec::new();
+            while let Some(t) = self.seat.next_deadline().filter(|t| *t <= end) {
+                self.now = t.max(self.now + 0.001);
+                outs.extend(self.seat.tick(self.now));
+            }
+            self.now = self.now.max(end);
+            outs
         }
     }
 
@@ -664,5 +679,174 @@ mod tests {
                 Out::Shell(crate::ipc::ShellCommand::WiiButton(Button::A, true))
             )]
         );
+    }
+
+    /// Evenings with two remotes, three apps with profiles of their own, and
+    /// a button that goes through the profiles.
+    #[test]
+    fn whatever_two_remotes_do() {
+        const D_PAD: [Button; 4] = [Button::Up, Button::Down, Button::Left, Button::Right];
+        const REST: [Button; 7] = [
+            Button::Home,
+            Button::B,
+            Button::One,
+            Button::Minus,
+            Button::A,
+            Button::Two,
+            Button::Plus,
+        ];
+        for evening in 1..=400u32 {
+            let mut seed = evening.wrapping_mul(2_654_435_769);
+            let mut any = move |n: usize| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as usize % n
+            };
+            let mut c = Config::default();
+            for (app, b) in [
+                ("firefox", Builtin::Pointer),
+                ("moonlight", Builtin::Game),
+                ("retroarch", Builtin::HandsOff),
+            ] {
+                c.apps.insert(app.into(), b.id().into());
+            }
+            let b = REST[any(4)];
+            let next = match any(4) {
+                0 | 1 => Trigger::press(&[b]),
+                2 => Trigger::hold(&[b]),
+                _ => Trigger::press(&[b, D_PAD[any(4)]]),
+            };
+            c.profile = Builtin::ALL[any(4)].id().into();
+            let first = c.profile.clone();
+            (c.get_mut(&first).unwrap()).assign(next, Action::NextProfile, true);
+
+            let mut rig = Rig::new(Screen::default());
+            rig.seat = Seat::new(c, Screen::default());
+            let mut sims = [Sim::default(), Sim::default()];
+            sims.iter_mut().for_each(|s| s.yaw = 1.2);
+            let mut held: [Vec<Button>; 2] = Default::default();
+            let (mut all, mut at) = (Vec::new(), None);
+            let mut story = vec![format!("{first}, {} = next", next.encode())];
+            for _ in 0..any(40) + 5 {
+                let (r, now) = (any(2), rig.now);
+                let id = r as Id + 1;
+                let here = rig.seat.engine(id).is_some();
+                let mut opened = false;
+                let outs = match any(16) {
+                    0 | 1 => {
+                        let screen = match any(7) {
+                            0 | 1 => Screen::default(),
+                            2 => in_app("vlc", any(2) == 0),
+                            3 => in_app("firefox", false),
+                            4 => in_app("moonlight", false),
+                            5 => in_app("retroarch", false),
+                            _ => android(),
+                        };
+                        story.push(format!("{:?} {:?}", screen.front, screen.app));
+                        opened = screen.front != Front::Shell;
+                        rig.seat.screen(screen, now)
+                    }
+                    2 => {
+                        rig.room.off = !rig.room.off;
+                        story.push(format!("bar {}", !rig.room.off));
+                        Vec::new()
+                    }
+                    3 => {
+                        story.push("time".into());
+                        rig.wait([0.2, 2.0, 70.0][any(3)])
+                    }
+                    4 => {
+                        story.push("back to the default".into());
+                        rig.seat.unpick(now)
+                    }
+                    _ if !here => {
+                        let id = rig.seat.connect(now).unwrap();
+                        story.push(format!("{id} is there"));
+                        held[id as usize - 1].clear();
+                        Vec::new()
+                    }
+                    5 => {
+                        story.push(format!("{id} is gone"));
+                        rig.seat.disconnect(id, now)
+                    }
+                    6 => {
+                        story.push(format!("{id} is silent"));
+                        rig.seat.with(id, now, |e| e.fell_silent(now))
+                    }
+                    7 | 8 => {
+                        if any(3) == 0 {
+                            sims[r].yaw = 1.2;
+                        } else {
+                            let at = |n: usize| n as f64 / 10.0;
+                            sims[r].aim_at(&rig.room, at(any(11)), at(any(11)));
+                        }
+                        story.push(format!("{id} is moved"));
+                        let [a, b] = &sims;
+                        rig.run(&[(1, a), (2, b)], [0.05, 0.3][any(2)])
+                    }
+                    n => {
+                        let b = match n {
+                            9..=11 => D_PAD[any(4)],
+                            _ => REST[any(7)],
+                        };
+                        let down = !held[r].contains(&b);
+                        story.push(format!("{id} {b:?} {down}"));
+                        match down {
+                            true => held[r].push(b),
+                            false => held[r].retain(|h| *h != b),
+                        }
+                        rig.button(id, b, down)
+                    }
+                };
+                at = pointer(&outs, at);
+                all.extend(outs);
+                let hand = |id| rig.seat.engine(id).is_some_and(|e| e.hand().is_some());
+                assert!(
+                    !opened || at.is_none() || hand(1) || hand(2),
+                    "the pointer lies on the picture: {story:?}"
+                );
+            }
+
+            // Everything is let go of.
+            for (id, buttons) in [1, 2].into_iter().zip(held) {
+                for b in buttons {
+                    all.extend(rig.button(id, b, false));
+                }
+            }
+            all.extend(rig.wait(1.0));
+            let mut down = std::collections::BTreeMap::new();
+            for (id, o) in &all {
+                match o {
+                    Out::Key { code, down: d } => down.insert(format!("key {code}"), *d),
+                    Out::Mouse { button, down: d } => down.insert(format!("{button:?}"), *d),
+                    Out::Pad { button, down: d } => down.insert(format!("{id} {button:?}"), *d),
+                    Out::PadAxis { axis, value } => {
+                        down.insert(format!("{id} {axis:?}"), *value != 0.0)
+                    }
+                    _ => None,
+                };
+            }
+            down.retain(|_, d| *d);
+            assert!(down.is_empty(), "{down:?} stays down: {story:?}");
+            let holds = |id| rig.seat.engine(id).is_some_and(|e| e.holds());
+            assert!(!holds(1) && !holds(2), "{story:?}");
+
+            // Home leads home, pressed or held, with each remote.
+            if rig.seat.current_screen().front == Front::Shell {
+                continue;
+            }
+            for id in rig.seat.ids() {
+                let mut outs = Vec::new();
+                for secs in [0.1, WAY_HOME_SECS + 0.5] {
+                    outs.extend(rig.button(id, Button::Home, true));
+                    outs.extend(rig.wait(secs));
+                    outs.extend(rig.button(id, Button::Home, false));
+                    outs.extend(rig.wait(1.0));
+                }
+                assert!(
+                    outs.iter().any(|(_, o)| *o == Out::Home),
+                    "no way home with {id}: {story:?}"
+                );
+            }
+        }
     }
 }

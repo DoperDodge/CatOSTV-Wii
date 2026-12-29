@@ -622,6 +622,10 @@ impl Engine {
         if down == self.buttons.contains(b) {
             return out;
         }
+        // What was due before comes first. It may be the next profile, where
+        // this button does something else.
+        let due = self.matcher.tick(now);
+        self.edges(due, now, &mut out);
         if down {
             self.buttons.insert(b);
         } else {
@@ -670,9 +674,8 @@ impl Engine {
             out.push(Out::Rumble(40));
             return out;
         }
-        for edge in self.matcher.on_button(b, down, now) {
-            self.edge(edge, now, &mut out);
-        }
+        let edges = self.matcher.on_button(b, down, now);
+        self.edges(edges, now, &mut out);
         self.look_for_bar(now);
         out
     }
@@ -688,10 +691,18 @@ impl Engine {
         out
     }
 
-    fn edge(&mut self, edge: Edge, now: f64, out: &mut Vec<Out>) {
-        match edge {
-            Edge::Down(a) => self.press(a, now, out),
-            Edge::Up(a) => self.let_go(&a, now, out),
+    fn edges(&mut self, edges: Vec<Edge>, now: f64, out: &mut Vec<Out>) {
+        for edge in edges {
+            match edge {
+                Edge::Down(Action::NextProfile) => {
+                    self.press(Action::NextProfile, now, out);
+                    // The new profile doesn't know what else goes down with
+                    // it, and would never let go of that.
+                    return;
+                }
+                Edge::Down(a) => self.press(a, now, out),
+                Edge::Up(a) => self.let_go(&a, now, out),
+            }
         }
     }
 
@@ -1394,9 +1405,8 @@ impl Engine {
     /// Time passes: long presses, repeats, the hand on its way.
     pub fn tick(&mut self, now: f64) -> Vec<Out> {
         let mut out = Vec::new();
-        for edge in self.matcher.tick(now) {
-            self.edge(edge, now, &mut out);
-        }
+        let due = self.matcher.tick(now);
+        self.edges(due, now, &mut out);
         if let Some(t) = self.home_since
             && now - t >= WAY_HOME_SECS
         {
@@ -2868,6 +2878,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_button_pressed_as_the_profile_changes_is_let_go_of() {
+        // The button waits, since two of them together do something else, and
+        // the program is a little late.
+        let mut c = next_profile_on("standard", &[Button::One]);
+        let p = c.get_mut("standard").unwrap();
+        p.assign(
+            Trigger::press(&[Button::One, Button::Two]),
+            Action::Mute,
+            true,
+        );
+        let mut rig = Rig::new(c, in_app("vlc", false));
+        rig.down(Button::One);
+        rig.now += 0.5;
+        rig.down(Button::Up);
+        assert_eq!(rig.e.profile().id, "tv");
+        rig.wait(1.0);
+        rig.up(Button::Up);
+        rig.up(Button::One);
+        let did = rig.did();
+        assert!(did.ends_with(&key(KEY_UP)), "{did:?}");
+        // It does what it does in the new profile.
+        let mut c = next_profile_on("tv", &[Button::One]);
+        let p = c.get_mut("pointer").unwrap();
+        p.assign(Trigger::press(&[Button::Up]), Action::VolumeUp, true);
+        let mut rig = Rig::new(c, in_app("vlc", false));
+        rig.down(Button::One);
+        rig.now += 0.5;
+        rig.tap(Button::Up);
+        assert_eq!(rig.e.profile().id, "pointer");
+        let did = rig.did();
+        assert!(!did.contains(&key(KEY_UP)[0]), "{did:?}");
+
+        // Two long presses are due together.
+        let mut c = Config::default();
+        let p = c.get_mut("standard").unwrap();
+        p.assign(Trigger::hold(&[Button::One]), Action::NextProfile, true);
+        p.assign(Trigger::hold(&[Button::Two]), Action::Up, true);
+        let mut rig = Rig::new(c, in_app("vlc", false));
+        rig.down(Button::One);
+        rig.down(Button::Two);
+        rig.wait(1.0);
+        assert_eq!(rig.e.profile().id, "tv");
+        rig.up(Button::One);
+        rig.up(Button::Two);
+        assert_eq!(still_down(&rig.did()), Vec::<String>::new());
+        assert!(!rig.e.holds());
     }
 
     #[test]

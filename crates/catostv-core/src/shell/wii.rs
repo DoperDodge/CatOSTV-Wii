@@ -269,6 +269,16 @@ fn main_remote(sys: &SystemSnapshot) -> Option<&Remote> {
     sys.wii.status.as_ref()?.main()
 }
 
+/// The profile the remote has here: the default, or the one that "next
+/// profile" led to.
+fn in_use(sys: &SystemSnapshot) -> &Profile {
+    let config = &sys.wii.config;
+    main_remote(sys)
+        .filter(|r| r.switched)
+        .and_then(|r| config.get(&r.profile))
+        .unwrap_or_else(|| config.active())
+}
+
 // ------------------------------------------------------------------ pages
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,6 +331,8 @@ pub enum WiiRow {
     Use,
     /// Index into [`controls`].
     Control(usize),
+    /// This profile leaves everything to the app.
+    HandsOff,
     Hand,
     Stick,
     Sideways,
@@ -338,7 +350,7 @@ impl WiiRow {
         Some(match self {
             Self::Open | Self::Remote(_) | Self::Profile(_) | Self::Use => "remote",
             Self::Pair => "plus",
-            Self::Problem | Self::Help => "info",
+            Self::Problem | Self::Help | Self::HandsOff => "info",
             Self::Infrared | Self::Bar => "sensor-bar",
             Self::Test => "check",
             Self::Pointer | Self::Enabled | Self::Look | Self::Hand | Self::Feedback => "pointer",
@@ -368,7 +380,7 @@ pub(super) fn rows(page: &WiiPage, ctx: &ShellContext, tr: Tr) -> Vec<Row> {
     match page {
         WiiPage::Main => main_rows(ctx, tr),
         WiiPage::Pointer => pointer_rows(ctx, tr),
-        WiiPage::Buttons => buttons_rows(config, tr),
+        WiiPage::Buttons => buttons_rows(ctx.sys, tr),
         WiiPage::Profile(id) => config
             .get(id)
             .map(|p| profile_rows(p, config, ctx, tr))
@@ -463,7 +475,7 @@ fn main_rows(ctx: &ShellContext, tr: Tr) -> Vec<Row> {
         WiiRow::Buttons,
         "Buttons",
         "",
-        profile_text(config.active(), tr),
+        profile_text(in_use(sys), tr),
         RowKind::Action,
     ));
     v.push(line(
@@ -578,7 +590,9 @@ fn pointer_rows(ctx: &ShellContext, tr: Tr) -> Vec<Row> {
     v
 }
 
-fn buttons_rows(config: &Config, tr: Tr) -> Vec<Row> {
+fn buttons_rows(sys: &SystemSnapshot, tr: Tr) -> Vec<Row> {
+    let config = &sys.wii.config;
+    let now = in_use(sys);
     let mut v = vec![
         row(
             RowId::Wii(WiiRow::Assign),
@@ -586,17 +600,20 @@ fn buttons_rows(config: &Config, tr: Tr) -> Vec<Row> {
             "",
             "",
             RowKind::Primary,
-        ),
+        )
+        .disabled_if(now.base == Builtin::HandsOff),
         heading(0, tr("Profiles")),
     ];
-    let active = &config.active().id;
+    let default = &config.active().id;
     v.extend(config.profiles.iter().enumerate().map(|(i, p)| {
         let about = match p.builtin() {
             Some(b) => tr(b.blurb()),
             None => tr("Your own"),
         };
-        let value = if p.id == *active {
+        let value = if p.id == now.id {
             tr("In use")
+        } else if p.id == *default {
+            tr("Default")
         } else {
             String::new()
         };
@@ -625,19 +642,58 @@ fn profile_rows(p: &Profile, config: &Config, ctx: &ShellContext, tr: Tr) -> Vec
     let line =
         |id, title: &str, value: String, kind| row(RowId::Wii(id), &tr(title), "", value, kind);
     let action = |id, title: &str| line(id, title, String::new(), RowKind::Action);
-    let mut v = vec![
-        if config.active().id == p.id {
-            line(WiiRow::Use, "Used everywhere", tr("In use"), RowKind::Info)
+    let mut v = vec![if config.active().id == p.id {
+        let state = if in_use(ctx.sys).id == p.id {
+            "In use"
         } else {
-            line(
-                WiiRow::Use,
-                "Use this profile",
-                String::new(),
-                RowKind::Primary,
-            )
-        },
-        action(WiiRow::Assign, "Set up a button"),
-    ];
+            "Default"
+        };
+        line(WiiRow::Use, "Used everywhere", tr(state), RowKind::Info)
+    } else {
+        line(
+            WiiRow::Use,
+            "Use this profile",
+            String::new(),
+            RowKind::Primary,
+        )
+    }];
+    let own = p.builtin().is_none();
+    let hands_off = p.base == Builtin::HandsOff;
+    if hands_off {
+        v.push(row(
+            RowId::Wii(WiiRow::HandsOff),
+            &tr("Buttons and hand"),
+            &tr("Holding Home still opens Home"),
+            tr("Left to the app"),
+            RowKind::Info,
+        ));
+    } else {
+        v.push(action(WiiRow::Assign, "Set up a button"));
+        v.extend(control_rows(p, ctx, tr));
+    }
+    if hands_off && !own && !p.is_changed() {
+        return v;
+    }
+    v.push(heading(4, tr("Profile")));
+    if own {
+        v.push(action(WiiRow::Rename, "Rename"));
+    }
+    if !hands_off {
+        v.push(action(WiiRow::Duplicate, "Duplicate"));
+    }
+    v.push(action(WiiRow::Reset, "Reset").disabled_if(!p.is_changed()));
+    if own {
+        v.push(action(WiiRow::Delete, "Delete"));
+    }
+    v
+}
+
+/// What the controls of a profile do, and how it uses the hand and the
+/// stick.
+fn control_rows(p: &Profile, ctx: &ShellContext, tr: Tr) -> Vec<Row> {
+    let line =
+        |id, title: &str, value: String, kind| row(RowId::Wii(id), &tr(title), "", value, kind);
+    let mut v = Vec::new();
     let list = controls(p);
     for (n, part, title) in [
         (1, Part::Remote, "Buttons"),
@@ -666,7 +722,7 @@ fn profile_rows(p: &Profile, config: &Config, ctx: &ShellContext, tr: Tr) -> Vec
     v.push(heading(3, tr("Hand and stick")));
     v.push(line(
         WiiRow::Hand,
-        "Hand in apps",
+        "Hand pointer",
         tr(p.hand.label()),
         RowKind::Choice,
     ));
@@ -682,16 +738,6 @@ fn profile_rows(p: &Profile, config: &Config, ctx: &ShellContext, tr: Tr) -> Vec
         tr(on_off(Some(p.sideways))),
         RowKind::Toggle(Some(p.sideways)),
     ));
-    v.push(heading(4, tr("Profile")));
-    let own = p.builtin().is_none();
-    if own {
-        v.push(action(WiiRow::Rename, "Rename"));
-    }
-    v.push(action(WiiRow::Duplicate, "Duplicate"));
-    v.push(action(WiiRow::Reset, "Reset").disabled_if(!p.is_changed()));
-    if own {
-        v.push(action(WiiRow::Delete, "Delete"));
-    }
     v
 }
 
@@ -1230,7 +1276,7 @@ impl Shell {
         let config = &ctx.sys.wii.config;
         let here = match self.wii_page() {
             Some(WiiPage::Profile(id)) => id.clone(),
-            _ => config.active().id.clone(),
+            _ => in_use(ctx.sys).id.clone(),
         };
         let dialog = match id {
             WiiRow::Open => {
@@ -1348,6 +1394,8 @@ impl Shell {
             | WiiRow::Hand
             | WiiRow::Stick
             | WiiRow::App(_)
+            // Nothing to press.
+            | WiiRow::HandsOff
             | WiiRow::Heading(_) => return vec![],
         };
         self.overlays.push(Overlay::Wii(dialog));

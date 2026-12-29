@@ -328,6 +328,15 @@ fn scenes(mut show: impl FnMut(&str, World)) {
     let mut w = profile(0);
     w.shell.settings_row = w.at(WiiRow::Duplicate);
     show("page-profile-end", w);
+    // The remote was switched to another one.
+    let switched = || {
+        let mut w = World::connected();
+        w.remote().profile = "pointer".into();
+        w.remote().switched = true;
+        w.open().ok_on(WiiRow::Buttons)
+    };
+    show("page-buttons-switched", switched());
+    show("page-profile-default", switched().ok_on(WiiRow::Profile(0)));
     show(
         "page-apps",
         World::connected()

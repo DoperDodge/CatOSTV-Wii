@@ -1090,6 +1090,90 @@ fn profiles_are_used_copied_renamed_and_deleted() {
 }
 
 #[test]
+fn hands_off_has_nothing_to_set_up() {
+    let mut f = connected();
+    // Buttons it was given by hand do nothing: they are not shown.
+    let p = f.sys.wii.config.get_mut("hands-off").unwrap();
+    p.assign(Trigger::press(&[Button::Home]), WiiAction::Home, true);
+    let mut s = open(&mut f);
+    ok_on(&mut s, &mut f, WiiRow::Buttons);
+    assert!(!row(&s, &f, WiiRow::Assign).disabled);
+    ok_on(&mut s, &mut f, WiiRow::Profile(4));
+    assert_eq!(s.wii_page(), Some(&WiiPage::Profile("hands-off".into())));
+    for id in [
+        WiiRow::Assign,
+        WiiRow::Control(0),
+        WiiRow::Hand,
+        WiiRow::Stick,
+        WiiRow::Sideways,
+        // A copy would do as little, whatever is set up in it.
+        WiiRow::Duplicate,
+    ] {
+        assert!(!has(&s, &f, id), "{id:?}");
+    }
+    let about = row(&s, &f, WiiRow::HandsOff);
+    assert_eq!(about.kind, RowKind::Info);
+    assert!(ok_on(&mut s, &mut f, WiiRow::HandsOff).is_empty());
+    assert!(s.overlay().is_none());
+    // It can be put right, and used.
+    assert!(!row(&s, &f, WiiRow::Reset).disabled);
+    ok_on(&mut s, &mut f, WiiRow::Reset);
+    choose(&mut s, &mut f, WiiChoice::Reset);
+    assert!(!f.sys.wii.config.get("hands-off").unwrap().is_changed());
+    assert!(!has(&s, &f, WiiRow::Reset));
+    ok_on(&mut s, &mut f, WiiRow::Use);
+    assert_eq!(f.sys.wii.config.active().id, "hands-off");
+    go(&mut s, &mut f, &[Back]);
+    assert!(row(&s, &f, WiiRow::Assign).disabled);
+    ok_on(&mut s, &mut f, WiiRow::Assign);
+    assert!(s.overlay().is_none());
+}
+
+#[test]
+fn the_profile_the_remote_switched_to_is_the_one_in_use() {
+    let mut f = connected();
+    let mut s = open(&mut f);
+    let used = |s: &Shell, f: &Fixture| -> Vec<(usize, String)> {
+        (0..5)
+            .map(|i| (i, row(s, f, WiiRow::Profile(i)).value))
+            .filter(|(_, v)| !v.is_empty())
+            .collect()
+    };
+    // In another place it uses another one: not switched, set up so.
+    status(&mut f).remotes[0].profile = "tv".into();
+    assert_eq!(row(&s, &f, WiiRow::Buttons).value, "CatosTV");
+    // "Next button profile" was pressed.
+    status(&mut f).remotes[0].switched = true;
+    assert_eq!(row(&s, &f, WiiRow::Buttons).value, "TV navigation");
+    ok_on(&mut s, &mut f, WiiRow::Buttons);
+    assert_eq!(
+        used(&s, &f),
+        [(0, "Default".to_string()), (1, "In use".to_string())]
+    );
+    // The button is set up in the profile that is in use.
+    ok_on(&mut s, &mut f, WiiRow::Assign);
+    let WiiDialog::Groups { change, .. } = dialog(&s) else {
+        panic!()
+    };
+    assert_eq!(change.profile, "tv");
+    s.handle(Back, &f.ctx());
+    ok_on(&mut s, &mut f, WiiRow::Profile(0));
+    let first = row(&s, &f, WiiRow::Use);
+    assert_eq!((first.kind, &*first.value), (RowKind::Info, "Default"));
+    go(&mut s, &mut f, &[Back]);
+    ok_on(&mut s, &mut f, WiiRow::Profile(1));
+    assert_eq!(row(&s, &f, WiiRow::Use).kind, RowKind::Primary);
+    go(&mut s, &mut f, &[Back]);
+    // All the way round, or gone: the default is in use.
+    status(&mut f).remotes[0].profile = "standard".into();
+    assert_eq!(used(&s, &f), [(0, "In use".to_string())]);
+    status(&mut f).remotes[0].profile = "user-9".into();
+    assert_eq!(used(&s, &f), [(0, "In use".to_string())]);
+    status(&mut f).remotes.clear();
+    assert_eq!(used(&s, &f), [(0, "In use".to_string())]);
+}
+
+#[test]
 fn an_app_can_have_its_own_profile() {
     let mut f = connected();
     let mut s = open(&mut f);

@@ -641,6 +641,7 @@ impl Engine {
         self.moved_at = now;
         if self.capture != Capture::Off {
             out.push(Out::Shell(ShellCommand::WiiButton(b, down)));
+            self.show_look(&mut out);
             return out;
         }
         if self.hands_off() {
@@ -1649,11 +1650,17 @@ mod tests {
             for _ in 0..(secs / DT).round() as usize {
                 self.now += DT;
                 self.outs.extend(self.e.accel(self.r.accel(), self.now));
+                let before = *self.e.tracker().camera();
                 for (i, (x, y)) in self.r.dots(&self.room).into_iter().enumerate() {
                     self.e.camera_axis(0x10 + 2 * i as u16, x);
                     self.e.camera_axis(0x11 + 2 * i as u16, y);
                 }
-                self.outs.extend(self.e.camera_frame(self.now));
+                // The kernel only tells what has changed.
+                if *self.e.tracker().camera() != before {
+                    self.outs.extend(self.e.camera_frame(self.now));
+                } else if self.e.next_deadline().is_some_and(|t| t <= self.now) {
+                    self.outs.extend(self.e.tick(self.now));
+                }
             }
         }
 
@@ -1924,6 +1931,44 @@ mod tests {
         assert!(rig.e.hand().is_some());
         rig.wait(REST_SECS + 1.0);
         assert!(!rig.e.camera_wanted(rig.now));
+    }
+
+    /// Lying there it still sees the bar, never quite still.
+    #[test]
+    fn a_remote_on_the_table_is_not_in_use() {
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.r.flicker = 40;
+        rig.r.roll = 0.2;
+        rig.point(0.8, 0.2);
+        assert!(rig.e.hand().is_some());
+        rig.run(30.0);
+        assert!(rig.e.hand().is_none(), "it leaves the screen");
+        rig.all();
+        rig.run(REST_SECS);
+        assert_eq!(rig.all(), vec![], "and stays away");
+        assert!(!rig.e.camera_wanted(rig.now));
+        let off = rig.e.switch_off_at().expect("a time");
+        assert!(off < rig.now + 900.0 - REST_SECS, "{off} {}", rig.now);
+
+        // In an app it stays where it is, but quietly: a player on a website
+        // only takes its buttons away when nothing moves.
+        let mut rig = Rig::new(Config::default(), in_app("firefox", true));
+        rig.r.flicker = 40;
+        rig.r.roll = 0.2;
+        rig.point(0.8, 0.2);
+        rig.run(20.0);
+        let at = rig.e.hand().expect("a hand");
+        rig.all();
+        rig.run(60.0);
+        assert_eq!(rig.all(), vec![]);
+        assert_eq!(rig.e.hand().map(|h| (h.x, h.y)), Some((at.x, at.y)));
+        rig.run(REST_SECS);
+        assert!(!rig.e.camera_wanted(rig.now));
+        // Taken up again.
+        rig.point(0.5, 0.5);
+        let p = rig.e.hand().expect("a hand");
+        assert!((p.x - 0.5).hypot(p.y - 0.5) < 0.02, "{p:?}");
+        assert!(rig.e.camera_wanted(rig.now));
     }
 
     #[test]
@@ -2519,7 +2564,7 @@ mod tests {
         rig.point(0.5, 0.5);
         assert_eq!(rig.e.hand().unwrap().x, from);
         rig.show(in_shell());
-        rig.run(0.5);
+        rig.point(0.49, 0.5);
         let from = rig.e.hand().unwrap().x;
         rig.point(0.7, 0.5);
         assert!(rig.e.hand().unwrap().x > from + 0.1);

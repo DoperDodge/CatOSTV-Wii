@@ -60,6 +60,10 @@ pub struct Remote {
     pub roll: f64,
     /// Every dot is off by up to this many pixels.
     pub noise: i32,
+    /// Every dot sits between two pixels and is seen in one of them and then
+    /// in the other, for so many reports on average (0: never).
+    pub flicker: u32,
+    flips: std::cell::Cell<u32>,
     /// MotionPlus at rest: yaw, roll, pitch in degrees a second.
     pub gyro_zero: V,
     seed: std::cell::Cell<u32>,
@@ -73,6 +77,8 @@ impl Default for Remote {
             pitch: 0.0,
             roll: 0.0,
             noise: 0,
+            flicker: 0,
+            flips: std::cell::Cell::new(0),
             gyro_zero: [0.0; 3],
             seed: std::cell::Cell::new(42),
         }
@@ -113,14 +119,24 @@ impl Remote {
         }
         // 42 degrees across 1024 pixels.
         let focal = 512.0 / 21f64.to_radians().tan();
-        let shake = || {
-            let s = self.seed.get().wrapping_mul(1_664_525).wrapping_add(7);
-            self.seed.set(s);
-            (s >> 16) as i32 % (2 * self.noise + 1) - self.noise
-        };
+        let shake = || self.dice() as i32 % (2 * self.noise + 1) - self.noise;
         let x = (511.5 + dot(d, right) / depth * focal).round() as i32 + shake();
         let y = (383.5 + dot(d, up) / depth * focal).round() as i32 + shake();
         ((0..1024).contains(&x) && (0..768).contains(&y)).then_some((x, y))
+    }
+
+    fn dice(&self) -> u32 {
+        let s = self.seed.get().wrapping_mul(1_664_525).wrapping_add(7);
+        self.seed.set(s);
+        s >> 16
+    }
+
+    /// This coordinate's share of the flicker.
+    fn flip(&self, which: usize) -> i32 {
+        if self.flicker > 0 && self.dice().is_multiple_of(self.flicker) {
+            self.flips.set(self.flips.get() ^ 1 << which);
+        }
+        (self.flips.get() >> which & 1) as i32
     }
 
     /// The camera's four dots; 1023/1023 for none.
@@ -133,7 +149,11 @@ impl Remote {
             .map(|(_, l)| l)
             .chain(room.others.iter().copied())
             .filter_map(|l| self.see(l));
-        std::array::from_fn(|_| seen.next().unwrap_or((1023, 1023)))
+        std::array::from_fn(|i| {
+            seen.next().map_or((1023, 1023), |(x, y)| {
+                (x + self.flip(2 * i), y + self.flip(2 * i + 1))
+            })
+        })
     }
 
     /// At rest the accelerometer feels the floor pushing up: +x is left,

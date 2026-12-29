@@ -321,17 +321,23 @@ mod tests {
                 self.now += 0.01;
                 for (id, sim) in remotes {
                     let dots = sim.dots(&self.room);
-                    outs.extend(self.seat.with(*id, self.now, |e| {
-                        let mut o = e.accel(sim.accel(), 0.0);
+                    let now = self.now;
+                    outs.extend(self.seat.with(*id, now, |e| {
+                        e.accel(sim.accel(), 0.0);
+                        let before = *e.tracker().camera();
                         for (i, (x, y)) in dots.into_iter().enumerate() {
                             e.camera_axis(0x10 + 2 * i as u16, x);
                             e.camera_axis(0x11 + 2 * i as u16, y);
                         }
-                        o.clear();
-                        o
+                        // The kernel only tells what has changed.
+                        if *e.tracker().camera() != before {
+                            return e.camera_frame(now);
+                        }
+                        match e.next_deadline() {
+                            Some(t) if t <= now => e.tick(now),
+                            _ => Vec::new(),
+                        }
                     }));
-                    let now = self.now;
-                    outs.extend(self.seat.with(*id, now, |e| e.camera_frame(now)));
                 }
             }
             outs

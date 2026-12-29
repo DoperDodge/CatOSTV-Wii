@@ -172,6 +172,17 @@ switches it off. With one bar of four left, a note says so once per connection.
    hand's movements this lagged 10 to 20 ms where a One-Euro filter of the same
    steadiness lagged 20 to 50 ms. Pressing a button holds the hand still for a
    moment, so that a click lands where the hand was.
+5. **At rest.** The picture is never quite still, not even with the remote on the
+   table: a dot goes to and fro between neighbouring pixels. When the lights have on
+   average stayed within three pixels for three seconds, that is no movement any
+   more, until one of them leaves that place. Otherwise the hand would never leave
+   the home screen, the camera and the remote would never go to sleep, and a
+   website's player would keep its buttons on the picture. In simulated rooms every
+   remote on a table came to rest, and none in a calm hand. (How much a real camera
+   flickers is not known; the simulated ones did by up to two pixels.)
+
+The kernel only reports what has changed. No report means the same picture again, so
+the hand still arrives where the remote points when nothing more comes.
 
 The result goes to the compositor as an absolute position on the chosen display
 through `zwlr_virtual_pointer_v1` (`wlpointer.rs`). A uinput mouse moves by steps and

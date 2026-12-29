@@ -188,6 +188,12 @@ can move the hand, and *Point without a sensor bar* moves it by turning the remo
 (MotionPlus) or tilting it (accelerometer). That is off at first and called less
 exact, because motion drifts and can't know where the screen is.
 
+In mouse mode the D-pad then moves the pointer and B ends it, as with every remote.
+With a bar in view, both belong to the app. A bar can go off, so it counts only if it
+was seen within the last minute and the D-pad was not used since. That is decided when
+the app comes to the front, and once more when the bar comes into view, so that the
+arrows don't change their meaning in the middle of an app.
+
 **The settings page** says "IR signal detected" or "No IR signal detected", never
 "sensor bar connected": the bar is nothing but two lights.
 

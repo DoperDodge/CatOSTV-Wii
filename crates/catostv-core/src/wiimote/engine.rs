@@ -38,6 +38,8 @@ const ASIDE: f64 = 0.06;
 /// After this long without use the camera is switched off (it costs the
 /// batteries as much as everything else together).
 pub const REST_SECS: f64 = 300.0;
+/// A sensor bar that was out of view for this long may be switched off.
+const BAR_SECS: f64 = 60.0;
 /// A stick pushed this far is a direction, until it is back below the
 /// second value.
 const STICK_ON: f64 = 0.55;
@@ -267,6 +269,10 @@ pub struct Engine {
     tracker: Tracker,
     /// The bar was in view since the remote connected.
     bar_known: bool,
+    /// When a sensor bar was in view last, and whether the remote counts as
+    /// pointing at one (see `look_for_bar`).
+    bar_at: f64,
+    aims: bool,
     /// This remote moves the hand (another one may be connected).
     owner: bool,
     /// "Hand pointer on / off" on CatosTV's screens.
@@ -309,6 +315,8 @@ impl Engine {
             scroll_rest: 0.0,
             tracker,
             bar_known: false,
+            bar_at: f64::NEG_INFINITY,
+            aims: false,
             owner: true,
             hand_off: false,
             steer: Motion::default(),
@@ -356,6 +364,7 @@ impl Engine {
         if self.screen == *screen {
             return Vec::new();
         }
+        self.look_for_bar(now);
         let mut out = Vec::new();
         if self.screen.aspect != screen.aspect {
             self.tracker.configure(&self.config.pointer, screen.aspect);
@@ -422,7 +431,10 @@ impl Engine {
     /// A part of the remote is gone (unplugged, or switched off).
     pub fn part_gone(&mut self, node: Node, now: f64) {
         match node {
-            Node::Ir => self.tracker.camera_gone(now),
+            Node::Ir => {
+                self.look_for_bar(now);
+                self.tracker.camera_gone(now);
+            }
             Node::MotionPlus => self.tracker.gyro_gone(),
             _ => {}
         }
@@ -633,6 +645,7 @@ impl Engine {
         for edge in self.matcher.on_button(b, down, now) {
             self.edge(edge, now, &mut out);
         }
+        self.look_for_bar(now);
         out
     }
 
@@ -1124,9 +1137,25 @@ impl Engine {
 
     /// The camera's report is complete.
     pub fn camera_frame(&mut self, now: f64) -> Vec<Out> {
+        // (The last report may be old: a remote that lies still sends none.)
+        self.look_for_bar(now);
         self.tracker.camera_frame(now);
         self.bar_known |= self.tracker.both_ends();
+        self.look_for_bar(now);
         self.tick(now)
+    }
+
+    /// Does it point at a sensor bar? A bar can go off, so having seen one
+    /// is not enough: not after a while, nor when somebody goes on with the
+    /// D-pad. In an app that shows the hand the answer stays until the bar is
+    /// seen, or the arrows would change their meaning in the middle of it.
+    fn look_for_bar(&mut self, now: f64) {
+        if self.sees_bar() {
+            self.bar_at = now;
+            self.aims = true;
+        } else if self.screen.front == Front::Shell || !self.hand_allowed() {
+            self.aims &= !self.by_d_pad() && now - self.bar_at < BAR_SECS;
+        }
     }
 
     pub fn accel(&mut self, raw: [i32; 3], now: f64) -> Vec<Out> {
@@ -1145,14 +1174,16 @@ impl Engine {
         Vec::new()
     }
 
-    /// Something moves the hand but the arrows: a sensor bar it has seen,
-    /// turning it, or a stick.
+    /// Something moves the hand but the arrows: a sensor bar, turning the
+    /// remote, or a stick.
     pub fn points(&self) -> bool {
-        self.bar_known || self.config.pointer.motion || self.profile.stick == StickUse::Pointer
+        let stick = matches!(self.extension, Extension::Nunchuk | Extension::Classic)
+            && self.profile.stick == StickUse::Pointer;
+        self.aims || self.config.pointer.motion || stick
     }
 
-    /// In mouse mode, with a remote that never saw a sensor bar, the arrows
-    /// move the pointer, like those of every other remote.
+    /// In mouse mode, with a remote that doesn't point at a sensor bar, the
+    /// arrows move the pointer, like those of every other remote.
     fn steering(&self) -> bool {
         self.screen.front == Front::App && self.hand_allowed() && !self.points()
     }
@@ -2097,6 +2128,93 @@ mod tests {
         rig.all();
         rig.tap(Button::Up);
         assert_eq!(rig.did(), key(KEY_UP));
+    }
+
+    /// Battery bars switch themselves off, others lose their power with the
+    /// TV: who turns mouse mode on with the D-pad then gets to use it.
+    #[test]
+    fn mouse_mode_goes_by_what_the_remote_does_now() {
+        let mut rig = Rig::new(Config::default(), in_shell());
+        let steers = |rig: &mut Rig| {
+            rig.all();
+            rig.tap(Button::Right);
+            let arrow = rig.did().iter().any(|o| matches!(o, Out::Key { .. }));
+            assert_eq!(arrow, rig.e.points());
+            !arrow
+        };
+        rig.point(0.5, 0.5);
+        assert!(rig.e.points());
+        // Lowered for a moment, as people do while an app opens.
+        rig.room.off = true;
+        rig.run(20.0);
+        assert!(rig.e.points());
+        rig.show(in_app("firefox", true));
+        assert!(!steers(&mut rig));
+        // The arrows don't change their meaning in the middle of an app.
+        rig.wait(600.0);
+        assert!(!steers(&mut rig));
+        rig.show(in_shell());
+        rig.tap(Button::B);
+        assert!(!rig.e.points(), "not seen for long");
+
+        // The bar goes off, and somebody goes on with the D-pad.
+        rig.room.off = false;
+        rig.point(0.5, 0.5);
+        rig.room.off = true;
+        rig.run(1.0);
+        rig.tap(Button::Down);
+        assert!(!rig.e.points());
+        rig.show(in_app("firefox", true));
+        assert!(steers(&mut rig), "it shows where the pointer is");
+        assert!(steers(&mut rig));
+        rig.tap(Button::B);
+        assert_eq!(rig.did(), vec![Out::MouseMode(false)]);
+
+        // With the bar in view the D-pad changes nothing, and seeing it in
+        // the app is enough.
+        rig.room.off = false;
+        rig.show(in_shell());
+        rig.point(0.5, 0.5);
+        rig.tap(Button::Down);
+        rig.run(1.0);
+        assert!(rig.e.points());
+        rig.show(in_app("firefox", true));
+        assert!(!steers(&mut rig));
+        rig.show(in_shell());
+        rig.room.off = true;
+        rig.run(1.0);
+        rig.tap(Button::Down);
+        rig.show(in_app("firefox", true));
+        assert!(steers(&mut rig));
+        rig.room.off = false;
+        rig.point(0.4, 0.4);
+        assert!(!steers(&mut rig));
+
+        // The time counts in an app without the hand, too: mouse mode may be
+        // switched on in the middle of it.
+        rig.show(in_app("firefox", false));
+        rig.room.off = true;
+        rig.run(1.0);
+        rig.wait(BAR_SECS);
+        rig.show(in_app("firefox", true));
+        assert!(steers(&mut rig));
+    }
+
+    #[test]
+    fn a_stick_for_the_hand_counts_while_it_is_there() {
+        let mut c = Config::default();
+        c.get_mut("standard").unwrap().stick = StickUse::Pointer;
+        let mut rig = Rig::new(c, in_app("firefox", true));
+        rig.e.extension(Extension::Nunchuk, rig.now);
+        assert!(rig.e.points());
+        rig.tap(Button::Up);
+        assert_eq!(rig.did(), key(KEY_UP));
+        // Without the Nunchuk only the arrows are left to move it.
+        rig.e.extension(Extension::None, rig.now);
+        assert!(!rig.e.points());
+        rig.tap(Button::Up);
+        assert_eq!(rig.did(), vec![]);
+        assert!(rig.e.hand().is_some());
     }
 
     #[test]

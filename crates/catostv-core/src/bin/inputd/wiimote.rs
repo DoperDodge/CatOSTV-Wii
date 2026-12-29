@@ -220,6 +220,8 @@ enum Job {
 
 enum Done {
     Camera(u64, io::Result<File>),
+    /// The driver has that question now.
+    Asking(u64),
     /// What the driver says, and whether the remote answered: if it doesn't,
     /// the driver repeats what it knew.
     Battery(u64, Option<u8>, bool),
@@ -241,10 +243,16 @@ fn set_lights(files: &[PathBuf], on: impl Fn(usize) -> bool) {
 
 /// Everything that asks the remote and waits for its answer.
 fn hardware(jobs: Receiver<Job>, done: Sender<Done>, mut wake: UnixStream) {
+    let mut tell = |what| {
+        let told = done.send(what).is_ok();
+        let _ = wake.write(&[1]);
+        told
+    };
     for job in jobs {
         let result = match job {
             Job::Camera(remote, path) => Done::Camera(remote, open(&path, false)),
             Job::Battery(remote, hid) => {
+                tell(Done::Asking(remote));
                 let asked = Instant::now();
                 let percent = parts::battery(&hid);
                 Done::Battery(remote, percent, asked.elapsed() < NO_ANSWER)
@@ -258,10 +266,9 @@ fn hardware(jobs: Receiver<Job>, done: Sender<Done>, mut wake: UnixStream) {
                 continue;
             }
         };
-        if done.send(result).is_err() {
+        if !tell(result) {
             return;
         }
-        let _ = wake.write(&[1]);
     }
 }
 
@@ -303,8 +310,10 @@ struct Remote {
     told_weak: bool,
     /// When it said something last.
     heard: f64,
-    /// It is being asked for its battery since then.
-    asked: Option<f64>,
+    /// It is to be asked for its battery, after what comes first.
+    asked: bool,
+    /// The driver has that question since then.
+    waits: Option<f64>,
     /// It has answered that before; a copy may never do.
     answers: bool,
     lights: Vec<PathBuf>,
@@ -579,7 +588,8 @@ impl<S: Sink> Service<S> {
             battery_tries: BATTERY_TRIES,
             told_weak: false,
             heard: now,
-            asked: None,
+            asked: false,
+            waits: None,
             answers: false,
             lights: Vec::new(),
             can_light: false,
@@ -740,8 +750,8 @@ impl<S: Sink> Service<S> {
             }
             let r = &mut self.remotes[i];
             let silent = holds && r.answers && now >= r.heard + SILENT;
-            if r.asked.is_none() && (silent || now >= r.battery_at) {
-                r.asked = Some(now);
+            if !r.asked && (silent || now >= r.battery_at) {
+                r.asked = true;
                 let _ = self.jobs.send(Job::Battery(r.serial, r.hid.clone()));
                 if now >= r.battery_at {
                     self.light(i);
@@ -814,6 +824,11 @@ impl<S: Sink> Service<S> {
     fn finished(&mut self, done: Done, now: f64) {
         let find = |remotes: &[Remote], serial| remotes.iter().position(|r| r.serial == serial);
         match done {
+            Done::Asking(serial) => {
+                if let Some(i) = find(&self.remotes, serial) {
+                    self.remotes[i].waits = Some(now);
+                }
+            }
             Done::Battery(serial, percent, answered) => {
                 if let Some(i) = find(&self.remotes, serial) {
                     let r = &mut self.remotes[i];
@@ -829,11 +844,12 @@ impl<S: Sink> Service<S> {
                         r.battery_at = now + BATTERY_AGAIN;
                     }
                     self.news |= awaited || r.battery != before;
-                    let asked = r.asked.take().unwrap_or(now);
+                    r.asked = false;
+                    let since = r.waits.take().unwrap_or(now);
                     if answered && percent.is_some() {
                         r.answers = true;
                         r.heard = now;
-                    } else if r.answers && r.heard < asked {
+                    } else if r.answers && r.heard < since {
                         self.lost_touch(i, now);
                     }
                     // (A copy that doesn't know may always say 0.)
@@ -864,6 +880,25 @@ impl<S: Sink> Service<S> {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// When a question counts as not answered. That it comes back is not worth
+    /// waiting for: every few seconds the driver asks the remote things of
+    /// its own, and is done with this one only after all of those ran out.
+    fn no_answer_at(&self, r: &Remote) -> Option<f64> {
+        let since = r.waits.filter(|_| r.answers)?;
+        let holds = self.seat.engine(r.id)?.holds();
+        holds.then(|| since.max(r.heard) + NO_ANSWER.as_secs_f64())
+    }
+
+    /// Who said nothing? What came in before `seen` has been dealt with: a
+    /// moment without us is not theirs.
+    fn silence(&mut self, seen: f64) {
+        for i in 0..self.remotes.len() {
+            if (self.no_answer_at(&self.remotes[i])).is_some_and(|t| seen >= t) {
+                self.lost_touch(i, self.now());
             }
         }
     }
@@ -1126,12 +1161,13 @@ impl<S: Sink> Service<S> {
         if !self.remotes.is_empty() {
             at.push(self.look_at);
             at.extend(self.seat.next_deadline());
-            for r in self.remotes.iter().filter(|r| r.asked.is_none()) {
+            for r in self.remotes.iter().filter(|r| !r.asked) {
                 at.push(r.battery_at);
                 if r.answers && self.seat.engine(r.id).is_some_and(|e| e.holds()) {
                     at.push(r.heard + SILENT);
                 }
             }
+            at.extend(self.remotes.iter().filter_map(|r| self.no_answer_at(r)));
             at.extend(self.remotes.iter().filter_map(|r| self.off_at(r)));
             at.extend(self.remotes.iter().map(|r| r.retry).filter(|t| *t > now));
             let wants_camera =
@@ -1177,9 +1213,9 @@ impl<S: Sink> Service<S> {
                 fds.push((p.file.as_raw_fd(), From::Part(r.serial, p.reader.node())));
             }
         }
-        let now = self.now();
+        let before = self.now();
         // Never less than a moment: whatever is overdue cannot spin.
-        let timeout = self.deadline(now).map(|t| (t - now).max(0.001));
+        let timeout = self.deadline(before).map(|t| (t - before).max(0.001));
         let timeout = match (timeout, limit) {
             (Some(t), Some(l)) => Some(t.min(l)),
             (t, l) => t.or(l),
@@ -1250,6 +1286,7 @@ impl<S: Sink> Service<S> {
                 self.act(outs);
                 self.news = true;
             }
+            self.silence(before);
             self.needs(now);
         }
         self.dress(now);
@@ -1346,6 +1383,8 @@ mod tests {
         off: Vec<String>,
         dress: Vec<bool>,
         notes: Vec<(String, String)>,
+        /// Happens while the next output is handed on.
+        meanwhile: Option<Box<dyn FnOnce()>>,
     }
 
     struct Recorder(Rc<RefCell<Log>>);
@@ -1356,6 +1395,9 @@ mod tests {
         }
         fn act(&mut self, id: Id, out: Out, display: &str) {
             let mut l = self.0.borrow_mut();
+            if let Some(happens) = l.meanwhile.take() {
+                happens();
+            }
             l.outs.push((id, out));
             l.displays.push(display.into());
         }
@@ -1382,6 +1424,19 @@ mod tests {
             let note = (title.into(), text.into());
             self.0.borrow_mut().notes.push(note);
         }
+    }
+
+    fn say(mut pipe: &File, events: &[(u16, u16, i32)]) {
+        let mut bytes = Vec::new();
+        for &(ev_type, code, value) in events.iter().chain([&(0, 0, 0)]) {
+            bytes.extend(encode_event(&RawEvent {
+                ev_type,
+                code,
+                value,
+                ..RawEvent::default()
+            }));
+        }
+        pipe.write_all(&bytes).unwrap();
     }
 
     /// The service with pipes for devices.
@@ -1497,16 +1552,7 @@ mod tests {
         }
 
         fn send(&mut self, n: u32, events: &[(u16, u16, i32)]) {
-            let mut bytes = Vec::new();
-            for &(ev_type, code, value) in events.iter().chain([&(0, 0, 0)]) {
-                bytes.extend(encode_event(&RawEvent {
-                    ev_type,
-                    code,
-                    value,
-                    ..RawEvent::default()
-                }));
-            }
-            (&self.pipes[&n]).write_all(&bytes).unwrap();
+            say(&self.pipes[&n], events);
         }
 
         fn button(&mut self, n: u32, b: Button, down: bool) {
@@ -1759,6 +1805,10 @@ mod tests {
     /// Somebody at the other end of the battery's file who takes a second,
     /// like the driver when the remote says nothing.
     fn nobody_answers(rig: &Rig) {
+        nobody_answers_for(rig, 1);
+    }
+
+    fn nobody_answers_for(rig: &Rig, secs: u64) {
         let path = rig
             .dir
             .join("hid/a/power_supply/wiimote_battery_x/capacity");
@@ -1773,7 +1823,7 @@ mod tests {
         );
         std::thread::spawn(move || {
             while let Ok(mut f) = OpenOptions::new().write(true).open(&path) {
-                std::thread::sleep(Duration::from_secs(1));
+                std::thread::sleep(Duration::from_secs(secs));
                 let _ = f.write_all(b"80\n");
                 drop(f);
                 std::thread::sleep(Duration::from_millis(20));
@@ -1812,10 +1862,10 @@ mod tests {
         assert!(!rig.did(&down(false)), "held for as long as you like");
         nobody_answers(&rig);
         // It says something else before it could have answered: it is there.
-        rig.until("asked", |r| r.s.remotes[0].asked.is_some());
-        let asked = rig.s.remotes[0].asked;
+        rig.until("asked", |r| r.s.remotes[0].waits.is_some());
+        rig.run(0.5);
         rig.button(1, Button::One, true);
-        rig.until("no answer", |r| r.s.remotes[0].asked != asked);
+        rig.until("no answer", |r| !r.s.remotes[0].asked);
         assert!(!rig.did(&down(false)));
         rig.until("let go", |r| r.did(&down(false)));
         assert_eq!(rig.s.remotes.len(), 1, "Bluetooth still believes in it");
@@ -1825,6 +1875,108 @@ mod tests {
         rig.button(1, Button::Down, false);
         rig.button(1, Button::Down, true);
         rig.until("down again", |r| r.did(&down(true)));
+    }
+
+    /// It asks for the extension every few seconds and waits a second for
+    /// each answer; nobody else gets a word in as long as that takes.
+    #[test]
+    fn a_driver_that_waits_itself_holds_nothing_up() {
+        let mut rig = Rig::new("busy-driver");
+        *rig.screen.borrow_mut() = screen(Front::App, Some("cattube"), false);
+        rig.write("hid/a/power_supply/wiimote_battery_x/capacity", "80\n");
+        rig.remote(1, "a");
+        rig.until("battery", |r| {
+            r.s.remotes.first().is_some_and(|r| r.answers)
+        });
+        nobody_answers_for(&rig, 6);
+        let down = |down| Out::Key {
+            code: catostv_core::cursor::KEY_DOWN,
+            down,
+        };
+        rig.button(1, Button::Down, true);
+        rig.until("down", |r| r.did(&down(true)));
+        // The last it says comes when it has been asked already.
+        rig.until("asked", |r| r.s.remotes[0].waits.is_some());
+        rig.button(1, Button::One, true);
+        let start = Instant::now();
+        rig.run(0.1);
+        // It wakes up for that and doesn't leave it to other things.
+        rig.s.look_at += 10.0;
+        rig.until("due", |r| {
+            let at = r.s.remotes[0].heard + NO_ANSWER.as_secs_f64();
+            r.s.deadline(r.s.now()) == Some(at)
+        });
+        rig.until("let go", |r| r.did(&down(false)));
+        let took = start.elapsed().as_secs_f64();
+        assert!((NO_ANSWER.as_secs_f64()..3.0).contains(&took), "{took}");
+        assert!(rig.s.remotes[0].asked, "the driver isn't back yet");
+        // That is said once, and then it can sleep again.
+        rig.forget();
+        rig.run(0.5);
+        assert!(!rig.did(&down(false)));
+        let now = rig.s.now();
+        assert!(rig.s.deadline(now).is_none_or(|t| t > now));
+        rig.button(1, Button::Down, false);
+        rig.button(1, Button::Down, true);
+        rig.until("down again", |r| r.did(&down(true)));
+    }
+
+    /// What the remote says while a slow screen keeps the service busy is
+    /// still in the queue then.
+    #[test]
+    fn a_moment_without_us_is_no_silence() {
+        let mut rig = Rig::new("slow-screen");
+        *rig.screen.borrow_mut() = screen(Front::App, Some("cattube"), false);
+        rig.write("hid/a/power_supply/wiimote_battery_x/capacity", "80\n");
+        rig.remote(1, "a");
+        rig.until("battery", |r| {
+            r.s.remotes.first().is_some_and(|r| r.answers)
+        });
+        nobody_answers_for(&rig, 4);
+        let up = Out::Key {
+            code: catostv_core::cursor::KEY_DOWN,
+            down: false,
+        };
+        rig.button(1, Button::Down, true);
+        rig.until("asked", |r| r.s.remotes[0].waits.is_some());
+        let pipe = rig.pipes[&1].try_clone().unwrap();
+        rig.log.borrow_mut().meanwhile = Some(Box::new(move || {
+            std::thread::sleep(NO_ANSWER + Duration::from_millis(200));
+            say(&pipe, &[(EV_KEY, Button::One.key().1, 1)]);
+        }));
+        rig.button(1, Button::Right, true);
+        let start = Instant::now();
+        rig.until("busy", |r| r.log.borrow().meanwhile.is_none());
+        assert!(start.elapsed() > NO_ANSWER);
+        rig.run(0.3);
+        assert!(!rig.did(&up), "it goes on talking");
+        rig.until("silent", |r| r.did(&up));
+    }
+
+    #[test]
+    fn waiting_for_other_things_is_no_silence() {
+        let mut rig = Rig::new("queue");
+        *rig.screen.borrow_mut() = screen(Front::App, Some("cattube"), false);
+        rig.write("hid/a/power_supply/wiimote_battery_x/capacity", "80\n");
+        rig.remote(1, "a");
+        rig.until("battery", |r| {
+            r.s.remotes.first().is_some_and(|r| r.answers)
+        });
+        let up = Out::Key {
+            code: catostv_core::cursor::KEY_DOWN,
+            down: false,
+        };
+        rig.button(1, Button::Down, true);
+        // The lights of others run for longer than any answer takes.
+        for _ in 0..4 {
+            rig.s.jobs.send(Job::Lights(Vec::new(), 1)).unwrap();
+        }
+        rig.until("asked", |r| r.s.remotes[0].asked);
+        let heard = rig.s.remotes[0].heard;
+        rig.until("answered", |r| r.s.remotes[0].heard > heard);
+        let now = rig.s.now();
+        assert!(now - heard > SILENT + NO_ANSWER.as_secs_f64(), "it took");
+        assert!(!rig.did(&up), "held for as long as you like");
     }
 
     #[test]
@@ -1856,7 +2008,7 @@ mod tests {
         rig.forget();
         rig.run(1.5);
         assert!(!scrolls(&rig));
-        assert!(rig.s.remotes[0].asked.is_none(), "it is left in peace");
+        assert!(!rig.s.remotes[0].asked, "it is left in peace");
     }
 
     #[test]
@@ -1878,9 +2030,9 @@ mod tests {
         // It isn't asked for that again and again either.
         r.battery_tries = 0;
         r.battery_at = f64::MAX;
-        rig.until("asked", |r| r.s.remotes[0].asked.is_none());
+        rig.until("asked", |r| !r.s.remotes[0].asked);
         rig.run(0.5);
-        assert!(rig.s.remotes[0].asked.is_none());
+        assert!(!rig.s.remotes[0].asked);
     }
 
     #[test]

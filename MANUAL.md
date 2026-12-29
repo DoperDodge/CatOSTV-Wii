@@ -9,6 +9,8 @@ doesn't match your TV, please open an issue.
 - [Catfyn (Jellyfin and Plex)](#catfyn-jellyfin-and-plex)
 - [Apps that need a mouse](#apps-that-need-a-mouse)
 - [Android apps](#android-apps)
+- [Streaming services](#streaming-services)
+- [Wii Remote](#wii-remote)
 - [Your phone](#your-phone)
 - [Your TV's remote (HDMI-CEC)](#your-tvs-remote-hdmi-cec)
 - [Updates](#updates)
@@ -45,15 +47,15 @@ After the restart CatosTV opens on Home. There's nothing to sign in to.
 Hold **OK** on anything for its options. On Home that includes *Move*, to
 put your apps in the order you like.
 
-| Keyboard | Controller | Does |
-|---|---|---|
-| Enter | A | OK |
-| Esc | B | Back |
-| Esc three times, or hold Esc | | Leave the app you're in |
-| Home | Guide (Xbox / PS button) | Home, from anywhere, also inside games |
-| F10 | X or Select | Quick settings |
-| | Y or Start | Options |
-| Start typing | | Search |
+| Keyboard | Controller | Wii Remote | Does |
+|---|---|---|---|
+| Enter | A | A | OK |
+| Esc | B | B | Back |
+| Esc three times, or hold Esc | | | Leave the app you're in |
+| Home | Guide (Xbox / PS button) | Home | Home, from anywhere, also inside games |
+| F10 | X or Select | Hold Home | Quick settings |
+| | Y or Start | 1 | Options |
+| Start typing | | | Search |
 
 While an **Android app** is in front, only the Guide button belongs to
 CatosTV; the other controller buttons go to the app.
@@ -121,6 +123,126 @@ APKs, fixing problems) is in **[the Android guide](ANDROID.md)**.
 
 ---
 
+## Streaming services
+
+**Store → Streaming services** lists YouTube, Netflix, Crunchyroll, Hulu,
+Disney+, Prime Video and Twitch, with the official ways to watch each of them
+here and a status for every way:
+
+- **Verified**: somebody watched a protected film with it on a named computer
+  and wrote everything down.
+- **Partially verified**: part of that worked, the rest is open.
+- **Blocked by provider/device requirements**: the service's own rules leave
+  CatosTV out. The page says which rule, and what to use instead.
+- **Untested**: nothing speaks against it, but nobody has recorded a test.
+
+So far nothing is verified. Try a service you already have before you pay for
+one.
+
+A service with a website can be put on Home with **Add**. It then opens like an
+app, in Firefox, and you sign in with the on-screen keyboard, a real one or
+your phone. The sign-in stays on this TV. **Remove** signs you out and deletes
+everything the site stored.
+
+All the details, and how to record a test yourself, are in
+**[Streaming services on CatosTV](docs/STREAMING-SERVICES.md)**.
+
+---
+
+## Wii Remote
+
+A Wii Remote or Wii Remote Plus controls everything a TV remote can, and with
+a sensor bar you point at the screen with a hand. The page for it is
+**Settings → Bluetooth → Wii Remote**.
+
+You need a Bluetooth adapter that can do Bluetooth Classic (nearly all can)
+and, for pointing only, a **sensor bar with power**: the one of a Wii that is
+switched on, or one that runs on USB or batteries. The Nunchuk and the Classic
+Controller work too. Many copies of the remote don't.
+
+### Connecting
+
+1. Choose **Connect a Wii Remote**.
+2. Take off the battery cover on the back and press the red **SYNC** button
+   once. The four lights blink for about 20 seconds.
+3. Stay close to the TV until it says *Connected*, then choose **Calibrate**.
+
+Holding 1 and 2, as some computers ask for, doesn't work here.
+
+From then on any button on the remote connects it. CatosTV switches it off after
+15 minutes without use, to save its batteries; **Switch off when not used**
+changes that. A remote that was used with a Wii in the meantime has forgotten
+the TV and needs SYNC once more.
+
+Up to four remotes can be connected. The first light on the remote is player 1,
+and so on. Each has its own buttons; the hand follows the one that was pressed
+last.
+
+### The sensor bar
+
+Put it in the middle, **right above or right below the screen**, its front
+level with the TV's and nothing in between. Say which of the two under
+**Pointer → Sensor bar**. Sit 1 to 4 metres away. Sunlight, lamps and candles
+near the TV confuse the remote's camera.
+
+The page shows **IR signal detected** when the remote sees the bar. It can't
+tell more than that: a bar without power looks like no bar at all.
+
+### Calibrating
+
+**Pointer → Calibrate** asks where the bar is and shows four targets, one after
+the other. Sit where you usually do, point at each and press A; B goes back. Then
+try whether the hand is where you point. **Undo** brings the old setting back.
+
+If the hand trembles, raise **Smoothing** or the **Jitter filter** on the same
+page. **Reset the pointer** starts over. **Point without a sensor bar** moves the
+hand by turning the remote. That is less exact and off at first.
+
+### Buttons
+
+| Button | Does |
+|---|---|
+| D-pad | Moves the selection and puts the hand aside |
+| A | OK; with the hand, a click on what it points at |
+| B | Back |
+| Home | Home; held, Quick settings (*Control Center* in the list of actions) |
+| 1 | Options |
+| 2 | Play / pause |
+| + and − | Volume |
+| Nunchuk stick, Z, C | D-pad, OK, Back |
+
+**Buttons → Set up a button** changes that: choose what it should do, then press
+the button. Two or three at once work too. If the button had a job already,
+CatosTV asks what should happen to it.
+
+A set of buttons is a **profile**. These come with CatosTV, and you can make up
+to twelve of your own:
+
+| Profile | For |
+|---|---|
+| **CatosTV** | Everything here, with the hand or the D-pad |
+| **TV navigation** | D-pad and media buttons, no hand |
+| **Pointer and mouse** | Desktop apps and websites: A clicks, 2 is the right click, B held scrolls by hand |
+| **Game controller** | Games: held sideways, or with a Nunchuk |
+| **Hands off** | Games that read the remote themselves, such as Dolphin |
+
+**Profiles for single apps** gives an app its own, for example *Game controller*
+for one game. The Home button always leads back to CatosTV. If a profile leaves
+it to the game, hold it for a moment.
+
+### The hand in apps
+
+In CatosTV the hand is always there when you point. In an app it only appears
+when you want it, so that it never lies on a film: switch **Mouse** on in Quick
+settings while the app is open (B switches it off again), or give the app the
+profile *Pointer and mouse*. Android apps have no *Mouse* switch, so there it
+takes the profile, and you see Android's own arrow instead of the hand.
+
+Whether a button does something in an app is up to the app: CatosTV presses keys,
+clicks, or acts as a game controller.
+
+---
+
 ## Your phone
 
 **Settings → Cast & remote** shows the phone remote's address and PIN.
@@ -153,6 +275,11 @@ PC, on purpose.
 New versions show up in **Settings → Updates**. They don't install while
 something is playing. Each update brings the Arch Linux packages it was
 tested with, so the system underneath only changes together with CatosTV.
+
+This edition has no update service of its own yet, and it doesn't install
+releases of the original CatosTV: they'd take the Wii Remote and the list of
+streaming services away. The page calls those *Another edition*. How to bring
+a TV up to date until then is in the [README](README.md#updates).
 
 CatosTV checks for system and store app updates automatically. An accent
 dot on the clock pill marks available updates. Store app updates and their
@@ -188,3 +315,9 @@ first: otherwise anyone on your network can log in as administrator.
 | An app froze | Press Home, then close it in Recents. |
 | CatosTV itself is stuck | Settings → Debug → *Restart the interface*, or Quick settings → Power → Restart. |
 | Android won't start or keeps crashing | Settings → Android → *Reset Android* (see [the Android guide](ANDROID.md)). |
+| The Wii Remote isn't found | Choose *Connect a Wii Remote* first, then press SYNC once. New batteries help; so does switching off a Wii or another computer nearby. |
+| The Wii Remote doesn't connect again | Press any button and wait a few seconds. If it was used with a Wii in between, connect it with SYNC once more. |
+| *No IR signal detected* | The sensor bar needs power and belongs right above or below the screen. Keep sunlight and lamps away. The buttons work without it. |
+| The hand isn't where you point | Pointer → *Calibrate*, and check that *Sensor bar* says where the bar really is. |
+| A Wii Remote button does nothing in an app | Give the app another profile: *Pointer and mouse* works in most. |
+| Something else with the Wii Remote | Wii Remote → *Help* says what this TV has and what's missing. With Debug SSH, `catostv-diag wiimote` shows the same in more detail, without the remote's address. |

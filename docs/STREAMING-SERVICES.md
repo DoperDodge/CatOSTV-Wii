@@ -282,8 +282,8 @@ netflix` shows it too, with the steps that are still open and what was wrong
 with a file it couldn't read.
 
 To share a test, add the file to
-`target-root/usr/local/share/catostv/service-tests/` in a pull request, or
-paste it into an issue. **It becomes public.** Write the kind of plan, never
+`target-root/usr/local/share/catostv/service-tests/` in a pull request.
+**It becomes public.** Write the kind of plan, never
 whose. No names, addresses, passwords, links from your account or screenshots
 with your profile. CatosTV refuses files with e-mail addresses or links that
 carry a session, but it can't recognize everything.

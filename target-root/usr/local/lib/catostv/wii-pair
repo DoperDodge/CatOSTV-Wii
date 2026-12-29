@@ -181,12 +181,15 @@ class Finder:
             self.loop.quit()
             return True
 
-        timers = [GLib.timeout_add(max(0, int((until - time.monotonic()) * 1000)), time_is_up)]
+        timers = [
+            GLib.timeout_add(max(0, int((until - time.monotonic()) * 1000)), time_is_up),
+            # BlueZ itself would rest for 5 s after each round.
+            GLib.timeout_add(ROUND * 1000, self.search_again),
+        ]
         if self.others:
             # BlueZ stops searching while it pairs. When that is called off at
             # the wrong moment, it never goes on by itself.
             self.search_again()
-            timers.append(GLib.timeout_add(ROUND * 1000, self.search_again))
         self.loop.run()
         for timer in timers:
             GLib.source_remove(timer)

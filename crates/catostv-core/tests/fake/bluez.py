@@ -129,7 +129,7 @@ def discovery(adapter):
         # It answers the search but not the call, and is there again later.
         later(100, add, REMOTE, Class=0x002504, RSSI=-90)
         later(600, change, REMOTE, RSSI=-50)
-    elif SCENARIO != "nobody":
+    elif SCENARIO != "nobody" and (SCENARIO != "next-round" or searches == 2):
         # Old devices are found without a name. It comes with the connection.
         kind = 0x000508 if SCENARIO == "plus" else 0x002504
         later(100, add, REMOTE, Class=kind, Alias="00-1F-32-AA-BB-CC", RSSI=-50)

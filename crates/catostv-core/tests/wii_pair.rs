@@ -76,7 +76,10 @@ fn run(python: &str, scenario: &str, closed_after: Option<Duration>) -> Outcome 
     let mut helper = Command::new(python)
         .arg("-I")
         .arg(repo("target-root/usr/local/lib/catostv/wii-pair"))
-        .arg(if scenario == "joystick" { "20" } else { "5" })
+        .arg(match scenario {
+            "joystick" | "next-round" => "20",
+            _ => "5",
+        })
         .env("DBUS_SYSTEM_BUS_ADDRESS", &address)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -172,6 +175,9 @@ fn wii_pair_finds_pairs_and_connects() {
         let again = ["StopDiscovery", "StartDiscovery"];
         let forget = format!("RemoveDevice /org/bluez/hci0/{DEVICE}");
         connected("known", calls(&[&[&*forget], &again[..]].concat(), 1, 1));
+        // SYNC was pressed when a round of the search was over: the next one
+        // starts at once.
+        connected("next-round", calls(&again, 1, 1));
         // Another joystick in pairing mode: never trusted, not kept, not
         // asked again, and no reason to stop looking.
         const JOYSTICK: &str = "dev_66_55_44_33_22_11";

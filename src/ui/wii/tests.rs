@@ -28,7 +28,7 @@ use catostv_core::wiimote::pairing::{PairError, PairEvent};
 use catostv_core::wiimote::pointer::Aim;
 use catostv_core::wiimote::profile::StickUse;
 use catostv_core::wiimote::status::{CameraState, LIGHTS_RUN, LIGHTS_STEP, Remote, Status};
-use eframe::egui::Rect;
+
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 
@@ -623,8 +623,8 @@ fn draw_part(locale: &'static str, part: usize, of: usize) -> (Vec<String>, BTre
             };
             // The dialog alone, so that nothing shines through.
             let hits = stage.play(0.3, |c, now| w.view(now, |v| super::draw(c, v, d)));
-            let mut complain = |what: String| wrong.push(format!("{locale}, {name}: {what}"));
-            check_layout(&stage, &hits, d, &w, &mut complain);
+            let faults = stage.faults(&hits, d.choices(&w.ctx()).len());
+            wrong.extend(faults.into_iter().map(|f| format!("{locale}, {name}: {f}")));
         });
     });
     (wrong, missing)
@@ -672,54 +672,6 @@ fn the_picture_does_what_the_remote_is_asked_to() {
     w.remote().lights = false;
     let w = w.choose(WiiChoice::Rumble).choose(WiiChoice::Lights);
     assert_eq!(look(&mut stage, &w, 0.1), rests);
-}
-
-fn check_layout(
-    stage: &Stage,
-    hits: &[(Rect, Target)],
-    d: &WiiDialog,
-    w: &World,
-    complain: &mut dyn FnMut(String),
-) {
-    let sheet = hits[0].0.expand(0.5);
-    // Every button is there, inside, and has its own place.
-    let buttons: Vec<Rect> = (0..d.choices(&w.ctx()).len())
-        .filter_map(|k| {
-            let rect = hits.iter().find(|(_, t)| *t == Target::Item(k));
-            if rect.is_none() {
-                complain(format!("button {k} is missing"));
-            }
-            rect.map(|(r, _)| *r)
-        })
-        .collect();
-    for (i, a) in buttons.iter().enumerate() {
-        if !sheet.contains_rect(*a) {
-            complain(format!("button {i} sticks out of the sheet: {a:?}"));
-        }
-        for (k, b) in buttons.iter().enumerate().skip(i + 1) {
-            if a.shrink(0.5).intersects(b.shrink(0.5)) {
-                complain(format!("buttons {i} and {k} overlap"));
-            }
-        }
-    }
-    // Every text is inside, whole, and on its own.
-    let texts = stage.texts();
-    for (i, a) in texts.iter().enumerate() {
-        if !sheet.contains_rect(a.rect) {
-            complain(format!("\"{}\" sticks out of the sheet", a.text));
-        }
-        for b in &buttons {
-            let apart = !b.intersects(a.rect.shrink(1.0));
-            if !(apart || b.expand(0.5).contains_rect(a.rect)) {
-                complain(format!("\"{}\" runs into a button", a.text));
-            }
-        }
-        for b in &texts[i + 1..] {
-            if a.rect.shrink(1.0).intersects(b.rect.shrink(1.0)) {
-                complain(format!("\"{}\" and \"{}\" overlap", a.text, b.text));
-            }
-        }
-    }
 }
 
 #[test]

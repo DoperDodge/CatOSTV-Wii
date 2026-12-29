@@ -8,6 +8,7 @@
 
 use crate::canvas::Canvas;
 use crate::theme;
+use catostv_core::shell::Target;
 use eframe::egui::{self, Color32, ColorImage, ImageData, Pos2, Rect, TextureId, vec2};
 use egui::epaint::{ClippedShape, ImageDelta, Mesh, Primitive, Shape, Vertex};
 use std::collections::HashMap;
@@ -99,6 +100,52 @@ impl Stage {
     /// Everything there was to read in the last frame.
     pub fn texts(&self) -> &[Written] {
         &self.texts
+    }
+
+    /// What is wrong with the layout of the last frame, a dialog or page with
+    /// this many buttons. `hits` is what [`Self::play`] returned: the sheet
+    /// itself comes first.
+    pub fn faults(&self, hits: &[(Rect, Target)], buttons: usize) -> Vec<String> {
+        let mut wrong = Vec::new();
+        let sheet = hits[0].0.expand(0.5);
+        // Every button is there, inside, and has its own place.
+        let buttons: Vec<Rect> = (0..buttons)
+            .filter_map(|k| {
+                let rect = hits.iter().find(|(_, t)| *t == Target::Item(k));
+                if rect.is_none() {
+                    wrong.push(format!("button {k} is missing"));
+                }
+                rect.map(|(r, _)| *r)
+            })
+            .collect();
+        for (i, a) in buttons.iter().enumerate() {
+            if !sheet.contains_rect(*a) {
+                wrong.push(format!("button {i} sticks out of the sheet: {a:?}"));
+            }
+            for (k, b) in buttons.iter().enumerate().skip(i + 1) {
+                if a.shrink(0.5).intersects(b.shrink(0.5)) {
+                    wrong.push(format!("buttons {i} and {k} overlap"));
+                }
+            }
+        }
+        // Every text is inside, whole, and on its own.
+        for (i, a) in self.texts.iter().enumerate() {
+            if !sheet.contains_rect(a.rect) {
+                wrong.push(format!("\"{}\" sticks out of the sheet", a.text));
+            }
+            for b in &buttons {
+                let apart = !b.intersects(a.rect.shrink(1.0));
+                if !(apart || b.expand(0.5).contains_rect(a.rect)) {
+                    wrong.push(format!("\"{}\" runs into a button", a.text));
+                }
+            }
+            for b in &self.texts[i + 1..] {
+                if a.rect.shrink(1.0).intersects(b.rect.shrink(1.0)) {
+                    wrong.push(format!("\"{}\" and \"{}\" overlap", a.text, b.text));
+                }
+            }
+        }
+        wrong
     }
 
     fn update(&mut self, id: TextureId, delta: ImageDelta) {

@@ -1230,8 +1230,11 @@ impl<S: Sink> Service<S> {
                     for c in changes {
                         match c {
                             Changed::Devices => self.scan_at = Some(now),
+                            // Nothing is left of a remote.
                             Changed::Screen
-                                if self.remotes.is_empty() && self.dress_at.is_none() => {}
+                                if self.remotes.is_empty()
+                                    && self.dress_at.is_none()
+                                    && !self.seat.left_pointer() => {}
                             Changed::Screen => self.look(now),
                         }
                     }
@@ -2271,6 +2274,57 @@ mod tests {
         rig.s.start -= Duration::from_secs(11);
         assert_eq!(set(&mut rig, HandLook::Always, true), [true]);
         assert_eq!(set(&mut rig, HandLook::Never, true), [true]);
+    }
+
+    #[test]
+    fn a_remote_that_is_gone_leaves_no_pointer_over_a_film() {
+        // Long after that, and also when apps never show the hand.
+        for (tag, look) in [
+            ("left", HandLook::WithRemote),
+            ("left-never", HandLook::Never),
+        ] {
+            let mut rig = Rig::new(tag);
+            let mut c = Config::default();
+            c.pointer.look = look;
+            c.save_to(&rig.dir.join("wiimote.conf")).unwrap();
+            rig.control(Control::Reload);
+            rig.s.watch = Watch::new(&[
+                (&rig.dir.join("dev"), Changed::Devices),
+                (&rig.dir, Changed::Screen),
+            ])
+            .ok();
+            let show = |rig: &mut Rig, s: Screen| {
+                *rig.screen.borrow_mut() = s;
+                rig.write("catostv-front", "");
+                rig.run(0.05);
+            };
+            rig.remote(1, "a");
+            rig.until("connected", |r| !r.s.remotes.is_empty());
+            rig.until("camera", |r| r.open(0, Node::Ir));
+            for i in 0..40 {
+                rig.dots(3, 400 + i, 384);
+                rig.run(0.008);
+            }
+            let points = |r: &Rig| {
+                let l = r.log.borrow();
+                l.outs.iter().any(|(_, o)| matches!(o, Out::Move { .. }))
+            };
+            rig.until("a hand", |r| points(r));
+            (1..4).for_each(|n| rig.unplug(n));
+            rig.until("gone", |r| r.s.remotes.is_empty());
+            rig.run(0.05);
+            rig.s.start -= Duration::from_secs(11);
+            rig.run(0.05);
+            assert_eq!(rig.log.borrow().dress.last(), Some(&false));
+            assert!(!rig.did(&Out::Park), "CatosTV hides it");
+            show(&mut rig, screen(Front::App, Some("cattube"), false));
+            assert!(rig.did(&Out::Park), "{tag}");
+            // Once is enough: a mouse may move it from now on.
+            rig.forget();
+            show(&mut rig, Screen::default());
+            show(&mut rig, screen(Front::App, Some("cattube"), false));
+            assert!(!rig.did(&Out::Park), "{tag}");
+        }
     }
 
     #[test]

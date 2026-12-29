@@ -181,6 +181,12 @@ impl Seat {
         outs
     }
 
+    /// A hand that is gone left the pointer on CatosTV's own screen: the next
+    /// app must not show it.
+    pub fn left_pointer(&self) -> bool {
+        self.left.is_some()
+    }
+
     pub fn current_screen(&self) -> &Screen {
         &self.screen
     }

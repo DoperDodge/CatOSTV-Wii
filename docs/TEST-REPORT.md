@@ -1,7 +1,7 @@
 # Test report
 
 What was tried on this edition, on what, and what wasn't. 2026-12-29, commit
-`dc37f3c`. The base is CatosTV 1.0.3.21, commit `8d187c3`.
+`c00ca57`. The base is CatosTV 1.0.3.21, commit `8d187c3`.
 
 **No real Wii Remote, sensor bar, TV or streaming account was used.** The whole
 system ran, from building the ISO to clicking in Firefox with the hand, but on a
@@ -11,7 +11,7 @@ light, on a graphics card or on a streaming service is still open.
 
 | | Result |
 | --- | --- |
-| Automatic checks | 938 tests pass, no warnings |
+| Automatic checks | 954 tests pass, no warnings |
 | ISO, installation, upgrade, update, going back | Work on the virtual TV |
 | Wii Remote: connecting, pointing, buttons, settings | Work on the virtual TV |
 | Real remotes, adapters, sensor bars, graphics cards, 4K screens | **Not tested** |
@@ -54,7 +54,7 @@ same code as on a TV.
 | --- | --- | --- |
 | `cargo fmt --all -- --check` | clean | clean |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean | clean |
-| `cargo test --workspace` | 654 passed, 0 failed | 938 passed, 0 failed |
+| `cargo test --workspace` | 654 passed, 0 failed | 954 passed, 0 failed |
 | `cargo build --release --workspace --bins` on Arch Linux, Rust 1.101.0 | success | success |
 
 These are the results with Rust 1.101.0, the version GitHub's check of every push uses.
@@ -68,13 +68,26 @@ are marked as failed. Its clippy comes from Rust 1.101.0 and stops at two places
 the one of 1.100.1, which checked these commits before, accepts. `1234f4b` puts them
 right without changing what the program does.
 
-To see whether the tests notice a fault, 163 were put in on purpose, one at a time: in
-the pointer, the buttons and profiles, connecting, the settings pages, the list of
-services and the check of the edition. All were caught, 18 of them only after a test had
-been made stricter. One of these 18 showed a gap in the program itself, which is closed.
+To see whether the tests notice a fault, 214 were put in on purpose, one at a time: in
+the pointer, the buttons and profiles, connecting, the settings pages, the installer, the
+list of services and the check of the edition. 212 were caught, 24 of them only after a
+test had been made stricter. One of these 24 showed a gap in the program itself, which is
+closed. The other two were in lines that made no difference, which are gone.
 
-Two automated code reviews went through the whole difference. What they found is fixed
-and has a test, except for three rare cases:
+Some faults only show when things happen in an order nobody thinks of, so chance had its
+turn as well:
+
+| What happened at random | Length | Found |
+| --- | --- | --- |
+| Two remotes: buttons, pointing, apps, profiles, the bar going off, switching remotes on and off | More than 60,000 evenings | Three faults, all fixed, and nothing since. One left an arrow pressed. |
+| The settings pages of the Wii Remote: keys, clicks, the remote's buttons, remotes that come and go | 750,000 steps, and 58,500 more drawn in English and Chinese | Nothing |
+| All of CatosTV, with devices, apps and networks that come and go | 1.4 million steps, and 120,000 more drawn | No crash |
+| Damaged settings, status and release files | 150,000 files | No crash. What can be read is kept. |
+
+Short versions of the first two are part of the tests.
+
+Two automated code reviews went through the whole difference, a third one through the
+last part of it. What they found is fixed and has a test, except for three rare cases:
 
 - Pressing 1 and 2 on a remote that is already paired, while the TV looks for a new one,
   makes the TV forget it. SYNC connects it again.
@@ -91,7 +104,7 @@ made for the test, which is in no commit.
 
 | What | Result |
 | --- | --- |
-| Build the ISO | 22 minutes on 4 cores, 1,989,636,096 bytes, SHA-256 `5699cef6d2617316b0c325a02218d067349a0460bb344b30b2e72276f9d4ebb2`. Its files are those of commit `dc37f3c`, among them the pairing helper, the device rule, the hand and its license. |
+| Build the ISO | 28 minutes on 4 cores, 1,989,648,384 bytes, SHA-256 `f61e5275a0c5310480e5afc84adadb16418533dbc411948497c7540c78114ee8`. Its files are those of commit `c00ca57`, among them the pairing helper, the device rule, the hand and its licence; its programs were built from that commit. Later commits only add a test and texts. |
 | Start from the ISO and install | The ISO starts and its installer goes through the steps up to the packages. The rest is being tested. Outside the virtual TV the installer has gone through all 12 steps in 198 s, onto a disk image. |
 | Turn the original into this edition | `deploy.sh --session` took 31 s. Colours, clock, screensaver, keyboard layout and all 613 packages stayed. The Wii Remote that had been paired with the original showed the hand at once. |
 | Update in Settings → Updates | 1.0.3.21 → 1.0.3.22 with 299 new packages (1,106.54 MiB), among them Linux 7.2.9 → 7.3.11 and BlueZ 5.87 → 5.88. The settings and pairing of the remote stayed. |

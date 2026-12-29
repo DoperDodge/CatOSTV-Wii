@@ -1083,14 +1083,16 @@ impl Engine {
         Vec::new()
     }
 
+    /// Something moves the hand but the arrows: a sensor bar it has seen,
+    /// turning it, or a stick.
+    pub fn points(&self) -> bool {
+        self.bar_known || self.config.pointer.motion || self.profile.stick == StickUse::Pointer
+    }
+
     /// In mouse mode, with a remote that never saw a sensor bar, the arrows
     /// move the pointer, like those of every other remote.
     fn steering(&self) -> bool {
-        self.screen.front == Front::App
-            && self.hand_allowed()
-            && !self.bar_known
-            && !self.config.pointer.motion
-            && self.profile.stick != StickUse::Pointer
+        self.screen.front == Front::App && self.hand_allowed() && !self.points()
     }
 
     /// Mouse mode's own steps are in pixels of a 1080p screen.
@@ -1879,6 +1881,7 @@ mod tests {
         rig.room.off = true;
         rig.run(0.5);
         assert_eq!(rig.all(), vec![]);
+        assert!(!rig.e.points());
         // The first press shows where the pointer is instead of pressing
         // something unseen.
         rig.tap(Button::A);
@@ -1901,6 +1904,7 @@ mod tests {
         rig.room.off = false;
         rig.show(in_app("firefox", true));
         rig.point(0.5, 0.5);
+        assert!(rig.e.points());
         rig.all();
         rig.tap(Button::Up);
         assert_eq!(rig.did(), key(KEY_UP));

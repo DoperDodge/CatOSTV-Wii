@@ -30,6 +30,8 @@ pub struct Link {
     read_at: Option<Instant>,
     /// Something changed since the last look.
     stale: bool,
+    /// The remotes that were there at the last look, by address.
+    known: Vec<String>,
     /// Counts the searches: what an older one still says is not news.
     searches: u64,
     leash: Option<Leash>,
@@ -42,14 +44,19 @@ impl Link {
         self.stale = true;
     }
 
-    /// Look again if something changed. True when a remote came or went.
+    /// Look again if something changed. True when a remote came or went,
+    /// also when [`follow`](Self::follow) was the first to read it.
     pub fn catch_up(&mut self, info: &mut WiiInfo) -> bool {
-        if !std::mem::take(&mut self.stale) {
+        if std::mem::take(&mut self.stale) {
+            *info = read();
+        }
+        let remotes = info.status.iter().flat_map(|s| &s.remotes);
+        let there = remotes.map(|r| &r.address);
+        if there.clone().eq(&self.known) {
             return false;
         }
-        let before = remotes(info);
-        *info = read();
-        remotes(info) != before
+        self.known = there.cloned().collect();
+        true
     }
 
     /// Ask the service for what the open page needs. Call it every frame; it
@@ -138,15 +145,6 @@ impl Link {
     }
 }
 
-/// Which remotes are there.
-fn remotes(info: &WiiInfo) -> Vec<String> {
-    info.status
-        .iter()
-        .flat_map(|s| &s.remotes)
-        .map(|r| r.address.clone())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,6 +182,30 @@ mod tests {
             vec![Control::Capture(Capture::Off)]
         );
         assert_eq!(l.asks(WiiWatch::Off, at(2000)), vec![]);
+    }
+
+    #[test]
+    fn a_remote_that_came_or_went_is_news_whoever_reads_it_first() {
+        use catostv_core::wiimote::status::Remote;
+        let mut l = Link::default();
+        let mut info = WiiInfo::default();
+        assert!(!l.catch_up(&mut info));
+        // The open page read the status before the message came.
+        let there = Status {
+            remotes: vec![Remote {
+                address: "00:1f:32:aa:bb:cc".into(),
+                ..Remote::default()
+            }],
+            ..Status::default()
+        };
+        info.status = Some(there.clone());
+        assert!(l.catch_up(&mut info));
+        assert!(!l.catch_up(&mut info));
+        info.status = Some(Status::default());
+        assert!(l.catch_up(&mut info));
+        // The service ended: nobody knows, and nothing new.
+        info.status = None;
+        assert!(!l.catch_up(&mut info));
     }
 
     #[test]

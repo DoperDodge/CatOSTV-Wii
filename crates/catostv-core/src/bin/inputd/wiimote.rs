@@ -47,6 +47,13 @@ const RETRY: f64 = 1.0;
 /// A camera that did not start.
 const CAMERA_RETRY: f64 = 5.0;
 const BATTERY_EVERY: f64 = 60.0;
+/// The driver needs a moment until it can say something about the battery of
+/// a new remote.
+const BATTERY_FIRST: f64 = 0.5;
+const BATTERY_AGAIN: f64 = 1.5;
+const BATTERY_TRIES: u8 = 4;
+/// udev needs a moment until a new device may be opened.
+const PATIENCE: f64 = 2.0;
 /// A remote that did not switch off is told again after this long.
 const OFF_RETRY: f64 = 60.0;
 /// The pointer looks like a hand this much longer than the last remote is
@@ -274,6 +281,8 @@ struct Remote {
     camera_retry: f64,
     battery: Option<u8>,
     battery_at: f64,
+    /// How often it is still asked before its first answer; then 0.
+    battery_tries: u8,
     lights: Vec<PathBuf>,
     can_light: bool,
     /// Not told to switch off before this.
@@ -308,7 +317,7 @@ struct Service<S: Sink> {
     /// HID devices of more remotes than there can be.
     ignored: HashSet<PathBuf>,
     /// Devices that could not be opened, and how often.
-    refused: HashMap<PathBuf, u8>,
+    refused: Refused,
     start: Instant,
     watch: Option<Watch>,
     control: Option<UnixDatagram>,
@@ -347,6 +356,22 @@ fn settled(s: &Status) -> Status {
     s
 }
 
+/// Devices that could not be opened: since when, and whether that was said.
+#[derive(Default)]
+struct Refused(HashMap<PathBuf, (f64, bool)>);
+
+impl Refused {
+    /// Whether to say it now: when it lasts, and once.
+    fn worth_saying(&mut self, path: &Path, now: f64) -> bool {
+        let (since, said) = self.0.entry(path.into()).or_insert((now, false));
+        now - *since >= PATIENCE && !std::mem::replace(said, true)
+    }
+
+    fn keep(&mut self, there: impl Fn(&Path) -> bool) {
+        self.0.retain(|path, _| there(path));
+    }
+}
+
 impl<S: Sink> Service<S> {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -380,7 +405,7 @@ impl<S: Sink> Service<S> {
             remotes: Vec::new(),
             serial: 0,
             ignored: HashSet::new(),
-            refused: HashMap::new(),
+            refused: Refused::default(),
             start: Instant::now(),
             watch,
             control,
@@ -432,7 +457,7 @@ impl<S: Sink> Service<S> {
         let found = parts::find(&self.dev_dir, &self.sys_dir);
         self.ignored.retain(|h| found.iter().any(|f| f.hid == *h));
         self.refused
-            .retain(|p, _| found.iter().any(|f| f.parts.iter().any(|(_, q)| q == p)));
+            .keep(|p| found.iter().any(|f| f.parts.iter().any(|(_, q)| q == p)));
         // What is not there any more is gone, whether reading it has failed
         // yet or not.
         let mut i = 0;
@@ -470,12 +495,9 @@ impl<S: Sink> Service<S> {
         }
     }
 
-    /// A device could not be opened. The first times that may be because udev
-    /// is not done with it yet; after that it is said, once.
-    fn refuse(&mut self, path: &Path, node: Node, e: &io::Error) {
-        let times = self.refused.entry(path.into()).or_insert(0);
-        *times = times.saturating_add(1);
-        if *times == 3 {
+    /// A device could not be opened.
+    fn refuse(&mut self, path: &Path, node: Node, e: &io::Error, now: f64) {
+        if self.refused.worth_saying(path, now) {
             log(&format!(
                 "cannot open a Wii Remote's {node:?} device: {e} (is the user in the 'input' group?); will retry"
             ));
@@ -494,7 +516,7 @@ impl<S: Sink> Service<S> {
             Ok(o) => o,
             Err(e) => {
                 self.scan_at = Some(now + RETRY);
-                return self.refuse(&path, Node::Core, &e);
+                return self.refuse(&path, Node::Core, &e, now);
             }
         };
         let first = self.seat.is_empty();
@@ -531,8 +553,8 @@ impl<S: Sink> Service<S> {
             camera_starting: false,
             camera_retry: 0.0,
             battery: None,
-            // The driver is still busy getting to know the remote.
-            battery_at: now + 3.0,
+            battery_at: now + BATTERY_FIRST,
+            battery_tries: BATTERY_TRIES,
             lights: Vec::new(),
             can_light: false,
             off_at: 0.0,
@@ -669,7 +691,7 @@ impl<S: Sink> Service<S> {
                         Ok(file) => self.add(i, node, path, file, now),
                         Err(e) => {
                             self.remotes[i].retry = now + RETRY;
-                            self.refuse(&path, node, &e);
+                            self.refuse(&path, node, &e, now);
                         }
                     },
                     _ => {}
@@ -746,11 +768,17 @@ impl<S: Sink> Service<S> {
         match done {
             Done::Battery(serial, percent) => {
                 if let Some(i) = find(&self.remotes, serial) {
-                    let bars = percent.map(battery_bars);
-                    if self.remotes[i].battery != bars {
-                        self.remotes[i].battery = bars;
-                        self.news = true;
+                    let r = &mut self.remotes[i];
+                    let (before, awaited) = (r.battery, r.battery_tries > 0);
+                    r.battery = percent.map(battery_bars);
+                    r.battery_tries = match r.battery {
+                        Some(_) => 0,
+                        None => r.battery_tries.saturating_sub(1),
+                    };
+                    if r.battery_tries > 0 {
+                        r.battery_at = now + BATTERY_AGAIN;
                     }
+                    self.news |= awaited || r.battery != before;
                 }
             }
             Done::Camera(serial, result) => {
@@ -921,6 +949,7 @@ impl<S: Sink> Service<S> {
                         kind: r.about.kind,
                         address: r.about.address.clone(),
                         battery: r.battery,
+                        battery_awaited: r.battery_tries > 0,
                         extension: match e.current_extension() {
                             Extension::None => r.plugged,
                             known => known,
@@ -946,6 +975,7 @@ impl<S: Sink> Service<S> {
                         },
                         profile: e.profile().id.clone(),
                         owner: self.seat.owner() == Some(r.id),
+                        points: e.points(),
                         rumble: r.can_rumble,
                         lights: r.can_light,
                     })
@@ -1476,6 +1506,54 @@ mod tests {
         rig.run(0.6);
         assert!(!rig.did(&Out::Shell(ShellCommand::NavRight)), "still held");
         rig.until("not in the status", |r| r.status().remotes.is_empty());
+    }
+
+    #[test]
+    fn the_battery_is_asked_for_until_there_is_an_answer() {
+        let mut rig = Rig::new("battery");
+        rig.remote(3, "a");
+        rig.until("in the status", |r| {
+            r.dir.join("status").exists() && r.status().remotes.len() == 1
+        });
+        assert!(rig.status().remotes[0].battery_awaited);
+        // The driver makes that part a moment later than the buttons.
+        rig.until("asked in vain", |r| {
+            r.s.remotes[0].battery_tries < BATTERY_TRIES
+        });
+        assert!(rig.status().remotes[0].battery_awaited);
+        rig.write("hid/a/power_supply/wiimote_battery_x/capacity", "80\n");
+        rig.until("an answer", |r| r.status().remotes[0].battery == Some(4));
+        assert!(!rig.status().remotes[0].battery_awaited);
+        // Later on it stops answering: what it said is not true for ever.
+        rig.write("hid/a/power_supply/wiimote_battery_x/capacity", "?\n");
+        rig.until("no answer", |r| {
+            r.s.remotes[0].battery_at = 0.0;
+            r.status().remotes[0].battery.is_none()
+        });
+        assert!(!rig.status().remotes[0].battery_awaited);
+        // One that never says anything is not waited for much longer.
+        rig.remote(8, "bb");
+        rig.until("given up", |r| {
+            let new = r.s.remotes.last_mut().unwrap();
+            new.battery_at = 0.0;
+            let s = r.status();
+            s.remotes.len() == 2 && !s.remotes[1].battery_awaited
+        });
+    }
+
+    #[test]
+    fn a_device_that_stays_closed_is_reported_once() {
+        let mut r = Refused::default();
+        let path = Path::new("/dev/input/event7");
+        // udev opens it to us a moment after it appears.
+        for i in 0..39 {
+            assert!(!r.worth_saying(path, 10.0 + f64::from(i) * 0.05));
+        }
+        assert!(r.worth_saying(path, 12.0));
+        assert!(!r.worth_saying(path, 13.0));
+        // The next remote's has the same name.
+        r.keep(|p| p != path);
+        assert!(!r.worth_saying(path, 20.0));
     }
 
     #[test]

@@ -125,6 +125,8 @@ pub struct Remote {
     pub address: String,
     /// Bars, 0 to 4; `None` = not reported.
     pub battery: Option<u8>,
+    /// Its first answer about the battery is still to come.
+    pub battery_awaited: bool,
     pub extension: Extension,
     pub motionplus: bool,
     pub camera: CameraState,
@@ -145,6 +147,9 @@ pub struct Remote {
     pub profile: String,
     /// This one moves the hand.
     pub owner: bool,
+    /// It has a sensor bar to point with, or is turned instead, so its
+    /// arrows are arrows in mouse mode too.
+    pub points: bool,
     pub rumble: bool,
     pub lights: bool,
 }
@@ -156,6 +161,7 @@ impl Default for Remote {
             kind: Kind::Remote,
             address: String::new(),
             battery: None,
+            battery_awaited: false,
             extension: Extension::None,
             motionplus: false,
             camera: CameraState::Off,
@@ -169,6 +175,7 @@ impl Default for Remote {
             sticks: [(0.0, 0.0); 2],
             profile: Builtin::Standard.id().into(),
             owner: false,
+            points: false,
             rumble: false,
             lights: false,
         }
@@ -203,7 +210,7 @@ impl Status {
         for r in &self.remotes {
             t += &format!(
                 "remote={}\nkind={}\naddress={}\nextension={}\nmotionplus={}\ncamera={}\n\
-                 bar={}\nroll={:.1}\nprofile={}\nowner={}\nrumble={}\nlights={}\n",
+                 bar={}\nroll={:.1}\nprofile={}\nowner={}\npoints={}\nrumble={}\nlights={}\n",
                 r.id,
                 r.kind.revision(),
                 r.address,
@@ -214,11 +221,14 @@ impl Status {
                 r.roll,
                 r.profile,
                 r.owner,
+                r.points,
                 r.rumble,
                 r.lights,
             );
             if let Some(b) = r.battery {
                 t += &format!("battery={b}\n");
+            } else if r.battery_awaited {
+                t += "battery=?\n";
             }
             for (x, y) in &r.dots {
                 t += &format!("dot={x} {y}\n");
@@ -303,7 +313,10 @@ impl Remote {
         match key {
             "kind" => self.kind = Kind::of(&format!("Nintendo {v}")).unwrap_or(Kind::Remote),
             "address" => self.address = v.into(),
-            "battery" => self.battery = v.parse().ok().filter(|b| *b <= 4),
+            "battery" => {
+                self.battery = v.parse().ok().filter(|b| *b <= 4);
+                self.battery_awaited = v == "?";
+            }
             "extension" => self.extension = Extension::parse(v),
             "motionplus" => self.motionplus = yes,
             "camera" => self.camera = CameraState::parse(v),
@@ -311,6 +324,7 @@ impl Remote {
             "roll" => self.roll = v.parse().unwrap_or(0.0),
             "profile" => self.profile = v.into(),
             "owner" => self.owner = yes,
+            "points" => self.points = yes,
             "rumble" => self.rumble = yes,
             "lights" => self.lights = yes,
             "dot" => {
@@ -422,6 +436,7 @@ mod tests {
                     kind: Kind::RemotePlus,
                     address: "e0:e7:51:00:11:22".into(),
                     battery: Some(3),
+                    battery_awaited: false,
                     extension: Extension::Nunchuk,
                     motionplus: true,
                     camera: CameraState::On,
@@ -438,10 +453,16 @@ mod tests {
                     sticks: [(0.5, -1.0), (0.0, 0.0)],
                     profile: "user-1".into(),
                     owner: true,
+                    points: true,
                     rumble: true,
                     lights: false,
                 },
                 Remote::default(),
+                Remote {
+                    id: 3,
+                    battery_awaited: true,
+                    ..Remote::default()
+                },
             ],
         };
         assert_eq!(Status::parse(&full.encode()), full);

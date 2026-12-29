@@ -331,9 +331,16 @@ impl Mouse {
                 m.reset();
             }
             log("mouse mode on");
+            // (With a Wii Remote that points, arrows and Back are the app's.)
+            let points = catostv_core::wiimote::status::Status::read()
+                .is_some_and(|s| s.main().is_some_and(|r| r.points));
             notify(
                 "Mouse pointer on",
-                "Arrows move it, OK clicks, Back turns it off.",
+                if points {
+                    "Point with the Wii Remote. The Control Center turns it off."
+                } else {
+                    "Arrows move it, OK clicks, Back turns it off."
+                },
             );
         } else if !want && self.on {
             self.leave(watcher, pads, false);

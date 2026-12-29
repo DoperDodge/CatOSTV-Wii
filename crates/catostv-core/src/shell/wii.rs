@@ -117,11 +117,12 @@ pub fn controls(p: &Profile) -> Vec<Trigger> {
     v
 }
 
-/// "Battery 3 of 4", or that the remote did not say.
-pub fn battery_text(bars: Option<u8>, tr: Tr) -> String {
-    match bars {
+/// "Battery 3 of 4", or that the remote did not say. Nothing at first.
+pub fn battery_text(r: &Remote, tr: Tr) -> String {
+    match r.battery {
         Some(0) => tr("Battery empty"),
         Some(n) => tr("Battery %1 of 4").replace("%1", &n.to_string()),
+        None if r.battery_awaited => String::new(),
         None => tr("Battery not reported"),
     }
 }
@@ -130,8 +131,9 @@ pub fn battery_text(bars: Option<u8>, tr: Tr) -> String {
 fn details(r: &Remote, tr: Tr) -> String {
     let mut v = vec![
         tr("Player %1").replace("%1", &r.id.to_string()),
-        battery_text(r.battery, tr),
+        battery_text(r, tr),
     ];
+    v.retain(|t| !t.is_empty());
     if r.extension != Extension::None {
         v.push(tr(r.extension.label()));
     }

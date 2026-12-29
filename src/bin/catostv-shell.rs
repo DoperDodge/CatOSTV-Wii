@@ -5480,7 +5480,8 @@ impl eframe::App for ShellApp {
         let due = self
             .last_refresh
             .is_none_or(|t| t.elapsed().as_secs_f64() > every);
-        if due {
+        // (One that is asked for while another runs comes after it.)
+        if due && !self.refreshing {
             self.last_refresh = Some(Instant::now());
             self.refresh_system();
         }

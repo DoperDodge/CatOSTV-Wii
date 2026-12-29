@@ -330,6 +330,9 @@ fn the_page_says_what_is_known_and_no_more() {
         row(&s, &f, WiiRow::Remote(0)).subtitle,
         "Player 1 · Battery not reported"
     );
+    // It has only just connected: not a word about it until it was asked.
+    status(&mut f).remotes[0].battery_awaited = true;
+    assert_eq!(row(&s, &f, WiiRow::Remote(0)).subtitle, "Player 1");
     // BlueZ's list is a few seconds behind: it is there all the same, once.
     f.sys.bt_devices.clear();
     f.sys.bt_details.clear();

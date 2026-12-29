@@ -95,8 +95,11 @@ fn remote(r: &Remote, config: &Config) -> Vec<(&'static str, String)> {
     vec![
         (
             "Battery",
-            r.battery
-                .map_or("not reported".into(), |b| format!("{b} of 4")),
+            match r.battery {
+                Some(b) => format!("{b} of 4"),
+                None if r.battery_awaited => "not asked yet".into(),
+                None => "not reported".into(),
+            },
         ),
         ("Plugged in", plug.into()),
         ("MotionPlus", yes_no(r.motionplus).into()),
@@ -114,6 +117,7 @@ fn remote(r: &Remote, config: &Config) -> Vec<(&'static str, String)> {
 /// A shipped set by its name; what a user's own is called is theirs.
 fn buttons(config: &Config, id: &str) -> String {
     match config.get(id) {
+        Some(p) if p.builtin().is_some() && p.is_changed() => format!("{}, changed", p.name),
         Some(p) if p.builtin().is_some() => p.name.clone(),
         Some(p) => format!("own set, {} controls", p.bindings.len()),
         None => "unknown".into(),
@@ -216,10 +220,17 @@ mod tests {
     fn everything_an_issue_needs() {
         let mut config = Config::default();
         config.duplicate("standard", "Anna's buttons").unwrap();
+        config.get_mut("tv").unwrap().bindings.pop();
         let own = config.profiles.last().unwrap().id.clone();
         config.apps.insert("secret-app".into(), own.clone());
         let mut status = status();
         status.remotes[1].profile = own;
+        status.remotes.push(Remote {
+            id: 3,
+            battery_awaited: true,
+            profile: "tv".into(),
+            ..Remote::default()
+        });
         let known = [
             device("Nintendo RVL-CNT-01-TR"),
             device("Nintendo RVL-CNT-01"),
@@ -250,6 +261,8 @@ mod tests {
              Plugged in nothing\n  MotionPlus no\n  \
              Infrared   No IR signal detected, lights seen: 0\n  \
              Hand       another remote's\n  Buttons    own set, ",
+            "\nPlayer 3: Wii Remote (RVL-CNT-01)\n  Battery    not asked yet\n",
+            "  Buttons    TV navigation, changed\n",
             "\nSettings\n  Buttons    CatosTV; own sets: 1; apps with their own choice: 1\n  \
              Pointer    on, sensor bar below, not calibrated, turning without the bar: no\n",
             "  In apps    With a Wii Remote\n  Turns off  after 15 minutes\n",

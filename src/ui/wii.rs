@@ -200,6 +200,12 @@ fn ir_colour(ir: Infrared) -> Option<theme::Rgb> {
     }
 }
 
+/// How far a remote is turned.
+fn turned(degrees: f64) -> String {
+    // (Not "-0".)
+    format!("{}°", degrees.round() as i32)
+}
+
 /// Four bars, as many as the remote reports; none drawn when it does not.
 fn battery(c: &C, x: f32, cy: f32, bars: Option<u8>) -> f32 {
     let edge = theme::text2();
@@ -957,16 +963,9 @@ fn pair(c: &C, v: &ShellView, d: &WiiDialog, step: &WiiPairStep, index: usize) {
             let label = tr("Player %1").replace("%1", &player.to_string());
             line(c, end + 6.0, y + 58.0, &label, 16.0, quiet, Weight::Medium);
             let level = r.and_then(|r| r.battery);
+            let text = r.map_or_else(String::new, |r| battery_text(r, &tr));
             let end = battery(c, tx, y + 94.0, level);
-            line(
-                c,
-                end + 20.0,
-                y + 94.0,
-                &battery_text(level, &tr),
-                16.0,
-                quiet,
-                Weight::Medium,
-            );
+            line(c, end + 20.0, y + 94.0, &text, 16.0, quiet, Weight::Medium);
             prose(
                 c,
                 tx,
@@ -1051,7 +1050,7 @@ fn remote_sheet(c: &C, v: &ShellView, d: &WiiDialog, address: &str, index: usize
         ty += 38.0;
         battery(c, x, ty, r.battery);
         ty += 24.0;
-        let text = battery_text(r.battery, &tr);
+        let text = battery_text(r, &tr);
         ty += prose(c, x, ty - 4.0, 200.0, &text, quiet) + 18.0;
         if r.extension != Extension::None {
             line(
@@ -1200,11 +1199,11 @@ fn test(
         "MotionPlus",
         &tr(if r.motionplus { "Yes" } else { "No" }),
     );
-    fact(2, "Turned by", &format!("{:.0}°", r.roll));
+    fact(2, "Turned by", &turned(r.roll));
     fact(3, "Profile", &profile);
     let by = fy + 4.0 * 34.0 + 12.0;
     let end = battery(c, fx, by, r.battery);
-    let text = battery_text(r.battery, &tr);
+    let text = battery_text(r, &tr);
     line(c, end + 16.0, by, &text, 15.0, quiet, Weight::Medium);
 
     infrared(c, (vx, y), 420.0, r);

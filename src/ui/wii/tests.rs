@@ -557,6 +557,13 @@ fn scenes(mut show: impl FnMut(&str, World)) {
     });
 }
 
+#[test]
+fn a_level_remote_is_not_turned_by_minus_nothing() {
+    for (roll, text) in [(-0.4, "0°"), (0.4, "0°"), (-12.6, "-13°"), (180.0, "180°")] {
+        assert_eq!(super::turned(roll), text);
+    }
+}
+
 /// Texts that only show up in states without a scene of their own.
 fn other_texts() {
     let actions = Group::ALL.iter().flat_map(|g| g.actions());

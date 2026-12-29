@@ -1926,12 +1926,13 @@ mod tests {
     fn what_was_unplugged_leaves_no_name_behind() {
         let mut rig = Rig::new("unplugged");
         let told = |r: &mut Rig| r.status().remotes.first().map(|r| r.extension);
-        // One look, and none by itself until the next.
+        // One look and what everybody hears of it. None by itself until the
+        // next.
         let look = |r: &mut Rig| {
-            r.s.look_at = 0.0;
+            (r.s.look_at, r.s.status_at, r.s.news) = (0.0, 0.0, false);
             r.s.turn(Some(0.0)).unwrap();
             r.s.look_at = f64::INFINITY;
-            r.s.status().remotes[0].extension
+            told(r).unwrap()
         };
         rig.until("a first status", |r| r.dir.join("status").exists());
         rig.remote(1, "a");
@@ -1952,10 +1953,8 @@ mod tests {
         rig.write("hid/a/extension", "unknown\n");
         assert_eq!(look(&mut rig), Extension::None);
         assert_eq!(look(&mut rig), Extension::Other);
-        rig.until("named", |r| told(r) == Some(Extension::Other));
         rig.write("hid/a/extension", "none\n");
         assert_eq!(look(&mut rig), Extension::None);
-        rig.until("no name", |r| told(r) == Some(Extension::None));
     }
 
     #[test]

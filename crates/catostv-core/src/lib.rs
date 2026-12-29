@@ -32,6 +32,7 @@
 //! | Casting         | `dlna` (MediaRenderer), `mpv` (player), `dial` (YouTube) |
 //! | Phone remote    | `remote` (web remote), `kdeconnect` (KDE Connect)    |
 //! | Wii Remote      | `wiimote` (buttons, pointer, profiles, engine)       |
+//! | Streaming       | `providers` (services, test records, websites)       |
 
 pub mod env;
 pub mod error;
@@ -61,6 +62,7 @@ pub mod install;
 
 pub mod apps;
 pub mod lifecycle;
+pub mod providers;
 
 pub mod android;
 pub mod catos_apps;

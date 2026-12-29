@@ -801,6 +801,7 @@ pub fn rows_for(cat: Category, ctx: &ShellContext, apps_filter: &str) -> Vec<Row
                             match a.entry.source {
                                 AppSource::Flatpak { .. } => "Flatpak",
                                 AppSource::Android { .. } => "Android",
+                                AppSource::Website { .. } => "Website",
                                 AppSource::Configured => "",
                             }
                         };

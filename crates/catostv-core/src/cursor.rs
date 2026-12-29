@@ -64,12 +64,14 @@ pub fn is_own_device(name: &str) -> bool {
 // ----------------------------------------------------------- which apps
 
 /// Does mouse mode start on for this app when the user has not chosen?
-/// On for Linux desktop apps from the Store, off for apps that work with a
-/// remote or controller (the Store's list says which), for games, and for
-/// everything that is not a Flatpak (CatosTV's own apps, Android).
+/// On for Linux desktop apps from the Store and for websites, off for apps
+/// that work with a remote or controller (the Store's list says which), for
+/// games, and for everything else (CatosTV's own apps, Android).
 pub fn starts_on(app: &crate::apps::AppEntry) -> bool {
-    let crate::apps::AppSource::Flatpak { app_id } = &app.source else {
-        return false;
+    let app_id = match &app.source {
+        crate::apps::AppSource::Website { .. } => return true,
+        crate::apps::AppSource::Flatpak { app_id } => app_id,
+        _ => return false,
     };
     if crate::flatpak::CURATED.iter().any(|c| c.id == app_id) {
         return crate::flatpak::NEEDS_MOUSE.contains(&app_id.as_str());
@@ -448,7 +450,11 @@ mod tests {
         assert!(!starts_on(&flatpak("tv.kodi.Kodi")));
         assert!(!starts_on(&flatpak("com.valvesoftware.Steam")));
         assert!(!starts_on(&flatpak("com.moonlight_stream.Moonlight")));
-        // Not a Flatpak: off.
+        // A website is made for a mouse.
+        assert!(starts_on(&entry(AppSource::Website {
+            service: "netflix".into(),
+        })));
+        // Everything else: off.
         assert!(!starts_on(&entry(AppSource::Configured)));
         assert!(!starts_on(&entry(AppSource::Android {
             package: "org.smarttube.stable".into(),

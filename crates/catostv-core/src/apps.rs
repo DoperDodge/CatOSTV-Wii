@@ -58,6 +58,9 @@ pub enum AppSource {
     Flatpak { app_id: String },
     /// An Android app inside Waydroid (`waydroid app launch <package>`).
     Android { package: String },
+    /// A streaming service's website in Firefox (`providers::website`);
+    /// `service` is its id in the catalog.
+    Website { service: String },
 }
 
 impl AppEntry {

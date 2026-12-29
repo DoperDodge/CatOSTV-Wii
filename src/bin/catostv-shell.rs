@@ -28,10 +28,11 @@ use catostv_core::input::{Action, InputMapper};
 use catostv_core::ipc::{self, ShellCommand};
 use catostv_core::jellyfin::{self as jf, Item};
 use catostv_core::key_mapper;
-use catostv_core::lifecycle::{AppManager, LaunchResult, LifecycleEvent};
+use catostv_core::lifecycle::{AppManager, AppState, LaunchResult, LifecycleEvent};
 use catostv_core::net::{self, WifiNetwork};
 use catostv_core::prefs::{self, UiPrefs};
 use catostv_core::process::{Cmd, Runner, SystemRunner, find_executable};
+use catostv_core::providers::website;
 use catostv_core::settings::{AppView, RemoteInfo, ShellContext, SystemSnapshot};
 use catostv_core::shell::wii::{RUMBLE_MS, WiiEffect, WiiWatch};
 use catostv_core::shell::{Effect, Page, Shell, StoreItem, StoreJob, Target};
@@ -899,6 +900,9 @@ struct ShellApp {
     /// Only its exit switches the TV back to the shell.
     foreground: Option<String>,
     pending_restart: HashSet<String>,
+    /// Websites taken off this TV while Firefox was still closing: its app
+    /// id → the service. The profile goes when Firefox is gone.
+    pending_forget: HashMap<String, String>,
     /// The Waydroid session was started by this shell instance (once, at
     /// start-up or right after setup) so Android apps open without delay.
     android_started: bool,
@@ -1275,6 +1279,7 @@ impl ShellApp {
             playback_reading: false,
             foreground: None,
             pending_restart: HashSet::new(),
+            pending_forget: HashMap::new(),
             android_started: false,
             android_home: Vec::new(),
             android_running: Vec::new(),
@@ -1335,6 +1340,7 @@ impl ShellApp {
         };
         let (tx, ctx) = app.jobs.sender();
         let watch = app.watch.clone();
+        app.empty_website_trash();
         let _ = key_mapper::set_capture(false);
         let config = compositor::config_path(&app.home);
         if config.is_file() || !app.prefs.key_map.is_empty() {
@@ -1559,6 +1565,7 @@ impl ShellApp {
     fn rebuild_apps(&mut self) {
         let mut apps =
             catostv_core::apps::merge(&self.configured, &self.discovered, |a| a.is_installed());
+        apps.extend(website::entries(&self.prefs.websites, &apps, &self.home));
         // Apps whose program is missing are not shown at all;
         // a running one stays so it can be resumed/closed.
         apps.retain(|a| a.is_installed() || self.mgr().is_running(&a.id));
@@ -1584,6 +1591,40 @@ impl ShellApp {
                 running: self.mgr().is_running(&entry.id),
             })
             .collect();
+    }
+
+    /// Take a service's website off this TV: the app, and everything
+    /// Firefox keeps for it, which signs out there.
+    fn remove_website(&mut self, ctx: &egui::Context, service: &str) {
+        self.prefs.websites.retain(|w| w.id != service);
+        self.save_prefs(ctx);
+        let id = website::app_id(service);
+        self.pending_restart.remove(&id);
+        // Firefox writes there until it is gone (`handle_lifecycle`).
+        if self.mgr().close(&id) {
+            self.pending_forget.insert(id, service.to_string());
+        } else {
+            self.forget_website(ctx, service);
+        }
+        self.rebuild_apps();
+    }
+
+    fn forget_website(&mut self, ctx: &egui::Context, service: &str) {
+        if let Err(e) = website::forget(&self.home, service) {
+            eprintln!("catostv-shell: removing {service}: {e}");
+            self.show_toast(ctx, &e.to_string());
+        }
+        self.empty_website_trash();
+    }
+
+    fn empty_website_trash(&self) {
+        let home = self.home.clone();
+        self.jobs.spawn(move || {
+            if let Err(e) = website::empty_trash(&home) {
+                eprintln!("catostv-shell: deleting a removed website: {e}");
+            }
+            Msg::Nothing
+        });
     }
 
     fn save_hidden_prefs(&mut self, ctx: &egui::Context, prefs: prefs::UiPrefs) -> bool {
@@ -2090,6 +2131,7 @@ impl ShellApp {
                     .cloned()
                     .unwrap_or_else(|| app_id.clone()),
             ),
+            AppSource::Website { service } => Some(website::app_id(service)),
             AppSource::Configured => self.windows.get(id).cloned(),
         }
     }
@@ -2133,6 +2175,22 @@ impl ShellApp {
         }
         if let AppSource::Android { package } = &app.source {
             return self.android(ctx, AndroidTask::Launch(package.clone()));
+        }
+        if let AppSource::Website { service } = &app.source {
+            // Firefox doesn't start with a profile its last run still has.
+            if self.mgr().state(&app.id) == AppState::Closing {
+                self.pending_restart.insert(app.id.clone());
+                return;
+            }
+            let ready = match self.prefs.website(service) {
+                Some(site) => website::prepare(&self.home, site),
+                None => return,
+            };
+            if let Err(e) = ready {
+                self.end_launch();
+                self.show_toast(ctx, &e.to_string());
+                return;
+            }
         }
         let before: HashSet<String> = if self.appliance {
             catostv_core::toplevel::list()
@@ -2741,6 +2799,7 @@ impl ShellApp {
                             }
                         });
                     }
+                    AppSource::Website { service } => self.remove_website(ctx, &service),
                     AppSource::Configured => {}
                 }
             }
@@ -5055,10 +5114,15 @@ impl ShellApp {
     fn handle_lifecycle(&mut self, ctx: &egui::Context, ev: LifecycleEvent) {
         eprintln!("catostv: app lifecycle {ev:?}");
         let id = ev.id().to_string();
+        if let Some(service) = self.pending_forget.remove(&id) {
+            self.forget_website(ctx, &service);
+        }
         // The app ended: its launch screen too (its window may never have
         // been noticed).
+        let mut opening = false;
         if self.launching.as_ref().is_some_and(|(l, _)| *l == id) {
             self.launching = None;
+            opening = true;
         }
         if self.launch_end.as_ref().is_some_and(|(l, _)| *l == id) {
             self.launch_end = None;
@@ -5073,6 +5137,10 @@ impl ShellApp {
         match ev {
             LifecycleEvent::Closed { .. } if self.pending_restart.remove(&id) => {
                 if let Some(i) = self.apps.iter().position(|a| a.id == id) {
+                    // Opened while it was closing: this start is that one.
+                    if opening {
+                        self.launching = Some((id.clone(), Instant::now()));
+                    }
                     self.launch(ctx, i);
                 }
             }

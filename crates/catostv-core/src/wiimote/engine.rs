@@ -390,6 +390,10 @@ impl Engine {
             }
         }
         self.show(now, &mut out);
+        if self.pose.is_none() {
+            // CatosTV hides a pointer that nobody moves, an app doesn't.
+            self.hide(&mut out);
+        }
         out
     }
 
@@ -1519,20 +1523,32 @@ impl Engine {
         self.pressed_at
     }
 
-    /// This remote moves the hand from now on, or no longer does.
-    pub fn own_the_hand(&mut self, owner: bool, now: f64) -> Vec<Out> {
+    /// This remote moves the hand from now on. The last one left the pointer
+    /// there.
+    pub fn take_the_hand(&mut self, left: Option<(f64, f64)>, now: f64) -> Vec<Out> {
         let mut out = Vec::new();
-        if self.owner != owner {
-            self.owner = owner;
-            if !owner {
-                self.hide(&mut out);
-                // Where the pointer is now is another remote's business.
-                self.placed = None;
-                self.parked = true;
-            }
-            self.show(now, &mut out);
-        }
+        self.owner = true;
+        self.placed = left;
+        self.parked = left.is_none();
+        self.show(now, &mut out);
         out
+    }
+
+    /// Another one does.
+    pub fn give_the_hand(&mut self, now: f64) -> Vec<Out> {
+        let mut out = Vec::new();
+        self.owner = false;
+        self.hide(&mut out);
+        self.show(now, &mut out);
+        out
+    }
+
+    /// Where this remote left the pointer, unless it is out of sight. From now
+    /// on that is another one's business.
+    pub fn leave_pointer(&mut self) -> Option<(f64, f64)> {
+        let left = self.placed.take().filter(|_| !self.parked);
+        self.parked = true;
+        left
     }
 }
 
@@ -2061,6 +2077,16 @@ mod tests {
         assert_eq!(rig.all(), vec![Out::Park]);
         rig.run(1.0);
         assert_eq!(rig.all(), vec![]);
+        // It was hidden in CatosTV, and an app opens that may have it.
+        rig.show(in_shell());
+        rig.point(0.5, 0.5);
+        rig.r.yaw = 1.2;
+        rig.run(1.0);
+        rig.all();
+        rig.show(in_app("firefox", true));
+        assert_eq!(rig.all(), vec![Out::Park]);
+        rig.point(0.5, 0.5);
+        assert!(rig.e.hand().is_some());
     }
 
     #[test]
@@ -2976,7 +3002,11 @@ mod tests {
                     rig.outs.extend(rig.e.extension(e, rig.now));
                 }
                 18 => rig.outs.extend(rig.e.release(rig.now)),
-                _ => rig.outs.extend(rig.e.own_the_hand(any(3) > 0, rig.now)),
+                _ if any(3) == 0 => rig.outs.extend(rig.e.give_the_hand(rig.now)),
+                _ => {
+                    let left = rig.e.leave_pointer();
+                    rig.outs.extend(rig.e.take_the_hand(left, rig.now));
+                }
             }
             // As the device side does it: never sooner than in a moment.
             let end = rig.now + [0.0, 0.04, 0.3, 1.0, 9.0][any(5)];

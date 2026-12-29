@@ -143,7 +143,9 @@ goes there when the Home button is held for 1.5 seconds.
 **Several remotes** (`seat.rs`): up to four, one per player light. Each has its own
 buttons and its own game controller. There is one hand; the remote whose button was
 pressed last moves it. OK on another one that sees the bar only brings its hand: it
-would press what the first one has selected.
+would press what the first one has selected. The place of the system's pointer goes
+from one to the next (and stays with the seat when a remote is switched off), so that
+it is put out of sight when an app opens, whoever moved it last.
 
 **Batteries.** The camera runs only while a hand is wanted and sleeps after five
 minutes without use. The remote is disconnected after 15 minutes (a setting), which

@@ -42,6 +42,9 @@ pub struct Seat {
     capture: Capture,
     remotes: Vec<Remote>,
     owner: Option<Id>,
+    /// Where a hand that is gone left the pointer. CatosTV hides it there; an
+    /// app would show it.
+    left: Option<(f64, f64)>,
     /// How many buttons hold it, on all remotes.
     down: HashMap<Shared, u8>,
 }
@@ -57,6 +60,7 @@ impl Seat {
             capture: Capture::Off,
             remotes: Vec::new(),
             owner: None,
+            left: None,
             down: HashMap::new(),
         }
     }
@@ -87,8 +91,12 @@ impl Seat {
         let id = (1..=MAX).find(|n| self.remotes.iter().all(|r| r.id != *n))?;
         let mut engine = Engine::new(self.config.clone(), self.screen.clone(), now);
         engine.capture(self.capture, now);
-        engine.own_the_hand(self.owner.is_none(), now);
-        self.owner.get_or_insert(id);
+        if self.owner.is_none() {
+            self.owner = Some(id);
+            engine.take_the_hand(self.left.take(), now);
+        } else {
+            engine.give_the_hand(now);
+        }
         self.remotes.push(Remote {
             id,
             engine,
@@ -107,6 +115,7 @@ impl Seat {
         let mut outs = self.shared(id, outs);
         if self.owner == Some(id) {
             self.owner = None;
+            self.left = gone.engine.leave_pointer();
             outs.extend(self.choose(now));
         }
         outs
@@ -161,6 +170,9 @@ impl Seat {
             _ => self.capture(Capture::Off, now),
         };
         outs.extend(self.all(|e| e.screen(&screen, now)));
+        if self.remotes.is_empty() && screen.front != Front::Shell && self.left.take().is_some() {
+            outs.push((1, Out::Park));
+        }
         outs
     }
 
@@ -221,19 +233,17 @@ impl Seat {
             return Vec::new();
         }
         let id = best.id;
-        self.owner = Some(id);
+        let old = self.owner.replace(id);
         // The old hand goes before the new one comes.
         let mut outs = Vec::new();
-        for mine in [false, true] {
-            let part: Vec<(Id, Vec<Out>)> = self
-                .remotes
-                .iter_mut()
-                .filter(|r| (r.id == id) == mine)
-                .map(|r| (r.id, r.engine.own_the_hand(mine, now)))
-                .collect();
-            for (id, o) in part {
-                outs.extend(self.shared(id, o));
-            }
+        if let Some(r) = self.remotes.iter_mut().find(|r| Some(r.id) == old) {
+            let (id, o) = (r.id, r.engine.give_the_hand(now));
+            self.left = r.engine.leave_pointer();
+            outs = self.shared(id, o);
+        }
+        if let Some(r) = self.remotes.iter_mut().find(|r| r.id == id) {
+            let o = r.engine.take_the_hand(self.left.take(), now);
+            outs.extend(self.shared(id, o));
         }
         outs
     }
@@ -507,6 +517,115 @@ mod tests {
         outs.extend(rig.run(&[(1, &a), (2, &b)], 0.2));
         assert!(!outs.iter().any(|(_, o)| *o == Out::Park), "{outs:?}");
         assert!(rig.seat.engine(2).unwrap().hand().is_some());
+    }
+
+    fn in_app(app: &str, mouse: bool) -> Screen {
+        Screen {
+            front: Front::App,
+            app: Some(app.into()),
+            mouse,
+            ..Screen::default()
+        }
+    }
+
+    /// Where the pointer lies after all of this, unless it is out of sight.
+    fn pointer(outs: &Outs, was: Option<(f64, f64)>) -> Option<(f64, f64)> {
+        outs.iter().fold(was, |at, (_, o)| match o {
+            Out::Move { x, y } => Some((*x, *y)),
+            Out::Park => None,
+            _ => at,
+        })
+    }
+
+    /// CatosTV draws the hand itself and leaves the pointer where it is. An
+    /// app would show it there, whoever opened it.
+    #[test]
+    fn the_pointer_is_put_away_whoever_moved_it() {
+        type Then = fn(&mut Rig, &Sim, &Sim) -> Outs;
+        let mut cases: Vec<(&str, Then)> = Vec::new();
+        cases.push(("the same remote", |rig, _, _| {
+            let mut outs = rig.button(1, Button::Down, true);
+            outs.extend(rig.button(1, Button::Down, false));
+            outs
+        }));
+        cases.push(("another one", |rig, a, b| {
+            let mut outs = rig.run(&[(1, a), (2, b)], 2.0);
+            outs.extend(rig.button(2, Button::Down, true));
+            outs.extend(rig.button(2, Button::Down, false));
+            outs.extend(rig.run(&[(1, a), (2, b)], 0.2));
+            assert_eq!(rig.seat.owner(), Some(2));
+            outs
+        }));
+        cases.push(("another one, and the first is gone", |rig, _, _| {
+            let now = rig.now;
+            rig.seat.disconnect(1, now)
+        }));
+        cases.push(("the same one, connected again", |rig, _, _| {
+            let now = rig.now;
+            let mut outs = rig.seat.disconnect(2, now);
+            outs.extend(rig.seat.disconnect(1, now));
+            assert!(rig.seat.is_empty());
+            assert_eq!(rig.seat.connect(now), Some(1));
+            outs
+        }));
+        cases.push(("none: a keyboard opens it", |rig, _, _| {
+            let now = rig.now;
+            let mut outs = rig.seat.disconnect(2, now);
+            outs.extend(rig.seat.disconnect(1, now));
+            outs
+        }));
+        for (who, then) in cases {
+            let mut rig = Rig::new(Screen::default());
+            rig.seat.connect(1.0);
+            rig.seat.connect(1.0);
+            let (mut a, mut b) = (Sim::default(), Sim::default());
+            a.aim_at(&rig.room, 0.3, 0.5);
+            b.yaw = 1.2;
+            let mut at = pointer(&rig.run(&[(1, &a), (2, &b)], 0.5), None);
+            assert!(at.is_some_and(|(x, _)| (x - 0.3).abs() < 0.05), "{at:?}");
+            // It is put down, and its hand goes.
+            a.yaw = 1.5;
+            at = pointer(&rig.run(&[(1, &a), (2, &b)], 1.0), at);
+            assert!(at.is_some(), "CatosTV hides it: {who}");
+            at = pointer(&then(&mut rig, &a, &b), at);
+            let now = rig.now;
+            at = pointer(&rig.seat.screen(in_app("vlc", false), now), at);
+            assert_eq!(at, None, "{who}");
+            // Once is enough: a mouse may move it from now on.
+            let now = rig.now;
+            let mut outs = rig.seat.screen(Screen::default(), now);
+            outs.extend(rig.seat.screen(in_app("vlc", false), now));
+            assert!(
+                !outs.iter().any(|(_, o)| *o == Out::Park),
+                "{who}: {outs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_second_remote_gets_a_pointer_in_mouse_mode_too() {
+        let mut rig = Rig::new(Screen::default());
+        rig.room.off = true;
+        rig.seat.connect(1.0);
+        rig.seat.connect(1.0);
+        // Both were used with the D-pad in CatosTV.
+        for id in [2, 1] {
+            rig.button(id, Button::Down, true);
+            rig.button(id, Button::Down, false);
+        }
+        assert_eq!(rig.seat.owner(), Some(1));
+        let now = rig.now;
+        rig.seat.screen(in_app("firefox", true), now);
+        for id in [1, 2] {
+            // The first press makes it the one with the pointer.
+            let mut outs = Vec::new();
+            for _ in 0..2 {
+                outs.extend(rig.button(id, Button::A, true));
+                outs.extend(rig.button(id, Button::A, false));
+            }
+            assert_eq!(rig.seat.owner(), Some(id));
+            assert!(rig.seat.engine(id).unwrap().hand().is_some(), "{outs:?}");
+        }
     }
 
     #[test]

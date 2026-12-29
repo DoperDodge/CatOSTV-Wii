@@ -7,5 +7,6 @@ pub mod installer;
 #[cfg(test)]
 mod preview;
 pub mod saver;
+pub mod services;
 pub mod shell;
 pub mod wii;

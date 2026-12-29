@@ -45,6 +45,7 @@ use crate::prefs;
 use crate::settings::{self, Category, RowId, RowKind, ShellContext};
 
 mod hidden;
+pub mod services;
 pub mod wii;
 
 pub const APPS_GRID_COLS: usize = 6;
@@ -463,6 +464,8 @@ impl BtOption {
 pub enum StoreCat {
     Featured,
     CatosApps,
+    /// Netflix, Twitch…: the official ways to watch each (`services`).
+    Services,
     Watch,
     Listen,
     Play,
@@ -475,9 +478,10 @@ pub enum StoreCat {
     Search,
 }
 
-pub const STORE_CATS: [StoreCat; 11] = [
+pub const STORE_CATS: [StoreCat; 12] = [
     StoreCat::Featured,
     StoreCat::CatosApps,
+    StoreCat::Services,
     StoreCat::Watch,
     StoreCat::Listen,
     StoreCat::Play,
@@ -494,6 +498,7 @@ impl StoreCat {
         match self {
             Self::Featured => "Featured",
             Self::CatosApps => "CatosTV Apps",
+            Self::Services => "Streaming services",
             Self::Watch => "Watch",
             Self::Listen => "Listen",
             Self::Play => "Play",
@@ -510,6 +515,7 @@ impl StoreCat {
         match self {
             Self::Featured => "spark",
             Self::CatosApps => "apps",
+            Self::Services => "tv",
             Self::Watch => "play",
             Self::Listen => "music",
             Self::Play => "game",
@@ -1028,6 +1034,12 @@ pub enum Overlay {
         item: StoreItem,
         index: usize,
     },
+    /// A streaming service's page in the Store, or a question about it.
+    Service {
+        service: &'static crate::providers::Provider,
+        view: services::ServiceView,
+        index: usize,
+    },
     StoreSearch {
         osk: Box<Osk>,
     },
@@ -1081,6 +1093,7 @@ impl Overlay {
             | Overlay::KeyboardLayouts { index }
             | Overlay::HdmiProfiles { index }
             | Overlay::StoreApp { index, .. }
+            | Overlay::Service { index, .. }
             | Overlay::StoreChoice { index }
             | Overlay::RepairConfirm { index }
             | Overlay::ApkList { index }
@@ -1312,6 +1325,8 @@ pub enum Effect {
     OpenFiles,
     /// Settings → Bluetooth → Wii Remote.
     Wii(wii::WiiEffect),
+    /// Store → Streaming services.
+    Service(services::ServiceEffect),
     /// inputd capture mode on/off (Controller navigation).
     PadCapture(bool),
     /// Remote key capture on/off (Key Mapper). On (again) also starts a
@@ -1752,6 +1767,7 @@ impl Shell {
             Overlay::KeyMapper(KeyStep::System { .. }) => SYSTEM_KEY_ACTIONS.len(),
             Overlay::KeyMapper(KeyStep::Apps { .. }) => key_mapper_apps(ctx).len().max(1),
             Overlay::Wii(dialog) => self.wii_len(dialog, ctx),
+            Overlay::Service { service, view, .. } => self.service_len(service, *view, ctx),
             Overlay::AppUpdateNotes { app, .. } => ctx
                 .sys
                 .updates
@@ -1832,6 +1848,10 @@ impl Shell {
                 .into_iter()
                 .filter(|app| catos_visible(*app, ctx))
                 .map(StoreItem::from_catos_app)
+                .collect(),
+            StoreCat::Services => services::listed(ctx)
+                .into_iter()
+                .map(StoreItem::from_service)
                 .collect(),
             StoreCat::Downloads => self.store_log.iter().map(|e| e.item.clone()).collect(),
             StoreCat::Installed => ctx
@@ -2043,6 +2063,11 @@ impl Shell {
             {
                 for it in self.search_media.1.iter().take(6) {
                     hits.push(SearchHit::Media(Box::new(it.clone())));
+                }
+            }
+            for service in services::listed(ctx) {
+                if service.name.to_lowercase().contains(&q) && !services::is_there(service, ctx) {
+                    hits.push(SearchHit::Store(StoreItem::from_service(service)));
                 }
             }
             let installed = |id: &str| ctx.sys.flatpaks.iter().any(|f| f.id == id);
@@ -2814,6 +2839,10 @@ impl Shell {
     /// The full-screen Store page for `item`; its details load in the
     /// background ([`Effect::StoreDetails`]).
     fn open_store_app(&mut self, item: StoreItem) -> Vec<Effect> {
+        if let Some(service) = crate::providers::by_item_id(&item.id) {
+            self.open_service(service, services::ServiceView::Page);
+            return vec![];
+        }
         let native = CatosApp::from_storefront_id(&item.id).is_some();
         let id = item.id.clone();
         self.overlays.push(Overlay::StoreApp { item, index: 0 });
@@ -2983,14 +3012,7 @@ impl Shell {
                     Some(SearchHit::App(i)) => return self.activate_app(*i, ctx),
                     Some(SearchHit::Setting { category, row, .. }) => {
                         let (category, row) = (*category, *row);
-                        self.open_page(Page::Settings);
-                        self.settings_cat = Category::ALL
-                            .iter()
-                            .position(|c| *c == category)
-                            .unwrap_or(0);
-                        let rows = settings::rows(category, ctx);
-                        self.settings_row = rows.iter().position(|r| r.id == row).unwrap_or(0);
-                        self.settings_rows_focus = true;
+                        self.show_setting(category, row, ctx);
                         if let RowId::Wii(id) = row
                             && id != wii::WiiRow::Open
                         {
@@ -3014,6 +3036,18 @@ impl Shell {
             },
         }
         vec![]
+    }
+
+    /// Settings, with the focus on `row` of `category`.
+    fn show_setting(&mut self, category: Category, row: RowId, ctx: &ShellContext) {
+        self.open_page(Page::Settings);
+        self.settings_cat = Category::ALL
+            .iter()
+            .position(|c| *c == category)
+            .unwrap_or(0);
+        let rows = settings::rows(category, ctx);
+        self.settings_row = rows.iter().position(|r| r.id == row).unwrap_or(0);
+        self.settings_rows_focus = true;
     }
 
     /// Left/Right on an adjustable row. `None` → the row is not adjustable.
@@ -3464,6 +3498,9 @@ impl Shell {
         if matches!(self.overlay(), Some(Overlay::Wii(_))) {
             return self.handle_wii(action, ctx);
         }
+        if matches!(self.overlay(), Some(Overlay::Service { .. })) {
+            return self.handle_service(action, ctx);
+        }
         let len = match self.overlays.last() {
             Some(o) => self.overlay_len(o, ctx),
             None => return vec![],
@@ -3512,6 +3549,7 @@ impl Shell {
             Overlay::HiddenPin(_)
             | Overlay::HiddenApps { .. }
             | Overlay::HiddenAppOptions { .. }
+            | Overlay::Service { .. }
             | Overlay::Wii(_) => vec![],
             Overlay::Quick { index } => {
                 let off = if self.quick_over_app {
@@ -3610,7 +3648,14 @@ impl Shell {
                     AppOption::Resume => vec![Effect::Resume(app)],
                     AppOption::Restart => vec![Effect::Restart(app)],
                     AppOption::Close => vec![Effect::Close(app)],
-                    AppOption::Uninstall => vec![Effect::Uninstall(app)],
+                    AppOption::Uninstall => {
+                        // A website takes its sign-in with it: asked first.
+                        if let Some(service) = Self::website_service(app, ctx) {
+                            self.open_service(service, services::ServiceView::Remove);
+                            return vec![];
+                        }
+                        vec![Effect::Uninstall(app)]
+                    }
                     AppOption::Hide => {
                         if let Some(app) = ctx.apps.get(app) {
                             self.request_hidden_apps(

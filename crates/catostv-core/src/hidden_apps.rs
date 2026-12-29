@@ -1,6 +1,9 @@
 //! PIN entry for the private app list. Verification runs outside the UI.
+use crate::android::PLAY_PACKAGE;
+use crate::apps::{AppEntry, AppSource};
 use crate::input::Action;
-use crate::{apps::AppEntry, jellyfin::Item, playback::Source, shell::Effect};
+use crate::shell::services::ServiceEffect;
+use crate::{jellyfin::Item, playback::Source, shell::Effect};
 
 pub fn hides_player(hidden: &[AppEntry], source: Source) -> bool {
     match source {
@@ -31,6 +34,9 @@ pub fn blocks_shortcut(hidden: &[AppEntry], effect: &Effect) -> bool {
             .any(|app| app.command == crate::apps::FILES_COMMAND),
         Effect::FinDetails(item) | Effect::FinPlayHome(item) => hides_item(hidden, item),
         Effect::ResumeNowPlaying(source) => hides_player(hidden, *source),
+        Effect::Service(ServiceEffect::GooglePlay(_)) => hidden.iter().any(
+            |app| matches!(&app.source, AppSource::Android { package } if package == PLAY_PACKAGE),
+        ),
         _ => false,
     }
 }
@@ -218,6 +224,16 @@ mod tests {
         assert!(blocks_shortcut(&files_only, &Effect::OpenFiles));
         assert!(!blocks_shortcut(&files_only, &Effect::OpenFin));
         assert!(!blocks_shortcut(&fyn_only, &Effect::OpenFiles));
+        // A hidden Google Play doesn't open from a service's page either.
+        let mut play = files_only[0].clone();
+        play.source = AppSource::Android {
+            package: PLAY_PACKAGE.into(),
+        };
+        let page = Effect::Service(ServiceEffect::GooglePlay("com.example.tv"));
+        assert!(blocks_shortcut(&[play.clone()], &page));
+        assert!(!blocks_shortcut(&files_only, &page));
+        let site = Effect::Service(ServiceEffect::RemoveWebsite("example"));
+        assert!(!blocks_shortcut(&[play], &site));
     }
     fn type_pin(entry: &mut Entry, pin: &str) -> Option<Request> {
         pin.chars()

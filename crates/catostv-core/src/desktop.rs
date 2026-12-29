@@ -266,7 +266,8 @@ pub fn accent_for(id: &str) -> &'static str {
     apps::ACCENTS[(h as usize) % apps::ACCENTS.len()]
 }
 
-pub(crate) fn monogram(name: &str) -> String {
+/// The letter an app without an icon is drawn with.
+pub fn monogram(name: &str) -> String {
     let m: String = name
         .chars()
         .find(|c| c.is_alphanumeric())

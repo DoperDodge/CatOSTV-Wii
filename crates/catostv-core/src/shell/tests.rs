@@ -6,6 +6,7 @@ use crate::display::DisplayPrefs;
 use crate::prefs::UiPrefs;
 use crate::settings::{AppView, SystemSnapshot};
 
+mod services_flow;
 mod wii_flow;
 
 struct Fixture {

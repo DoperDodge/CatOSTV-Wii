@@ -1,0 +1,92 @@
+# 界面文案·简体中文（应用商店 → 流媒体服务）。source-as-key 表：
+# key 是英文原文整句，未收录的串自动回退英文。动态串用 %1..%9 占位。
+# 术语：streaming service=流媒体服务, website=网站, certified=经认证,
+# copy protection=版权保护, membership=会员, subscription=订阅。
+# 服务名、Firefox、Google Play、Widevine 等专名不翻译。
+# src/ui/services/tests.rs 会检查这些页面上的每一句都有译文。
+
+# ------- 应用商店
+"Streaming services": "流媒体服务"
+"Streaming service": "流媒体服务"
+"No streaming services": "没有流媒体服务"
+"%1 is on Home now": "%1 已添加到主页"
+
+# ------- 状态
+"Verified": "已验证"
+"Partially verified": "部分验证"
+"Blocked by provider/device requirements": "受服务商/设备要求限制"
+"Untested": "未测试"
+
+# ------- 观看方式
+"CatosTV app": "CatosTV 应用"
+"Android TV app": "安卓电视应用"
+"Website": "网站"
+"Android with Google Play": "带 Google Play 的安卓"
+"Needs": "需要"
+"Tested": "测试"
+"Source": "来源"
+"CatosTV's Android guide": "CatosTV 安卓指南"
+
+# ------- 按钮
+"Add": "添加"
+"Allow": "允许"
+"Details": "详情"
+"Set up Android": "设置安卓"
+
+# ------- 这台电视还缺什么
+
+"Android was set up without Google Play": "当前安卓不含 Google Play"
+"Google Play needs this TV registered: Settings → Android": "Google Play 需要先注册这台电视：设置 → 安卓"
+"Firefox isn't installed on this TV": "这台电视未安装 Firefox"
+"To watch %1, connect a device it supports to another input of the TV.": "要观看 %1，请把它支持的设备接到电视的其他输入接口。"
+
+# ------- 询问
+"Allow protected video?": "允许受保护的视频？"
+"%1's films are copy-protected. To play them, Firefox downloads Widevine from Google. Widevine is closed-source software by Google and not part of CatosTV.": "%1 的影片受版权保护。要播放这些影片，Firefox 会从 Google 下载 Widevine。Widevine 是 Google 的闭源软件，不属于 CatosTV。"
+"Remove %1?": "移除 %1？"
+"The app goes away, you are signed out, and everything Firefox keeps for this website is deleted.": "应用会被移除，账号会退出登录，Firefox 为该网站保存的数据会全部删除。"
+
+# ------- 服务：内容、账号、地区
+"Videos, music and live streams": "视频、音乐和直播"
+"Films and series": "电影和剧集"
+"Anime": "动画"
+"Films, series and live TV": "电影、剧集和电视直播"
+"Live streams": "直播"
+"Free": "免费"
+"Netflix membership": "Netflix 会员"
+"Crunchyroll account": "Crunchyroll 账号"
+"Hulu subscription": "Hulu 订阅"
+"Disney+ subscription": "Disney+ 订阅"
+"Amazon Prime or Prime Video membership": "Amazon Prime 或 Prime Video 会员"
+"United States only": "仅限美国"
+"Where Disney+ is offered": "仅限提供 Disney+ 的地区"
+
+# ------- 服务：须知
+"CatosTV's own YouTube app": "CatosTV 自带的 YouTube 应用"
+"Plays once this TV is registered with Google": "在 Google 注册这台电视后即可播放"
+"Netflix only runs on Android devices certified by Google. CatosTV's Android isn't one.": "Netflix 只能在经 Google 认证的安卓设备上运行，而 CatosTV 的安卓未经认证。"
+"Up to 1080p. Netflix gives no guarantee and no support on Linux.": "最高 1080p。Netflix 不保证能在 Linux 上使用，也不提供支持。"
+"Sign in with a code at crunchyroll.com/activate": "在 crunchyroll.com/activate 输入代码登录"
+"Crunchyroll supports Firefox but says nothing about Linux.": "Crunchyroll 支持 Firefox，但没有提到 Linux。"
+"Hulu supports some Android TV models, not all.": "Hulu 只支持部分安卓电视机型。"
+"Hulu's website supports Windows, macOS and ChromeOS. Linux isn't on its list.": "Hulu 网站支持 Windows、macOS 和 ChromeOS，不包括 Linux。"
+"CatosTV's Android has software copy protection only (Widevine L3). Disney+ refuses to play, keeps loading or drops to low quality.": "CatosTV 的安卓只有软件级版权保护（Widevine L3）。Disney+ 会拒绝播放、一直加载或降低画质。"
+"Disney+'s website supports Windows, macOS and ChromeOS. Linux isn't on its list.": "Disney+ 网站支持 Windows、macOS 和 ChromeOS，不包括 Linux。"
+"CatosTV's Android has software copy protection only (Widevine L3). Prime Video refuses to play, keeps loading or drops to low quality.": "CatosTV 的安卓只有软件级版权保护（Widevine L3）。Prime Video 会拒绝播放、一直加载或降低画质。"
+"Standard definition only: Prime Video limits the quality on Linux.": "仅限标清：Prime Video 在 Linux 上限制画质。"
+"Chat is read-only. Finish signing in on a phone or computer.": "聊天只能查看。请在手机或电脑上完成登录。"
+"Twitch supports Firefox but says nothing about Linux.": "Twitch 支持 Firefox，但没有提到 Linux。"
+
+# ------- 服务：所需设备或版本
+"Google Play, so a device registered with Google": "Google Play，因此设备须在 Google 注册"
+"A Play Protect certified device": "经 Play Protect 认证的设备"
+"Firefox 129 or later": "Firefox 129 或更高版本"
+"Firefox 117 or later": "Firefox 117 或更高版本"
+"The latest Firefox": "最新版 Firefox"
+"One of the two latest versions of Firefox": "Firefox 最新的两个版本之一"
+"Some Android TV models with Android 6 or later": "部分搭载安卓 6 或更高版本的安卓电视机型"
+"One of the Android TV models Disney+ lists, with Android 6 or later": "Disney+ 列出的安卓电视机型，安卓 6 或更高版本"
+"Windows 10, macOS 10.13 or ChromeOS": "Windows 10、macOS 10.13 或 ChromeOS"
+"Windows 10, macOS 11 or ChromeOS": "Windows 10、macOS 11 或 ChromeOS"
+"Google TV; Android TV isn't named": "Google TV；没有提到 Android TV"
+"Android TV or Google TV with Google Play": "带 Google Play 的 Android TV 或 Google TV"

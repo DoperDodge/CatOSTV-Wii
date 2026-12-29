@@ -152,6 +152,7 @@
 "Use controllers in CatosTV": "在 CatosTV 中使用手柄"
 "Reset controller buttons": "重置手柄按键"
 "Key guide": "按键指南"
+"Keyboard layout": "键盘布局"
 
 # ---- System（settings.rs）----
 "Linux kernel": "Linux 内核"

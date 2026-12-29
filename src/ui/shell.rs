@@ -13,6 +13,7 @@ use crate::theme::{self, Weight};
 use crate::widgets::{self, ButtonStyle, ListRow};
 use catostv_core::installer::Scan;
 use catostv_core::prefs;
+use catostv_core::providers;
 use catostv_core::settings::{self, AppView, Category, RowId, RowKind, ShellContext};
 use catostv_core::shell::{
     self, AppOption, BT_OPTIONS, CONFIRM_ITEMS, Overlay, POWER_ITEMS, Page, QUICK_COLS,
@@ -1599,6 +1600,10 @@ fn store_icon_or_mono(c: &C, v: &ShellView, item: &StoreItem, cx: f32, cy: f32, 
         icons::draw(c, app.icon(), cx, cy, size * 0.65, theme::text());
         return;
     }
+    if let Some(service) = providers::by_item_id(&item.id) {
+        super::services::mark(c, service, cx, cy, size);
+        return;
+    }
     if let Some(tex) = v
         .store_icons
         .get(&item.id)
@@ -1688,6 +1693,9 @@ fn store_empty(v: &ShellView, cat: StoreCat, n: usize) -> Option<(String, String
     let s = v.shell;
     if cat == StoreCat::CatosApps {
         return (n == 0).then(|| (tr("No CatosTV apps"), String::new()));
+    }
+    if cat == StoreCat::Services {
+        return (n == 0).then(|| (tr("No streaming services"), String::new()));
     }
     if !v.ctx.sys.flatpak_available && v.ctx.sys.appliance {
         return Some((
@@ -1852,6 +1860,9 @@ fn draw_store(c: &C, v: &ShellView) {
                 Weight::Regular,
             );
         }
+        (None, Some(item)) if cat == StoreCat::Services => {
+            super::services::spotlight(c, v, item, x0);
+        }
         (None, Some(item)) => {
             store_icon_or_mono(c, v, item, x0 + 64.0, 168.0, 84.0);
             c.text(
@@ -1978,6 +1989,7 @@ fn draw_store(c: &C, v: &ShellView) {
         // Installed: a small tick in the corner. Installing: a thin bar
         // along the bottom of the tile.
         let (_, frac, installed) = store_status(v, item);
+        super::services::corner(c, v, item, x + w - 18.0, y + 18.0);
         let update = catostv_core::catos_apps::App::from_storefront_id(&item.id)
             .is_some_and(|app| s.catos_store.has_update(app, v.ctx));
         if update && frac.is_none() {
@@ -2212,6 +2224,12 @@ fn draw_search(c: &C, v: &ShellView) {
                 tr("Settings · %1").replace("%1", &tr(category.title())),
                 category.icon().to_string(),
                 String::new(),
+            ),
+            SearchHit::Store(item) if providers::by_item_id(&item.id).is_some() => (
+                item.name.clone(),
+                tr("Streaming service"),
+                "tv".to_string(),
+                tr("Details"),
             ),
             // Not installed yet: OK opens its page with Install first.
             SearchHit::Store(item) => (
@@ -2981,6 +2999,11 @@ fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
             draw_hidden(c, v, overlay)
         }
         Overlay::Wii(d) => super::wii::draw(c, v, d),
+        Overlay::Service {
+            service,
+            view,
+            index,
+        } => super::services::draw(c, v, service, *view, *index),
         Overlay::Quick { index } => {
             c.scrim();
             let panel = c.r(

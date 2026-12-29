@@ -34,6 +34,7 @@ use catostv_core::prefs::{self, UiPrefs};
 use catostv_core::process::{Cmd, Runner, SystemRunner, find_executable};
 use catostv_core::providers::website;
 use catostv_core::settings::{AppView, RemoteInfo, ShellContext, SystemSnapshot};
+use catostv_core::shell::services::ServiceEffect;
 use catostv_core::shell::wii::{RUMBLE_MS, WiiEffect, WiiWatch};
 use catostv_core::shell::{Effect, Page, Shell, StoreItem, StoreJob, Target};
 use catostv_core::wiimote::button::Button;
@@ -107,6 +108,8 @@ enum Msg {
     Apks(Result<Vec<android::FileEntry>, String>),
     /// An Android app was launched: now switch to the app desktop.
     AndroidOpened(String),
+    /// It could not be launched, and why.
+    AndroidFailed(String),
     /// Android was restarted for the current display. Resume the launch.
     AndroidRetry(AndroidTask, Result<(), String>),
     /// Back on an Android app's first screen: CatosTV took over again.
@@ -843,6 +846,8 @@ fn spawn_app_watcher(
 #[derive(Clone)]
 enum AndroidTask {
     Launch(String),
+    /// Google Play's page of an app.
+    StorePage(String),
     InstallApk(String),
     OpenAurora,
     /// Put Aurora Store on Home after setup (no launch).
@@ -1109,6 +1114,7 @@ fn snapshot(appliance: bool, home: &Path) -> (SystemSnapshot, Vec<AppEntry>) {
         .collect(),
         // Kept up to date by `catostv::wii::Link`.
         wii: Default::default(),
+        service_tests: catostv_core::providers::record::load(home).0,
     };
     let mut discovered = catos_apps::discover(home);
     discovered.extend(desktop::discover(home));
@@ -1591,6 +1597,41 @@ impl ShellApp {
                 running: self.mgr().is_running(&entry.id),
             })
             .collect();
+    }
+
+    /// Store → Streaming services.
+    fn apply_service(&mut self, ctx: &egui::Context, effect: ServiceEffect) {
+        match effect {
+            ServiceEffect::AddWebsite(site) => self.add_website(ctx, site),
+            ServiceEffect::RemoveWebsite(service) => self.remove_website(ctx, service),
+            ServiceEffect::GooglePlay(package) => {
+                let play = self.apps.iter().find(|a| {
+                    matches!(&a.source, AppSource::Android { package } if package == android::PLAY_PACKAGE)
+                });
+                if let Some(play) = play {
+                    self.launch_cold = !self.sys.android.session;
+                    self.launching = Some((play.id.clone(), Instant::now()));
+                }
+                self.android(ctx, AndroidTask::StorePage(package.into()));
+            }
+        }
+    }
+
+    /// Put a service's website among the apps.
+    fn add_website(&mut self, ctx: &egui::Context, site: website::Added) {
+        let (service, id) = (site.id.clone(), website::app_id(&site.id));
+        // Nothing of an earlier time comes back, such as a sign-in. (Of a
+        // copy that is still closing it goes with that, `handle_lifecycle`.)
+        if self.prefs.website(&service).is_none() && !self.pending_forget.contains_key(&id) {
+            self.forget_website(ctx, &service);
+        }
+        self.prefs.add_website(site);
+        self.save_prefs(ctx);
+        self.rebuild_apps();
+        if let Some(app) = self.apps.iter().find(|a| a.id == id) {
+            let text = catostv::i18n::tr("%1 is on Home now").replace("%1", &app.name);
+            self.show_toast(ctx, &text);
+        }
     }
 
     /// Take a service's website off this TV: the app, and everything
@@ -2282,11 +2323,15 @@ impl ShellApp {
             return;
         }
         let quiet = matches!(task, AndroidTask::InstallAurora);
+        let opens_app = matches!(
+            task,
+            AndroidTask::Launch(_) | AndroidTask::StorePage(_) | AndroidTask::OpenAurora
+        );
         let stale_socket = self.sys.android.session
             && android::session_is_stale(Path::new(android::SESSION_CONFIG));
         let stale_size = self.appliance
             && self.sys.android.session
-            && matches!(task, AndroidTask::Launch(_) | AndroidTask::OpenAurora)
+            && opens_app
             && std::fs::read_to_string(
                 catostv_core::env::runtime_dir().join(android::SESSION_OUTPUTS),
             )
@@ -2322,13 +2367,20 @@ impl ShellApp {
             .map_or(self.prefs.android_variant == "vanilla", |image| {
                 image.ends_with("-vanilla")
             });
-        let home_requests = if matches!(task, AndroidTask::Launch(_) | AndroidTask::OpenAurora) {
+        let home_requests = if opens_app {
             std::mem::take(&mut self.android_home)
         } else {
             Vec::new()
         };
         self.jobs.spawn(move || {
             let mut r = SystemRunner;
+            let opened = |result: catostv_core::Result<()>, pkg: &str| match result {
+                Ok(()) => Msg::AndroidOpened(pkg.to_string()),
+                Err(e) if e.to_string().contains("timed out") => Msg::AndroidFailed(
+                    "Android is not responding. Settings → Android → Restart Android".into(),
+                ),
+                Err(e) => Msg::AndroidFailed(e.to_string()),
+            };
             let launch = |r: &mut dyn Runner, pkg: &str| -> Msg {
                 let result = android::open_app(
                     r,
@@ -2338,16 +2390,16 @@ impl ShellApp {
                     android::read_top().as_deref(),
                     &mut std::thread::sleep,
                 );
-                match result {
-                    Ok(()) => Msg::AndroidOpened(pkg.to_string()),
-                    Err(e) if e.to_string().contains("timed out") => Msg::Toast(
-                        "Android is not responding. Settings → Android → Restart Android".into(),
-                    ),
-                    Err(e) => Msg::Toast(e.to_string()),
-                }
+                opened(result, pkg)
             };
             if let AndroidTask::Launch(pkg) = &task {
                 return launch(&mut r, pkg);
+            }
+            if let AndroidTask::StorePage(pkg) = &task {
+                let booted = android::is_booted();
+                let sleep = &mut std::thread::sleep;
+                let result = android::open_play_page(&mut r, pkg, &home_requests, booted, sleep);
+                return opened(result, android::PLAY_PACKAGE);
             }
             let mut sleep = |d: Duration| std::thread::sleep(d);
             let apps = match android::wait_until_ready(&mut r, android::READY_TIMEOUT, &mut sleep) {
@@ -2373,7 +2425,9 @@ impl ShellApp {
                 eprintln!("catostv: Android icons updated ({} apps)", apps.len());
             }
             match task {
-                AndroidTask::Launch(_) => unreachable!("launch handled before app refresh"),
+                AndroidTask::Launch(_) | AndroidTask::StorePage(_) => {
+                    unreachable!("launch handled before app refresh")
+                }
                 AndroidTask::InstallApk(path) => {
                     // Through Android's package manager as root
                     // (Waydroid's own install service is broken on the TV
@@ -3001,6 +3055,7 @@ impl ShellApp {
             Effect::BtDisconnect(mac) => self.job(move |r| bluetooth::disconnect(r, &mac)),
             Effect::BtForget(mac) => self.job(move |r| bluetooth::remove(r, &mac)),
             Effect::Wii(effect) => self.apply_wii(ctx, effect),
+            Effect::Service(effect) => self.apply_service(ctx, effect),
             Effect::VpnUp { uuid, name } => self.jobs.spawn(move || {
                 Msg::VpnDone(
                     catostv_core::vpn::up(&mut SystemRunner, &uuid, &name)
@@ -4419,6 +4474,10 @@ impl ShellApp {
                 // Home requests. Wait for its focus report without adding
                 // another half second after the app is ready.
                 self.show_app_when_ready(&front, Duration::ZERO);
+            }
+            Msg::AndroidFailed(e) => {
+                self.end_launch();
+                self.show_toast(ctx, &e);
             }
             Msg::Lifecycle(ev) => self.handle_lifecycle(ctx, ev),
             Msg::ApkDone(text) => {

@@ -87,6 +87,8 @@ pub struct SystemSnapshot {
     pub controllers: Vec<String>,
     /// Settings → Bluetooth → Wii Remote.
     pub wii: crate::shell::wii::WiiInfo,
+    /// Records of tests of streaming services, this TV's own first.
+    pub service_tests: Vec<crate::providers::record::Test>,
 }
 
 /// An app plus its live state, as the shell sees it.

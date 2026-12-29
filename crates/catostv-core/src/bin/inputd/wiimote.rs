@@ -875,7 +875,7 @@ impl<S: Sink> Service<S> {
         log(&format!(
             "Wii Remote {id} doesn't answer: letting go of its buttons"
         ));
-        let outs = self.seat.with(id, now, |e| e.release(now));
+        let outs = self.seat.with(id, now, |e| e.fell_silent(now));
         self.act(outs);
         self.news = true;
     }
@@ -1805,6 +1805,38 @@ mod tests {
         rig.button(1, Button::Down, false);
         rig.button(1, Button::Down, true);
         rig.until("down again", |r| r.did(&down(true)));
+    }
+
+    #[test]
+    fn a_silent_remote_doesnt_go_on_scrolling() {
+        let mut rig = Rig::new("silent-stick");
+        *rig.screen.borrow_mut() = screen(Front::App, Some("firefox"), false);
+        rig.write("wiimote.conf", "version = 1\nprofile = pointer\n");
+        rig.write("hid/a/power_supply/wiimote_battery_x/capacity", "80\n");
+        rig.remote(1, "a");
+        rig.until("battery", |r| {
+            r.s.remotes.first().is_some_and(|r| r.answers)
+        });
+        rig.node(9, " Nunchuk", "a");
+        rig.until("opened", |r| r.open(0, Node::Nunchuk));
+        nobody_answers(&rig);
+        // The last it says: the stick is pushed, a little.
+        rig.send(9, &[(EV_ABS, 0x11, 35)]);
+        let scrolls = |r: &Rig| {
+            r.log
+                .borrow()
+                .outs
+                .iter()
+                .any(|(_, o)| matches!(o, Out::Wheel(_)))
+        };
+        rig.until("scrolls", |r| scrolls(r));
+        let holds = |r: &Rig| r.s.seat.engine(1).is_some_and(|e| e.holds());
+        assert!(holds(&rig));
+        rig.until("let go", |r| !holds(r));
+        rig.forget();
+        rig.run(1.5);
+        assert!(!scrolls(&rig));
+        assert!(rig.s.remotes[0].asked.is_none(), "it is left in peace");
     }
 
     #[test]

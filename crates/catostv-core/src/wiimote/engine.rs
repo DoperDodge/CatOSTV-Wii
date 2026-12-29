@@ -1009,6 +1009,14 @@ impl Engine {
         out
     }
 
+    /// It doesn't answer any more. Where its sticks are is not known then:
+    /// they wait for what it says next.
+    pub fn fell_silent(&mut self, now: f64) -> Vec<Out> {
+        let out = self.release(now);
+        self.stick_armed = false;
+        out
+    }
+
     /// The remote is gone, or the program ends.
     pub fn disconnect(&mut self, now: f64) -> Vec<Out> {
         let mut out = self.release(now);
@@ -3028,6 +3036,29 @@ mod tests {
         history.extend(rig.all());
         assert_eq!(still_down(&history), Vec::<String>::new());
         assert!(!rig.e.holds());
+    }
+
+    #[test]
+    fn a_remote_that_fell_silent_does_nothing_any_more() {
+        let mut rig = Rig::new(with_profile(Builtin::Pointer), in_app("firefox", false));
+        rig.e.extension(Extension::Nunchuk, rig.now);
+        let scrolls = |rig: &mut Rig| {
+            rig.wait(1.0);
+            rig.did().iter().any(|o| matches!(o, Out::Wheel(_)))
+        };
+        // Pushed all the way, and only a little.
+        for push in [90, 35] {
+            rig.stick(0, 0);
+            rig.stick(0, push);
+            assert!(scrolls(&mut rig), "{push}");
+            rig.outs.extend(rig.e.fell_silent(rig.now));
+            assert!(!rig.e.holds());
+            assert_eq!(rig.e.next_deadline(), None);
+            assert!(!scrolls(&mut rig), "{push}");
+        }
+        // It speaks again.
+        rig.stick(0, 36);
+        assert!(scrolls(&mut rig));
     }
 
     #[test]

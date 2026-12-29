@@ -19,6 +19,7 @@
 //! catostv-diag android-sync                 redo the Android icon sync (run as the TV account)
 //! catostv-diag android-install /path/app.apk install an APK through Android PackageManager
 //! catostv-diag freeze-report                current state and previous-boot kernel warnings
+//! catostv-diag wiimote                      Wii Remotes: driver, service, infrared, settings
 //! catostv-diag providers [SERVICE]          streaming services: status, reasons, what this TV has
 //! catostv-diag service-test SERVICE WAY     a test record to fill in (docs/STREAMING-SERVICES.md)
 //! catostv-diag version
@@ -27,11 +28,12 @@
 use catostv_core::install::{self, CpuVendor, DryRunHost, InstallConfig, InstallEvent};
 use catostv_core::process::{Cmd, Output, Runner, SystemRunner};
 use catostv_core::providers::{self, PROVIDERS, here, record};
+use catostv_core::wiimote::{self, config::Config as WiiConfig, status::Status as WiiStatus};
 use catostv_core::{android, audio, bluetooth, desktop, disk, env, flatpak, ipc, net, timezone};
 use std::time::Duration;
 
 const USAGE: &str =
-    "usage: catostv-diag <status|disks|wifi|plan|dry-run|apps|store|android|android-sync|android-install|android-store|freeze-report|providers|service-test|packages|install-prepare|windows|activate|minimize|version> [options]
+    "usage: catostv-diag <status|disks|wifi|plan|dry-run|apps|store|android|android-sync|android-install|android-store|freeze-report|wiimote|providers|service-test|packages|install-prepare|windows|activate|minimize|version> [options]
   plan/dry-run options: --disk /dev/X  [--timezone Area/City]  [--keyboard us|de|…]  [--cpu intel|amd|other]";
 
 struct ApkInstaller;
@@ -87,6 +89,7 @@ fn main() {
         }
         Some("status") => status(),
         Some("freeze-report") => freeze_report(),
+        Some("wiimote") => wiimote_report(),
         Some("providers") => services(args.get(1).map(String::as_str)),
         Some("service-test") => service_test(&args[1..]),
         Some("disks") => disks(),
@@ -573,6 +576,24 @@ fn android_status() -> i32 {
     }
     0
 }
+
+/// Meant for an issue: no Bluetooth addresses.
+fn wiimote_report() -> i32 {
+    let mut r = SystemRunner;
+    let root = std::path::Path::new("/");
+    let text = wiimote::report::report(&wiimote::report::Facts {
+        status: WiiStatus::read().as_ref(),
+        config: &WiiConfig::load(),
+        bluetooth: bluetooth::status(&mut r),
+        known: &bluetooth::known_devices(&mut r),
+        driver: wiimote::parts::driver(root),
+        lights_rule: root.join(LIGHTS_RULE).exists(),
+    });
+    print!("CatosTV {}\n{text}", env::version());
+    0
+}
+
+const LIGHTS_RULE: &str = "etc/udev/rules.d/70-catostv-wiimote.rules";
 
 fn this_tv() -> here::Here {
     let home = home_dir();

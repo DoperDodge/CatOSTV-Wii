@@ -27,7 +27,9 @@ use catostv_core::wiimote::device::{Extension, Kind};
 use catostv_core::wiimote::pairing::{PairError, PairEvent};
 use catostv_core::wiimote::pointer::Aim;
 use catostv_core::wiimote::profile::StickUse;
-use catostv_core::wiimote::status::{CameraState, LIGHTS_RUN, LIGHTS_STEP, Remote, Status};
+use catostv_core::wiimote::status::{
+    CameraState, Infrared, LIGHTS_RUN, LIGHTS_STEP, Remote, Status,
+};
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};

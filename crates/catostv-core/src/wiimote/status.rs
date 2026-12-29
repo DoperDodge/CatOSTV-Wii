@@ -93,6 +93,29 @@ impl CameraState {
     }
 }
 
+/// What the camera says about the sensor bar. The bar itself cannot be
+/// detected, only its light.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Infrared {
+    Signal,
+    NoSignal,
+    /// Nothing needs the camera right now.
+    Unused,
+    /// The camera did not start.
+    Failed,
+}
+
+impl Infrared {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Signal => "IR signal detected",
+            Self::NoSignal => "No IR signal detected",
+            Self::Unused => "Off",
+            Self::Failed => "Didn't start",
+        }
+    }
+}
+
 /// One connected remote.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Remote {
@@ -266,6 +289,15 @@ impl Status {
 }
 
 impl Remote {
+    pub fn infrared(&self) -> Infrared {
+        match self.camera {
+            _ if self.bar || !self.dots.is_empty() => Infrared::Signal,
+            CameraState::On => Infrared::NoSignal,
+            CameraState::Off => Infrared::Unused,
+            CameraState::Failed => Infrared::Failed,
+        }
+    }
+
     fn line(&mut self, key: &str, v: &str) {
         let yes = v == "true";
         match key {

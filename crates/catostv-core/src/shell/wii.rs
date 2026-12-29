@@ -22,7 +22,7 @@ use crate::wiimote::pairing::{PairError, PairEvent};
 use crate::wiimote::pointer::{Aim, calibrate};
 use crate::wiimote::profile::{Builtin, Conflict, Hand, Profile, StickUse, builtins};
 use crate::wiimote::seat::Id;
-use crate::wiimote::status::{CameraState, Remote, Status};
+use crate::wiimote::status::{Infrared, Remote, Status};
 
 /// Wii Remotes: their settings, and what catostv-inputd last said.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -136,37 +136,6 @@ fn details(r: &Remote, tr: Tr) -> String {
         v.push(tr(r.extension.label()));
     }
     v.join(" · ")
-}
-
-/// The sensor bar itself cannot be detected, only its light.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Infrared {
-    Signal,
-    NoSignal,
-    /// Nothing needs the camera right now.
-    Unused,
-    /// The camera did not start.
-    Failed,
-}
-
-impl Infrared {
-    pub fn of(r: &Remote) -> Self {
-        match r.camera {
-            _ if r.bar || !r.dots.is_empty() => Self::Signal,
-            CameraState::On => Self::NoSignal,
-            CameraState::Off => Self::Unused,
-            CameraState::Failed => Self::Failed,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Signal => "IR signal detected",
-            Self::NoSignal => "No IR signal detected",
-            Self::Unused => "Off",
-            Self::Failed => "Didn't start",
-        }
-    }
 }
 
 /// Shown wherever the light is missing.
@@ -458,7 +427,7 @@ fn main_rows(ctx: &ShellContext, tr: Tr) -> Vec<Row> {
     }
     let main = main_remote(sys);
     if let Some(r) = main {
-        let ir = Infrared::of(r);
+        let ir = r.infrared();
         let about = match ir {
             Infrared::NoSignal => tr(IR_MISSING),
             _ => String::new(),

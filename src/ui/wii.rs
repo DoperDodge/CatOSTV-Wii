@@ -16,9 +16,9 @@ use crate::theme::{self, Weight};
 use crate::widgets::{self, ButtonStyle, ListRow};
 use catostv_core::settings::RowKind;
 use catostv_core::shell::wii::{
-    CalibrationStep, IR_MISSING, Infrared, LEAVE_TEST_SECS, RUMBLE_MS, WII_HELP, WiiAsk,
-    WiiCalibration, WiiChange, WiiChoice, WiiDialog, WiiPairStep, action_text, battery_text,
-    conflicts, group_actions, profile_text, test_remote, trigger_text, triggers_text, wii_remotes,
+    CalibrationStep, IR_MISSING, LEAVE_TEST_SECS, RUMBLE_MS, WII_HELP, WiiAsk, WiiCalibration,
+    WiiChange, WiiChoice, WiiDialog, WiiPairStep, action_text, battery_text, conflicts,
+    group_actions, profile_text, test_remote, trigger_text, triggers_text, wii_remotes,
 };
 use catostv_core::shell::{self, Target};
 use catostv_core::wiimote::action::{Action, Group};
@@ -30,7 +30,7 @@ use catostv_core::wiimote::pairing::PairError;
 use catostv_core::wiimote::pointer::targets;
 use catostv_core::wiimote::profile::Conflict;
 use catostv_core::wiimote::seat::Id;
-use catostv_core::wiimote::status::{LIGHTS_RUN, LIGHTS_STEP, Remote};
+use catostv_core::wiimote::status::{Infrared, LIGHTS_RUN, LIGHTS_STEP, Remote};
 use eframe::egui::{self, Align2, Color32};
 
 pub fn draw(c: &C, v: &ShellView, d: &WiiDialog) {
@@ -673,7 +673,7 @@ fn infrared(c: &C, (x, y): (f32, f32), w: f32, r: &Remote) {
             x + w / 2.0,
             y + h / 2.0,
             Align2::CENTER_CENTER,
-            &tr(Infrared::of(r).label()),
+            &tr(r.infrared().label()),
             16.0,
             theme::text3(),
             Weight::Medium,
@@ -924,7 +924,7 @@ fn remote_sheet(c: &C, v: &ShellView, d: &WiiDialog, address: &str, index: usize
             );
             ty += 32.0;
         }
-        let ir = Infrared::of(r);
+        let ir = r.infrared();
         if ir != Infrared::Unused {
             c.circle(
                 x + 5.0,
@@ -1067,7 +1067,7 @@ fn test(
     line(c, end + 16.0, by, &text, 15.0, quiet, Weight::Medium);
 
     infrared(c, (vx, y), 420.0, r);
-    let ir = Infrared::of(r);
+    let ir = r.infrared();
     let under = y + 331.0;
     let dot = ir_colour(ir).map_or(theme::text3(), theme::rgb);
     c.circle(vx + 8.0, under + 11.0, 5.5, dot);
@@ -1209,7 +1209,7 @@ fn calibration(c: &C, v: &ShellView, d: &WiiDialog, cal: &WiiCalibration) {
             middle(322.0, &ask, 28.0, theme::text(), Weight::Semibold);
             let hint = tr("Sit where you usually do. B goes back.");
             middle(360.0, &hint, 17.0, theme::text2(), Weight::Regular);
-            let ir = main.map_or(Infrared::NoSignal, Infrared::of);
+            let ir = main.map_or(Infrared::NoSignal, Remote::infrared);
             let label = tr(ir.label());
             let dot = ir_colour(ir);
             let cw = widgets::chip_width(c, &label, dot.is_some());

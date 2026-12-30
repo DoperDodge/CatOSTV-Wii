@@ -2635,18 +2635,10 @@ fn draw_settings(c: &C, v: &ShellView) {
         if y > top - row_h * 0.5 && y < top + visible as f32 * step - row_h * 0.5 {
             c.hit(rect, Target::SettingsRow(k));
             if shell::can_be_set(row) {
-                // A click on the track brings it there. The ends reach a
-                // little further: nobody aims at the last pixel.
-                const STEPS: u8 = 20;
-                let (left, length) = widgets::slider_track(368.0, 836.0);
-                let one = length / f32::from(STEPS);
-                for n in 0..=STEPS {
-                    let from = left + (f32::from(n) - 0.5) * one;
-                    let from = if n == 0 { from - 12.0 } else { from };
-                    let more = if n == 0 || n == STEPS { 12.0 } else { 0.0 };
-                    let place = list.r(from, y, one + more, row_h);
-                    c.hit(place, Target::SettingsLevel(k, n * (100 / STEPS)));
-                }
+                let track = widgets::slider_track(368.0, 836.0);
+                set_by_click(&list, track, (y, row_h), 12.0, |percent| {
+                    Target::SettingsLevel(k, percent)
+                });
             }
         }
     }
@@ -2933,6 +2925,30 @@ pub(super) fn list_modal_h(rows: usize, visible: usize) -> f32 {
     132.0 + rows.clamp(1, visible) as f32 * 60.0
 }
 
+/// A click on a bar brings it to that place, in steps of 5. `track`: its left
+/// end and its length, `row`: from where down and how far. The ends reach
+/// `more` further: nobody aims at the last pixel.
+fn set_by_click(
+    c: &C,
+    (left, length): (f32, f32),
+    (y, h): (f32, f32),
+    more: f32,
+    to: impl Fn(u8) -> Target,
+) {
+    const STEPS: u8 = 20;
+    let one = length / f32::from(STEPS);
+    for n in 0..=STEPS {
+        let from = left + (f32::from(n) - 0.5) * one;
+        let from = if n == 0 { from - more } else { from };
+        let more = if n == 0 || n == STEPS { more } else { 0.0 };
+        c.hit(c.r(from, y, one + more, h), to(n * (100 / STEPS)));
+    }
+}
+
+/// Where the bar of the volume lies in Quick settings: its left end and its
+/// length.
+pub const QUICK_VOLUME: (f32, f32) = (920.0, 240.0);
+
 /// Scrollable list of rows in a modal; registers `Target::Item(k)`.
 /// A Quick settings panel: the same sheet as Quick settings, with
 /// a title and a back hint. Returns the y where its rows start.
@@ -3141,7 +3157,11 @@ fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
                 let base = c.r(868.0, vy, 360.0, 56.0);
                 let bar = widgets::grow(base, t * 0.4);
                 widgets::card(c, bar, 28.0, t);
+                // Beside the bar a click mutes, as OK does.
                 c.hit(base, Target::Item(vi));
+                set_by_click(c, QUICK_VOLUME, (vy, 56.0), 2.0, |percent| {
+                    Target::QuickLevel(vi, percent)
+                });
                 icons::draw(
                     c,
                     if vol.muted { "muted" } else { "speaker" },
@@ -3153,9 +3173,9 @@ fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
                 widgets::level(
                     c,
                     "quick-volume",
-                    920.0,
+                    QUICK_VOLUME.0,
                     vy + 25.0,
-                    240.0,
+                    QUICK_VOLUME.1,
                     vol.percent as f32 / 100.0,
                     if vol.muted {
                         theme::text3()

@@ -1597,6 +1597,56 @@ fn a_click_on_a_slider_sets_it() {
 }
 
 #[test]
+fn a_click_on_the_volume_in_quick_settings_sets_it() {
+    let mut f = Fixture::new();
+    for over_app in [false, true] {
+        let mut s = Shell::new();
+        s.quick_app = Some(QuickApp {
+            name: "FreeTube".into(),
+            mouse: Some(false),
+        });
+        s.open_quick(over_app);
+        let row = s.quick_offset() + QUICK_ITEMS.len();
+        let mut point = |target, click| {
+            let effects = s.pointer(target, click, &f.ctx());
+            let Some(Overlay::Quick { index }) = s.overlay() else {
+                panic!("closed");
+            };
+            (*index, effects)
+        };
+        // From 40 %.
+        for (percent, effects) in [
+            (65, vec![Effect::VolumeStep(25)]),
+            (0, vec![Effect::VolumeStep(-40)]),
+            (100, vec![Effect::VolumeStep(60)]),
+            (40, vec![]),
+        ] {
+            let level = Target::QuickLevel(row, percent);
+            assert_eq!(point(level, true), (row, effects), "{percent}");
+        }
+        // Beside the bar it is OK, as with the keys.
+        let mute = vec![Effect::ToggleMute];
+        assert_eq!(point(Target::Item(row), true), (row, mute));
+        // Along the bar the hand stays on the same thing.
+        assert_eq!(Target::QuickLevel(row, 9).whole(), Target::Item(row));
+        // A tile has no level.
+        assert_eq!(point(Target::Item(row - 1), false), (row - 1, vec![]));
+        assert_eq!(point(Target::QuickLevel(0, 65), true), (row - 1, vec![]));
+    }
+    // Another list has a row of that number, but no volume.
+    let mut s = Shell::new();
+    s.open_quick(false);
+    s.overlays.push(Overlay::Power { index: 0 });
+    let level = Target::QuickLevel(QUICK_ITEMS.len(), 65);
+    assert_eq!(s.pointer(level, true, &f.ctx()), []);
+    // The volume isn't known any more.
+    s.overlays.pop();
+    f.sys.volume = None;
+    assert_eq!(s.pointer(level, true, &f.ctx()), []);
+    assert!(matches!(s.overlay(), Some(Overlay::Quick { index: 0 })));
+}
+
+#[test]
 fn recents_resume_close_and_close_all() {
     let mut f = Fixture::new();
     f.apps[1].running = true;

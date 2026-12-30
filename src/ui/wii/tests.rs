@@ -10,6 +10,7 @@ use crate::ui::preview::Stage;
 use crate::ui::shell::{self as screen, ShellView};
 use crate::widgets;
 use catostv_core::apps::{AppEntry, AppSource};
+use catostv_core::audio::VolumeState;
 use catostv_core::bluetooth::{BluetoothStatus, Device, DeviceInfo};
 use catostv_core::display::DisplayPrefs;
 use catostv_core::fin;
@@ -18,7 +19,7 @@ use catostv_core::ipc::ShellCommand;
 use catostv_core::prefs::UiPrefs;
 use catostv_core::settings::{AppView, Category, RowId, ShellContext, SystemSnapshot};
 use catostv_core::shell::wii::*;
-use catostv_core::shell::{Effect, Overlay, Shell, Target};
+use catostv_core::shell::{Effect, Overlay, QUICK_ITEMS, QuickApp, Shell, Target};
 use catostv_core::usage::Usage;
 use catostv_core::wiimote::action::{Action as WiiAction, Group, PadButton};
 use catostv_core::wiimote::bindings::Trigger;
@@ -738,6 +739,51 @@ fn a_slider_is_set_where_it_is_clicked() {
     // Nor does one do anything that can't be set now.
     w.sys.wii.config.pointer.enabled = false;
     assert_eq!(place(&w, 0.5), row);
+}
+
+/// So does one on the volume in Quick settings, whose speaker mutes.
+#[test]
+fn the_volume_in_quick_settings_is_set_where_it_is_clicked() {
+    let mut stage = Stage::new();
+    let mut w = World::connected();
+    w.sys.volume = Some(VolumeState {
+        percent: 40,
+        muted: false,
+    });
+    w.shell.quick_app = Some(QuickApp {
+        name: "Firefox".into(),
+        mouse: Some(true),
+    });
+    // The buttons of an app push the bar down.
+    for (over_app, y) in [(false, 516.0), (true, 612.0)] {
+        w.shell.open_quick(over_app);
+        let row = w.shell.quick_offset() + QUICK_ITEMS.len();
+        let mut place = |w: &World, x: f32| {
+            let mut at = eframe::egui::Pos2::ZERO;
+            let hits = stage.play(0.5, |c, now| {
+                at = c.r(x, y, 0.0, 0.0).min;
+                w.view(now, |v| screen::draw(c, v));
+            });
+            screen::hit_test(&hits, at)
+        };
+        let (left, length) = screen::QUICK_VOLUME;
+        for (share, percent) in [
+            (-0.03, 0),
+            (0.0, 0),
+            (0.24, 25),
+            (0.5, 50),
+            (0.98, 100),
+            (1.03, 100),
+        ] {
+            let want = Target::QuickLevel(row, percent);
+            let x = left + length * share;
+            assert_eq!(place(&w, x), Some(want), "{share}, {over_app}");
+        }
+        // The speaker with some room around it, and the number.
+        for x in [872.0, 896.0, 908.0, 1175.0, 1200.0, 1224.0] {
+            assert_eq!(place(&w, x), Some(Target::Item(row)), "{x}, {over_app}");
+        }
+    }
 }
 
 #[test]

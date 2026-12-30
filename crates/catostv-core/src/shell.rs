@@ -1156,6 +1156,9 @@ pub enum Target {
     RecentCloseAll,
     /// Item `i` of the top overlay's list or button row.
     Item(usize),
+    /// A place on the bar of the volume in Quick settings, 0 to 100. The
+    /// volume is item `i`.
+    QuickLevel(usize, u8),
     /// A key of the top overlay's on-screen keyboard.
     OverlayKey(usize, usize),
     /// The dimmed area around an overlay: a click closes it. Without one:
@@ -1178,6 +1181,7 @@ impl Target {
     pub fn whole(self) -> Self {
         match self {
             Self::SettingsLevel(i, _) => Self::SettingsRow(i),
+            Self::QuickLevel(i, _) => Self::Item(i),
             t => t,
         }
     }
@@ -2444,6 +2448,8 @@ impl Shell {
                 Some(row) if can_be_set(row) => self.set_row(row.id, percent, ctx),
                 _ => vec![],
             }
+        } else if let Target::QuickLevel(_, percent) = target {
+            self.set_row(RowId::Volume, percent, ctx)
         } else if let Target::SettingsRow(i) = target
             && let Some(row) = self.settings_rows(ctx).get(i)
             && row.kind == RowKind::Choice
@@ -2527,6 +2533,16 @@ impl Shell {
                         None => false,
                     },
                     None => false,
+                }
+            }
+            Target::QuickLevel(i, _) => {
+                let volume = self.quick_offset() + QUICK_ITEMS.len();
+                match self.overlays.last_mut() {
+                    Some(Overlay::Quick { index }) if i == volume && ctx.sys.volume.is_some() => {
+                        *index = i;
+                        true
+                    }
+                    _ => false,
                 }
             }
             Target::OverlayKey(r, c) => match self.overlays.last_mut() {

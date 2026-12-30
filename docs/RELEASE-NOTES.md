@@ -51,7 +51,7 @@ What was tried, on what, and what wasn't is in the
   black behind Quick settings.
 - *Sleep* can be chosen with a pointer. The screensaver ended again as soon as the
   mouse moved on; now it waits until the mouse or the remote has been put down.
-- A click on a slider in Settings sets it.
+- A click on a slider sets it, in Settings and in Quick settings.
 - Tabs and categories open when the pointer stays on them, not when it only passes.
   Places in Files and seasons in Catfyn load at once under the pointer.
 - While an app opens, Home and a controller's B take you back at once, and no key

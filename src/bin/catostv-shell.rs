@@ -5667,7 +5667,9 @@ impl eframe::App for ShellApp {
             || p.moves
             || p.click.is_some()
             || p.back
-            || p.wheel != 0;
+            || p.wheel != 0
+            // The display is on again already.
+            || p.stirs && self.blank_since.is_some();
         if touched || !focused || self.over_app.is_some() {
             self.last_input = Instant::now();
         }

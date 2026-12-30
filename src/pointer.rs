@@ -28,6 +28,9 @@ pub struct Frame {
     /// It is somewhere else than before. (The compositor reports a resting
     /// pointer too, when it comes back from an app or its picture changes.)
     pub moves: bool,
+    /// Something was done with a mouse or a keyboard, however little and
+    /// whether or not it means anything here: it lights a display that is off.
+    pub stirs: bool,
     /// Primary button released (a click) at this position.
     pub click: Option<Pos2>,
     /// Secondary (right) button released.
@@ -140,8 +143,9 @@ impl PutDown {
 }
 
 pub struct Pointer {
-    /// Where it was when it moved last.
+    /// Where it was when it moved last, and where it was reported last.
     at: Option<Pos2>,
+    seen: Option<Pos2>,
     last_move: Option<Instant>,
     wheel_acc: f32,
 }
@@ -156,6 +160,7 @@ impl Pointer {
     pub fn new() -> Self {
         Self {
             at: None,
+            seen: None,
             last_move: None,
             wheel_acc: 0.0,
         }
@@ -166,6 +171,13 @@ impl Pointer {
         let mut f = Frame::default();
         ctx.input(|i| {
             for e in &i.events {
+                f.stirs |= match e {
+                    Event::PointerMoved(p) => self.seen.replace(*p) != Some(*p),
+                    Event::PointerButton { .. } | Event::MouseWheel { .. } | Event::Key { .. } => {
+                        true
+                    }
+                    _ => false,
+                };
                 match e {
                     Event::PointerMoved(p) => f.moved_to = Some(*p),
                     Event::PointerButton {
@@ -315,10 +327,13 @@ mod tests {
 
     /// A frame with these places of the pointer; and whether it shows then.
     fn frame(p: &mut Pointer, ctx: &egui::Context, places: &[f32]) -> (Frame, bool) {
+        let at = |&x| Event::PointerMoved(pos2(x, 300.0));
+        with(p, ctx, places.iter().map(at).collect())
+    }
+
+    fn with(p: &mut Pointer, ctx: &egui::Context, events: Vec<Event>) -> (Frame, bool) {
         let input = egui::RawInput {
-            events: (places.iter())
-                .map(|&x| Event::PointerMoved(pos2(x, 300.0)))
-                .collect(),
+            events,
             ..Default::default()
         };
         let mut f = Frame::default();
@@ -346,6 +361,46 @@ mod tests {
         assert!(!frame(&mut p, &ctx, &[]).0.moves);
         let (f, shows) = frame(&mut p, &ctx, &[502.5]);
         assert!(f.moves && shows);
+    }
+
+    #[test]
+    fn the_least_touch_lights_a_dark_screen() {
+        let ctx = egui::Context::default();
+        let mut p = Pointer::new();
+        frame(&mut p, &ctx, &[500.0]);
+        // Reported again, and nothing at all.
+        assert!(!frame(&mut p, &ctx, &[500.0]).0.stirs);
+        assert!(!frame(&mut p, &ctx, &[]).0.stirs);
+        // Somebody bumps against the table, even if the mouse is back where
+        // it was a moment later.
+        for places in [&[501.0][..], &[500.0], &[499.0, 500.0]] {
+            let f = frame(&mut p, &ctx, places).0;
+            assert!(f.stirs && !f.moves, "{places:?}");
+        }
+        let wheel = Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 3.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Default::default(),
+        };
+        let f = with(&mut p, &ctx, vec![wheel]).0;
+        assert!(f.stirs && f.wheel == 0, "less than a step");
+        let middle = Event::PointerButton {
+            pos: pos2(500.0, 300.0),
+            button: PointerButton::Middle,
+            pressed: true,
+            modifiers: Default::default(),
+        };
+        let f = with(&mut p, &ctx, vec![middle]).0;
+        assert!(f.stirs && f.click.is_none() && !f.back);
+        let key = Event::Key {
+            key: egui::Key::F9,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        assert!(with(&mut p, &ctx, vec![key]).0.stirs);
     }
 
     #[test]

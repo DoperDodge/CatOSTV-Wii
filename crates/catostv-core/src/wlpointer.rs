@@ -130,21 +130,6 @@ impl Globals {
     }
 }
 
-fn bind(conn: &mut Conn, global: u32, interface: &str, version: u32) -> Result<u32> {
-    let id = conn.new_id();
-    conn.send(
-        REGISTRY,
-        0,
-        &[
-            Arg::U(global),
-            Arg::S(interface),
-            Arg::U(version),
-            Arg::U(id),
-        ],
-    )?;
-    Ok(id)
-}
-
 impl VirtualPointer {
     /// The pointer of this session's compositor.
     pub fn connect() -> Result<Self> {
@@ -165,9 +150,9 @@ impl VirtualPointer {
                 "the compositor does not let programs move the pointer ({MANAGER})"
             )));
         };
-        let manager = bind(&mut conn, manager, MANAGER, 1)?;
+        let manager = conn.bind(manager, MANAGER, 1)?;
         let outputs_manager = match globals.outputs_manager {
-            Some((g, version)) => Some(bind(&mut conn, g, OUTPUTS, version.min(3))?),
+            Some((g, version)) => Some(conn.bind(g, OUTPUTS, version.min(3))?),
             None => None,
         };
         let mut p = Self {
@@ -200,7 +185,7 @@ impl VirtualPointer {
             return Ok(());
         };
         for &(global, version) in outputs {
-            let output = bind(&mut self.conn, global, "wl_output", version.min(2))?;
+            let output = self.conn.bind(global, "wl_output", version.min(2))?;
             let xdg = self.conn.new_id();
             // get_xdg_output(id, output)
             self.conn.send(manager, 1, &[Arg::U(xdg), Arg::U(output)])?;
@@ -462,15 +447,6 @@ mod tests {
             assert_eq!((obj, op), (manager, 0));
             assert_eq!(rd_u32(&args, 0), Some(0), "any seat");
             rd_u32(&args, 4).unwrap()
-        }
-
-        fn bound(&mut self, global: u32, interface: &str) -> u32 {
-            let (obj, op, args) = self.read();
-            assert_eq!((obj, op), (REGISTRY, 0));
-            assert_eq!(rd_u32(&args, 0), Some(global));
-            let mut at = 4;
-            assert_eq!(rd_str(&args, &mut at).as_deref(), Some(interface));
-            rd_u32(&args, at + 4).unwrap()
         }
 
         fn xdg_output(&mut self, manager: u32, global: u32) -> u32 {

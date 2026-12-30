@@ -25,7 +25,8 @@
 //! | System adapters | `net`, `bluetooth`, `audio`, `power`, `compositor`,  |
 //! |                 | `sysinfo` (free storage)                             |
 //! | Compositor      | `wayland` (wire client), `toplevel` (windows),       |
-//! |                 | `wlpointer` (moves the pointer)                      |
+//! |                 | `wlpointer` (moves the pointer), `idle` (input after |
+//! |                 | a quiet while)                                       |
 //! | Devices         | `display` (wlr-randr), `cec` (HDMI-CEC → keys)       |
 //! | IPC             | `ipc` (compositor shortcuts → shell)                 |
 //! | LAN daemons     | `http`, `ssdp`, `signal` (castd / remoted plumbing)  |
@@ -85,6 +86,7 @@ pub mod brightness;
 pub mod cec;
 pub mod compositor;
 pub mod display;
+pub mod idle;
 pub mod net;
 pub mod power;
 pub mod toplevel;

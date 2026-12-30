@@ -1,6 +1,7 @@
 //! A tiny std-only Wayland client: it speaks the wire protocol over the
-//! compositor's socket, as much of it as [`crate::toplevel`] (windows) and
-//! [`crate::wlpointer`] (the Wii Remote's pointer) need.
+//! compositor's socket, as much of it as [`crate::toplevel`] (windows),
+//! [`crate::wlpointer`] (the Wii Remote's pointer) and [`crate::idle`] (is
+//! somebody there) need.
 //!
 //! Wire format (wayland.freedesktop.org, "Wire Format"): each message is
 //! `object id: u32`, `size << 16 | opcode: u32`, then arguments; `int`,
@@ -129,6 +130,27 @@ impl Conn {
     pub(crate) fn set_timeout(&mut self, timeout: Duration) {
         let _ = self.s.set_write_timeout(Some(timeout));
         let _ = self.s.set_read_timeout(Some(timeout));
+    }
+
+    /// The next message comes when it comes.
+    pub(crate) fn wait_for_ever(&mut self) {
+        let _ = self.s.set_read_timeout(None);
+    }
+
+    /// Take one of the registry's globals; its object.
+    pub(crate) fn bind(&mut self, global: u32, interface: &str, version: u32) -> Result<u32> {
+        let id = self.new_id();
+        self.send(
+            REGISTRY,
+            0,
+            &[
+                Arg::U(global),
+                Arg::S(interface),
+                Arg::U(version),
+                Arg::U(id),
+            ],
+        )?;
+        Ok(id)
     }
 
     pub(crate) fn new_id(&mut self) -> u32 {
@@ -283,6 +305,8 @@ pub(crate) mod fake {
     pub(crate) struct Fake {
         pub(crate) s: UnixStream,
         buf: Vec<u8>,
+        /// Of what the client took last.
+        pub(crate) version: u32,
     }
 
     pub(crate) fn pair() -> (UnixStream, Fake) {
@@ -292,6 +316,7 @@ pub(crate) mod fake {
             Fake {
                 s: b,
                 buf: Vec::new(),
+                version: 0,
             },
         )
     }
@@ -329,6 +354,17 @@ pub(crate) mod fake {
             m.extend_from_slice(&((((8 + body.len()) as u32) << 16) | op as u32).to_le_bytes());
             m.extend_from_slice(&body);
             self.s.write_all(&m).unwrap();
+        }
+
+        /// The client takes this global; its object.
+        pub(crate) fn bound(&mut self, global: u32, interface: &str) -> u32 {
+            let (obj, op, args) = self.read();
+            assert_eq!((obj, op), (REGISTRY, 0));
+            assert_eq!(rd_u32(&args, 0), Some(global));
+            let mut at = 4;
+            assert_eq!(rd_str(&args, &mut at).as_deref(), Some(interface));
+            self.version = rd_u32(&args, at).unwrap();
+            rd_u32(&args, at + 4).unwrap()
         }
 
         /// Answer a `wl_display.sync` that is next.

@@ -41,7 +41,8 @@ use catostv_core::wiimote::button::Button;
 use catostv_core::wiimote::pairing::PairEvent;
 use catostv_core::wiimote::status::{self as wii_status, Control};
 use catostv_core::{
-    android, cec, compositor, cursor, desktop, env, kdeconnect, keyboard, power, remote, uinput,
+    android, cec, compositor, cursor, desktop, env, idle, kdeconnect, keyboard, power, remote,
+    uinput,
 };
 use eframe::egui::{self, Rect};
 use std::cell::RefCell;
@@ -849,6 +850,29 @@ fn spawn_app_watcher(
     }
 }
 
+/// The first key, click or movement lights a dark display. swayidle does that
+/// too, but not while something plays on behind CatosTV (`idle`).
+fn light_when_somebody_is_back(watch: Arc<Mutex<Watch>>, light_up: impl Fn() + Send + 'static) {
+    let run = move || -> catostv_core::Result<()> {
+        let mut input = idle::Input::connect()?;
+        loop {
+            input.wait()?;
+            if lock(&watch).dark {
+                light_up();
+            }
+        }
+    };
+    let started = std::thread::Builder::new()
+        .name("catostv-input".into())
+        .spawn(move || {
+            let Err(e) = run() else { return };
+            eprintln!("catostv-shell: {e}");
+        });
+    if let Err(e) = started {
+        eprintln!("catostv-shell: could not wait for input: {e}");
+    }
+}
+
 /// Something to do once the Android session is up.
 #[derive(Clone)]
 enum AndroidTask {
@@ -1560,6 +1584,9 @@ impl ShellApp {
             });
         }
         spawn_app_watcher(app.manager.clone(), app.watch.clone(), app.jobs.sender());
+        if appliance {
+            light_when_somebody_is_back(app.watch.clone(), app.power.waker());
+        }
         app.reload_apps(&cc.egui_ctx);
         if appliance && !app.prefs.key_guide_seen {
             app.shell.show_key_guide();

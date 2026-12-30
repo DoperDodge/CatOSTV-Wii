@@ -1,0 +1,43 @@
+The hand of the Wii Remote's pointer
+
+Drawn for this project. draw.py in this directory holds the shapes and writes
+every SVG and PNG here and the cursor theme in
+target-root/usr/share/icons/CatosTV-Wii.
+
+Visual reference: a picture with a pointing and an open hand that the
+maintainer of this fork supplied for this purpose on 2026-12-29
+(IMG_4290.jpeg). Where that picture comes from is not recorded. It is not in
+this repository, and none of its pixels are: the outlines were drawn as new
+curves and compared with it. The closed hand and the numbers 2 to 4 are not in
+the picture; they were drawn to match.
+
+Nothing was taken from console firmware, a game, or another cursor set.
+
+The look is that of the pointer Nintendo's Wii shows. LICENSE covers this
+drawing. It cannot give permission for anything Nintendo may own in the design
+it follows; whoever distributes CatosTV publicly should decide about that. To
+ship another hand, change the shapes in draw.py and run it.
+
+------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2026 CatosTV contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

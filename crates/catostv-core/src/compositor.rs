@@ -83,6 +83,17 @@ pub fn show_shell_workspace(r: &mut dyn Runner, appliance: bool) -> Result<()> {
     press(r, "F11", appliance)
 }
 
+/// What a phone played is over: show CatosTV, not an empty App desktop.
+///
+/// Not on a dark TV: CatosTV is in front already, and the compositor takes the
+/// chord for somebody's keys, which light the display (`crate::idle`).
+pub fn show_shell_after_cast(r: &mut dyn Runner, appliance: bool) -> Result<()> {
+    if crate::display::is_off(r) {
+        return Ok(());
+    }
+    show_shell_workspace(r, appliance)
+}
+
 /// Bring the CatosTV window onto the App desktop, on top of the app, with
 /// the keys (Quick settings or the volume panel over an app).
 pub fn shell_over_app(r: &mut dyn Runner, appliance: bool) -> Result<()> {
@@ -170,7 +181,7 @@ pub fn set_tv_output(r: &mut dyn Runner, config: &Path, connector: &str) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::process::fake::FakeRunner;
+    use crate::process::{Output, fake::FakeRunner};
 
     #[test]
     fn android_yields_to_the_requested_screen() {
@@ -209,6 +220,56 @@ mod tests {
         // No Maximize for Android windows: a sized configure is a display
         // re-plug to Waydroid's HAL.
         assert!(!branch.contains("<action name=\"Maximize\""), "{branch}");
+    }
+
+    #[test]
+    fn catostv_has_the_keyboard_from_the_start() {
+        // labwc focuses a new window, then runs the rules. The one for every
+        // app sends CatosTV's window off to the App desktop, which takes the
+        // focus from it, and coming back to a desktop that is shown already
+        // does not return it: a keyboard did nothing on Home until the first
+        // app had been opened. So the last thing its own rule does is Focus.
+        let rc = include_str!("../../../target-root/home/catostv/.config/labwc/rc.xml");
+        let start = rc.find("<windowRule identifier=\"catostv-shell\"").unwrap();
+        let rule = &rc[start..start + rc[start..].find("</windowRule>").unwrap()];
+        let home = rule
+            .find("<action name=\"SendToDesktop\" to=\"1\" follow=\"yes\" />")
+            .unwrap();
+        let focus = rule.find("<action name=\"Focus\" />");
+        assert!(focus.is_some_and(|f| f > home), "{rule}");
+        assert!(
+            rc.find("<windowRule identifier=\"*\" type=\"normal\">")
+                .unwrap()
+                < start
+        );
+    }
+
+    #[test]
+    fn only_its_own_window_is_on_catostvs_desktop() {
+        // Home leads to that desktop, so an app that sits on it cannot be
+        // left with Home, and disappears behind Quick settings. A film opened
+        // in Files did both: its window is called catostv-files-player, and
+        // the rule was for `catostv-*`.
+        let rc = include_str!("../../../target-root/home/catostv/.config/labwc/rc.xml");
+        let at_home: Vec<&str> = rc
+            .split("<windowRule ")
+            .skip(1)
+            .filter_map(|r| r.split_once("</windowRule>").map(|(rule, _)| rule))
+            .filter(|rule| rule.contains("<action name=\"SendToDesktop\" to=\"1\""))
+            .filter_map(|rule| rule.split('"').nth(1))
+            .collect();
+        assert_eq!(at_home, ["catostv-shell"]);
+    }
+
+    #[test]
+    fn a_cast_that_ends_does_not_light_a_dark_tv() {
+        let mut r = FakeRunner::new();
+        r.push(Output::ok("HDMI-A-1 off\n"));
+        show_shell_after_cast(&mut r, true).unwrap();
+        assert_eq!(r.seen.len(), 1, "nothing is pressed");
+        r.push(Output::ok("HDMI-A-1 on\n"));
+        show_shell_after_cast(&mut r, true).unwrap();
+        assert!(r.seen[2].display().contains("F11"));
     }
 
     #[test]

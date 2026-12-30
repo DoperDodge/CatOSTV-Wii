@@ -26,23 +26,42 @@
 //! (the virtual mouse) and `catostv-inputd`.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-/// `$XDG_RUNTIME_DIR/catostv-pointer`: `on` or `off`.
+/// `$XDG_RUNTIME_DIR/catostv-pointer`: `on`, `off` or `ended`.
 pub fn state_path() -> PathBuf {
     crate::env::runtime_dir().join("catostv-pointer")
 }
 
-pub fn is_on() -> bool {
-    std::fs::read_to_string(state_path()).is_ok_and(|s| s.trim() == "on")
+fn is(state: &str) -> bool {
+    std::fs::read_to_string(state_path()).is_ok_and(|s| s.trim() == state)
 }
 
 /// Write the state (atomically: inputd may be reading it).
-pub fn set_on(on: bool) {
+fn set(state: &str) {
     let path = state_path();
     let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, if on { "on\n" } else { "off\n" }).is_ok() {
+    if std::fs::write(&tmp, format!("{state}\n")).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }
+}
+
+pub fn is_on() -> bool {
+    is("on")
+}
+
+pub fn set_on(on: bool) {
+    set(if on { "on" } else { "off" });
+}
+
+/// Off, with Back on a Wii Remote. `catostv-inputd` sees Back on every other
+/// remote itself, and has a note for whoever wants the pointer back.
+pub fn end() {
+    set("ended");
+}
+
+pub fn has_ended() -> bool {
+    is("ended")
 }
 
 /// Names of the devices mouse mode makes. `catostv-inputd` never reads
@@ -50,20 +69,66 @@ pub fn set_on(on: bool) {
 pub const MOUSE_NAME: &str = "CatosTV mouse";
 pub const KEYS_NAME: &str = "CatosTV keys";
 pub const MAPPED_KEYS_NAME: &str = "CatosTV mapped keys";
+/// The Wii Remote's keyboard for apps and its game controller for games.
+pub const WII_KEYS_NAME: &str = "CatosTV Wii keys";
+pub const WII_PAD_NAME: &str = "CatosTV Wii gamepad";
 
 pub fn is_own_device(name: &str) -> bool {
-    matches!(name, MOUSE_NAME | KEYS_NAME | MAPPED_KEYS_NAME)
+    matches!(
+        name,
+        MOUSE_NAME | KEYS_NAME | MAPPED_KEYS_NAME | WII_KEYS_NAME | WII_PAD_NAME
+    )
+}
+
+// ------------------------------------------------------------- the note
+
+/// How long a note about the pointer stays up.
+pub const NOTE: Duration = Duration::from_secs(4);
+/// Whoever has read it and had the pointer so long ago needs no other.
+const KNOWS: Duration = Duration::from_secs(60);
+
+/// Whether a note has to say how the pointer works. The volume and Quick
+/// settings switch it off while they are over the app: that it comes back is
+/// no news, and the note would lie on the film each time.
+#[derive(Debug, Default)]
+pub struct Told {
+    app: Option<String>,
+    /// When the note went up.
+    at: Option<Instant>,
+    /// When the pointer went off again, if the note had been read by then.
+    off: Option<Instant>,
+}
+
+impl Told {
+    /// The pointer is on in `app`. Is that worth a note?
+    pub fn on(&mut self, app: Option<String>, now: Instant) -> bool {
+        let lately = self.off.is_some_and(|t| now.duration_since(t) < KNOWS);
+        let knows = lately && app.is_some() && app == self.app;
+        if !knows {
+            (self.app, self.at) = (app, Some(now));
+        }
+        !knows
+    }
+
+    /// It is off. `by_user`: with Back, and a note said so; that it is on
+    /// again is news then.
+    pub fn off(&mut self, by_user: bool, now: Instant) {
+        let read = self.at.is_some_and(|t| now.duration_since(t) >= NOTE);
+        self.off = (read && !by_user).then_some(now);
+    }
 }
 
 // ----------------------------------------------------------- which apps
 
 /// Does mouse mode start on for this app when the user has not chosen?
-/// On for Linux desktop apps from the Store, off for apps that work with a
-/// remote or controller (the Store's list says which), for games, and for
-/// everything that is not a Flatpak (CatosTV's own apps, Android).
+/// On for Linux desktop apps from the Store and for websites, off for apps
+/// that work with a remote or controller (the Store's list says which), for
+/// games, and for everything else (CatosTV's own apps, Android).
 pub fn starts_on(app: &crate::apps::AppEntry) -> bool {
-    let crate::apps::AppSource::Flatpak { app_id } = &app.source else {
-        return false;
+    let app_id = match &app.source {
+        crate::apps::AppSource::Website { .. } => return true,
+        crate::apps::AppSource::Flatpak { app_id } => app_id,
+        _ => return false,
     };
     if crate::flatpak::CURATED.iter().any(|c| c.id == app_id) {
         return crate::flatpak::NEEDS_MOUSE.contains(&app_id.as_str());
@@ -434,6 +499,46 @@ mod tests {
     }
 
     #[test]
+    fn the_volume_over_a_film_brings_no_second_note() {
+        let (mut told, start) = (Told::default(), Instant::now());
+        let at = |secs| start + Duration::from_secs(secs);
+        let film = || Some("web-netflix".to_string());
+        assert!(told.on(film(), at(0)));
+        // The volume, and once more as soon as it is gone.
+        for t in [600, 604] {
+            told.off(false, at(t));
+            assert!(!told.on(film(), at(t + 3)), "{t}");
+        }
+        // Another app, and back again.
+        told.off(false, at(620));
+        assert!(told.on(Some("web-twitch".into()), at(622)));
+        told.off(false, at(640));
+        assert!(told.on(film(), at(642)));
+        // On Home for a while.
+        told.off(false, at(700));
+        assert!(told.on(film(), at(700) + KNOWS));
+    }
+
+    #[test]
+    fn the_note_comes_again_when_it_is_needed() {
+        let (mut told, start) = (Told::default(), Instant::now());
+        let at = |secs| start + Duration::from_secs(secs);
+        let film = || Some("web-netflix".to_string());
+        // The volume came before anybody could read it.
+        assert!(told.on(film(), at(0)));
+        told.off(false, at(1));
+        assert!(told.on(film(), at(4)));
+        // Switched off with Back, and on again in Quick settings.
+        told.off(true, at(60));
+        assert!(told.on(film(), at(63)));
+        // Nobody knows which app it is.
+        let mut told = Told::default();
+        assert!(told.on(None, at(0)));
+        told.off(false, at(60));
+        assert!(told.on(None, at(63)));
+    }
+
+    #[test]
     fn which_apps_start_with_the_mouse() {
         // Desktop apps from the Store: on.
         assert!(starts_on(&flatpak("io.freetubeapp.FreeTube")));
@@ -442,7 +547,11 @@ mod tests {
         assert!(!starts_on(&flatpak("tv.kodi.Kodi")));
         assert!(!starts_on(&flatpak("com.valvesoftware.Steam")));
         assert!(!starts_on(&flatpak("com.moonlight_stream.Moonlight")));
-        // Not a Flatpak: off.
+        // A website is made for a mouse.
+        assert!(starts_on(&entry(AppSource::Website {
+            service: "netflix".into(),
+        })));
+        // Everything else: off.
         assert!(!starts_on(&entry(AppSource::Configured)));
         assert!(!starts_on(&entry(AppSource::Android {
             package: "org.smarttube.stable".into(),

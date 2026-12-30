@@ -1,0 +1,337 @@
+#!/usr/bin/python3 -I
+# CatosTV: find a Wii Remote whose SYNC button was pressed and connect it.
+#
+#   wii-pair SECONDS
+#
+# Settings → Bluetooth → Wii Remote → Connect runs this while its dialog is
+# open. It searches (Bluetooth Classic only, so every inquiry counts) for at
+# most SECONDS with every adapter that is on, takes the first Wii Remote that
+# answers, pairs, trusts and connects it, and says how it goes, one line each
+# on stdout:
+#
+#   found                 a remote answered; it is being connected
+#   connected ADDRESS     done
+#   failed REASON         service, no-adapter, off, not-found, refused or
+#                         no-connection; exit status 1
+#
+# The search ends with this program: on the first remote, when the time is
+# up, or when stdin closes, which it does when the dialog is closed and when
+# the shell ends. BlueZ drops a search by itself when the program that asked
+# for it is gone; a pairing that did not work out is taken back here.
+#
+# No PIN and no pairing agent: BlueZ's autopair plugin answers a Wii Remote
+# itself (the PIN is the adapter's own address). This TV is never made
+# visible to other devices.
+#
+# Needs only python-gobject (Gio's D-Bus), like bt-pair.
+import os
+import sys
+import threading
+import time
+
+from gi.repository import Gio, GLib
+
+BLUEZ = "org.bluez"
+ADAPTER = "org.bluez.Adapter1"
+DEVICE = "org.bluez.Device1"
+PROPERTIES = "org.freedesktop.DBus.Properties"
+OBJECTS = "org.freedesktop.DBus.ObjectManager"
+# The Wii Remote and the Wii Remote Plus; the names are always the same.
+NAMES = ("Nintendo RVL-CNT-01", "Nintendo RVL-CNT-01-TR")
+# The kind of device they say they are, a joystick and a gamepad. BlueZ asks
+# for names only when a search of 10 s is over, and the remote has no more
+# than 20 s, so its kind is enough to start with: the name comes with the
+# connection, before anything is paired or trusted.
+KINDS = (0x002504, 0x000508)
+# The remote stays in pairing mode for 20 s: a second try can still work.
+PAIR_TRIES = 2
+CONNECT_TRIES = 4
+# A round of searching, 10.24 s of it on the air.
+ROUND = 11
+
+
+def say(line):
+    print(line, flush=True)
+
+
+class Failed(Exception):
+    pass
+
+
+def error_name(e):
+    return (Gio.DBusError.get_remote_error(e) or "").removeprefix("org.bluez.Error.")
+
+
+def adapter_of(path):
+    return path.partition("/dev_")[0]
+
+
+class Finder:
+    def __init__(self):
+        self.bus = None
+        self.loop = GLib.MainLoop()
+        # Those that are on. A USB stick may be there besides a built-in one.
+        self.adapters = []
+        # What BlueZ says about each device of these adapters.
+        self.devices = {}
+        self.found = None
+        # The found one has said its name, and it is a Wii Remote's.
+        self.certain = False
+        # Of the same kind, but something else.
+        self.others = set()
+        # Trusted, but not paired yet.
+        self.unfinished = None
+
+    def call(self, path, iface, method, args=None, timeout=10):
+        return self.bus.call_sync(
+            BLUEZ, path, iface, method, args, None, Gio.DBusCallFlags.NONE, timeout * 1000, None
+        )
+
+    def start(self):
+        try:
+            self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+            objects = self.call("/", OBJECTS, "GetManagedObjects").unpack()[0]
+        except GLib.Error:
+            raise Failed("service") from None
+        adapters = [(p, o[ADAPTER]) for p, o in sorted(objects.items()) if ADAPTER in o]
+        if not adapters:
+            raise Failed("no-adapter")
+        self.adapters = [p for p, a in adapters if a.get("Powered")]
+        if not self.adapters:
+            raise Failed("off")
+        for path, o in objects.items():
+            if self.ours(path) and DEVICE in o:
+                self.devices[path] = dict(o[DEVICE])
+        self.bus.signal_subscribe(
+            BLUEZ, OBJECTS, "InterfacesAdded", None, None, Gio.DBusSignalFlags.NONE, self.on_added
+        )
+        self.bus.signal_subscribe(
+            BLUEZ, PROPERTIES, "PropertiesChanged", None, DEVICE, Gio.DBusSignalFlags.NONE, self.on_changed
+        )
+        for adapter in list(self.adapters):
+            try:
+                self.call(
+                    adapter,
+                    ADAPTER,
+                    "SetDiscoveryFilter",
+                    GLib.Variant("(a{sv})", ({"Transport": GLib.Variant("s", "bredr")},)),
+                )
+                self.call(adapter, ADAPTER, "StartDiscovery", timeout=30)
+            except GLib.Error as e:
+                # Another one may do.
+                self.adapters.remove(adapter)
+                reason = "off" if error_name(e) == "NotReady" else "service"
+        if not self.adapters:
+            raise Failed(reason)
+
+    def ours(self, path):
+        return "/dev_" in path and adapter_of(path) in self.adapters
+
+    def on_added(self, _bus, _sender, _path, _iface, _signal, params):
+        path, interfaces = params.unpack()
+        if self.ours(path) and DEVICE in interfaces:
+            self.devices[path] = dict(interfaces[DEVICE])
+            self.seen(path)
+
+    def on_changed(self, _bus, _sender, path, _iface, _signal, params):
+        _iface, changed, invalidated = params.unpack()
+        if not self.ours(path):
+            return
+        device = self.devices.setdefault(path, {})
+        device.update(changed)
+        for key in invalidated:
+            device.pop(key, None)
+        if path == self.found:
+            self.check_name()
+        # A signal strength: it answered this search. A name: it has just
+        # told who it is.
+        elif changed.keys() & {"RSSI", "Name", "Class"}:
+            self.seen(path)
+
+    def seen(self, path):
+        device = self.devices[path]
+        if self.found or path in self.others or device.get("Connected"):
+            return
+        known = device.get("Paired") or device.get("Bonded")
+        if "Name" not in device:
+            if known or device.get("Class") not in KINDS:
+                return
+        elif device["Name"] not in NAMES:
+            return
+        elif known:
+            # It is in pairing mode although this TV knows it: it was used
+            # elsewhere, and the old pairing is void. Forget that one, and
+            # find the remote as a new device. A search tells of each device
+            # once, so that takes a new one.
+            self.forget(path)
+            self.search_again()
+            return
+        self.found = path
+        self.loop.quit()
+
+    def forget(self, path):
+        """Pairing it, if that is under way, ends too."""
+        self.devices.pop(path, None)
+        try:
+            self.call(adapter_of(path), ADAPTER, "RemoveDevice", GLib.Variant("(o)", (path,)))
+        except GLib.Error:
+            pass
+
+    def abandon(self):
+        """BlueZ keeps a trusted device in its list, paired or not. One that
+        nobody got to work does not belong there."""
+        path, self.unfinished = self.unfinished, None
+        if path:
+            self.forget(path)
+
+    def search(self, until):
+        """Look for a remote until then."""
+
+        def time_is_up():
+            self.loop.quit()
+            return True
+
+        timers = [
+            GLib.timeout_add(max(0, int((until - time.monotonic()) * 1000)), time_is_up),
+            # BlueZ itself would rest for 5 s after each round.
+            GLib.timeout_add(ROUND * 1000, self.search_again),
+        ]
+        if self.others:
+            # BlueZ stops searching while it pairs. When that is called off at
+            # the wrong moment, it never goes on by itself.
+            self.search_again()
+        self.loop.run()
+        for timer in timers:
+            GLib.source_remove(timer)
+        if not self.found:
+            raise Failed("not-found")
+
+    def search_again(self):
+        for adapter in self.adapters:
+            for method in ("StopDiscovery", "StartDiscovery"):
+                try:
+                    self.call(adapter, ADAPTER, method)
+                except GLib.Error:
+                    pass
+        return True
+
+    def check_name(self):
+        name = self.devices[self.found].get("Name")
+        if name is None or self.certain or self.found in self.others:
+            return
+        if name not in NAMES:
+            self.others.add(self.found)
+            self.forget(self.found)
+            self.loop.quit()
+            return
+        self.certain = True
+        self.unfinished = self.found
+        say("found")
+        # Trusted before it is paired: from then on the remote may connect by
+        # itself, and BlueZ has nobody to ask whether it may.
+        try:
+            self.call(
+                self.found,
+                PROPERTIES,
+                "Set",
+                GLib.Variant("(ssv)", (DEVICE, "Trusted", GLib.Variant("b", True))),
+            )
+        except GLib.Error:
+            pass
+
+    def ask_to_pair(self):
+        """Hears meanwhile who the device is. The error's name, or None."""
+        answer = []
+        waiting = True
+
+        def done(bus, result):
+            try:
+                bus.call_finish(result)
+                answer.append(None)
+            except GLib.Error as e:
+                answer.append(error_name(e) or "Failed")
+            if waiting:
+                self.loop.quit()
+
+        self.bus.call(
+            BLUEZ, self.found, DEVICE, "Pair", None, None, Gio.DBusCallFlags.NONE, 30000, None, done
+        )
+        while not answer and self.found not in self.others:
+            self.loop.run()
+        waiting = False
+        if not answer:
+            return "Canceled"
+        return None if answer[0] == "AlreadyExists" else answer[0]
+
+    def pair(self):
+        """Pair the found one. False: the search has to go on."""
+        self.check_name()
+        for tries_left in reversed(range(PAIR_TRIES)):
+            error = self.ask_to_pair()
+            if not error or not self.certain:
+                break
+            if not tries_left:
+                self.abandon()
+                raise Failed("refused")
+            time.sleep(1)
+        if self.certain:
+            self.unfinished = None
+            return True
+        if not error and self.found not in self.others:
+            # It never said its name.
+            self.others.add(self.found)
+            self.forget(self.found)
+        # Otherwise it was out of reach, and its next answer counts.
+        self.found = None
+        return False
+
+    def connect(self):
+        for adapter in self.adapters:
+            try:
+                self.call(adapter, ADAPTER, "StopDiscovery")
+            except GLib.Error:
+                pass
+        # Pairing leaves the link up; this is what starts it as a remote.
+        for tries_left in reversed(range(CONNECT_TRIES)):
+            try:
+                self.call(self.found, DEVICE, "Connect", timeout=25)
+                break
+            except GLib.Error as e:
+                if error_name(e) == "AlreadyConnected":
+                    break
+                if not tries_left:
+                    raise Failed("no-connection") from None
+                time.sleep(1)
+        return self.found.rsplit("/dev_", 1)[1].replace("_", ":")
+
+
+def leave_with_stdin(finder):
+    # Not sys.stdin: Python cannot end while a thread waits in its buffer.
+    while os.read(0, 64):
+        pass
+    finder.abandon()
+    os._exit(1)
+
+
+def main():
+    if len(sys.argv) != 2 or not sys.argv[1].isdigit():
+        print("usage: wii-pair SECONDS", file=sys.stderr)
+        return 2
+    seconds = min(max(int(sys.argv[1]), 5), 60)
+    finder = Finder()
+    threading.Thread(target=leave_with_stdin, args=(finder,), daemon=True).start()
+    try:
+        finder.start()
+        until = time.monotonic() + seconds
+        finder.search(until)
+        while not finder.pair():
+            finder.search(until)
+        say("connected " + finder.connect())
+        return 0
+    except Failed as e:
+        say(f"failed {e}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

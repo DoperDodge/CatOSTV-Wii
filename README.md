@@ -4,16 +4,25 @@
 
 <h1 align="center">CatosTV</h1>
 
-<p align="center">A no-nonsense Linux distro built for TV screens.</p>
+<p align="center">A no-nonsense Linux distro built for TV screens.<br>
+This edition adds the Wii Remote and an honest list of streaming services.</p>
 
 <p align="center">
-  <a href="https://github.com/CatosTV/CatOSTV/releases/latest"><strong>Download ISO</strong></a>
+  <a href="https://github.com/DoperDodge/CatOSTV-Wii/releases"><strong>Download ISO</strong></a>
+  &nbsp;·&nbsp; <a href="#install">Install</a>
   &nbsp;·&nbsp; <a href="MANUAL.md">Manual</a>
+  &nbsp;·&nbsp; <a href="MANUAL.md#wii-remote">Wii Remote</a>
+  &nbsp;·&nbsp; <a href="docs/STREAMING-SERVICES.md">Streaming services</a>
   &nbsp;·&nbsp; <a href="ANDROID.md">Android setup</a>
   &nbsp;·&nbsp; <a href="https://t.me/+0SUpfEJNYFhhNzZh">Telegram community</a>
 </p>
 
 ![CatosTV Home](assets/screenshots/home.webp)
+
+> CatOSTV-Wii is a fork of [CatosTV](https://github.com/CatosTV/CatOSTV)
+> 1.0.3.21. The original's ISO and updates don't contain what this edition
+> adds. What changed is in the [release notes](docs/RELEASE-NOTES.md), what
+> has been tested and what hasn't in the [test report](docs/TEST-REPORT.md).
 
 CatosTV turns an x86-64 PC into a TV box. It boots into a home screen you
 can use with a remote, keyboard or controller. The home screen has no ads,
@@ -25,6 +34,13 @@ and CatosTV does not require an account.
   subscriptions, subtitles and phone control.
 - **Your media:** Catfyn connects to [Jellyfin](https://jellyfin.org) and
   [Plex](https://www.plex.tv), with continue watching and next-episode playback.
+- **Wii Remote:** connect it over Bluetooth, point at the screen with a sensor
+  bar and give every button the job you like. Works with the Nunchuk and the
+  Classic Controller. See the [manual](MANUAL.md#wii-remote).
+- **Streaming services:** Netflix, Crunchyroll, Hulu, Disney+, Prime Video,
+  Twitch and YouTube, opened the official way only. Several are blocked by the
+  service's own device rules, and nobody has confirmed the others on a real TV
+  yet. [Which is which, and why](docs/STREAMING-SERVICES.md).
 - **Android TV apps:** set up Google Play or Aurora, then open Android apps
   from the same home screen. See the [Android guide](ANDROID.md).
 - **Linux apps and games:** install from Flathub in the Store. Moonlight
@@ -56,6 +72,14 @@ compatibility depends on the app and your hardware.
 
 ![Quick settings](assets/screenshots/quick-settings.webp)
 
+**Wii Remote test**
+
+![Wii Remote test](assets/screenshots/wii-remote.webp)
+
+**Streaming services**
+
+![Streaming services](assets/screenshots/streaming-services.webp)
+
 </details>
 
 ## Install
@@ -64,8 +88,11 @@ You need a **UEFI x86-64 PC**, a disk of **20 GB or more**, an internet
 connection and a USB stick of **8 GB or more**. A 64 GB disk gives Android
 apps and games more room.
 
-1. Download the ISO and its `.sha256` file from
-   [GitHub Releases](https://github.com/CatosTV/CatOSTV/releases/latest).
+1. Get the ISO from this edition's
+   [releases](https://github.com/DoperDodge/CatOSTV-Wii/releases), or
+   [build it](#build-from-source). The
+   [original's ISO](https://github.com/CatosTV/CatOSTV/releases/latest)
+   installs CatosTV without Wii Remotes and the list of services.
 2. Write the ISO to USB, then boot the PC from it.
 3. Choose **Install CatosTV** and follow the installer. Installation erases
    the disk you select. If the display stays dark, try **basic graphics**.
@@ -76,26 +103,45 @@ network setup, apps and troubleshooting.
 
 ## Updates
 
-Install signed system updates from **Settings → Updates**. Store app
-updates are in **Store → Updates**. You choose when to install them.
+Store app updates are in **Store → Updates**. You choose when to install
+them.
 
-GitHub Releases contain installer ISOs and checksums. Installed TVs get
-system updates from CatosTV's update service. You do not need a new ISO
-for each update. Changes on `main` may be ahead of the published ISO and OTA.
+System updates come from CatosTV's update service, and it only has releases of
+the original. One of those would take the Wii Remote and the list of services
+away again, so **Settings → Updates** names it but doesn't install it. The
+installer keeps to this edition too.
+
+Until this edition has an update service of its own, bring a TV up to date
+from a PC on the same network, with
+[Debug SSH](MANUAL.md#debug-ssh) switched on. Your settings and apps stay:
+
+```sh
+./scripts/deploy.sh 192.168.1.88 --session    # your TV's address
+```
+
+To run an update service for it, put your own address into
+`target-root/etc/catostv/updates.conf`, add your public signing key to
+`target-root/usr/share/catostv/updates.gpg` (keep the one in there: the app
+updates use it) and publish what `scripts/make-update.sh` makes.
 
 ## Build from source
 
 On Arch Linux:
 
 ```sh
-sudo pacman -S --needed base-devel git rustup archiso grub reflector ttf-dejavu freetype2
+sudo pacman -S --needed base-devel git rustup libevdev archiso grub reflector ttf-dejavu freetype2
 rustup default stable
-git clone https://github.com/CatosTV/CatOSTV.git
-cd CatOSTV
+git clone https://github.com/DoperDodge/CatOSTV-Wii.git
+cd CatOSTV-Wii
 ./scripts/build-iso.sh
 ```
 
 The ISO is written to `out/`.
+
+Without Arch Linux, GitHub can build it for you in about 20 minutes. Publish a release in
+your repository or fork, and the ISO is attached to it. Or open **Actions → iso → Run
+workflow**: the ISO is then at the bottom of the finished run's page, for two weeks. GitHub
+shows that button once the workflow is on the default branch, and you have to be signed in.
 
 ## Credits and licence
 
@@ -107,5 +153,15 @@ CatosTV uses [Arch Linux](https://archlinux.org),
 [Papirus icons](https://github.com/PapirusDevelopmentTeam/papirus-icon-theme)
 (GPL-3.0) and the [Inter font](https://rsms.me/inter/).
 
+The Wii Remote is read by the Linux kernel's `hid-wiimote` driver and
+connected by [BlueZ](https://www.bluez.org). The hand pointer was drawn for
+this edition ([source and licence](assets/wii-hand/SOURCE)). The
+[architecture note](docs/WII-REMOTE-ARCHITECTURE.md) explains how it all fits
+together.
+
 CatosTV is licensed under [MIT](LICENSE). Included software and assets
 retain their own licences.
+
+Wii, Wii Remote and Nunchuk are trademarks of Nintendo. The names of the
+streaming services belong to their owners. This project isn't connected with
+any of them.

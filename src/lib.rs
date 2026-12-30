@@ -7,6 +7,7 @@
 pub mod canvas;
 pub mod catfyn;
 pub mod config;
+pub mod hand;
 pub mod hidden_pin;
 pub mod i18n;
 pub mod icons;
@@ -20,6 +21,7 @@ pub mod theme;
 pub mod ui;
 pub mod weather_icons;
 pub mod widgets;
+pub mod wii;
 
 pub use catostv_core as core;
 

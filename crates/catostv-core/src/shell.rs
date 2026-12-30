@@ -45,6 +45,8 @@ use crate::prefs;
 use crate::settings::{self, Category, RowId, RowKind, ShellContext};
 
 mod hidden;
+pub mod services;
+pub mod wii;
 
 pub const APPS_GRID_COLS: usize = 6;
 pub const STORE_COLS: usize = 5;
@@ -462,6 +464,8 @@ impl BtOption {
 pub enum StoreCat {
     Featured,
     CatosApps,
+    /// Netflix, Twitch…: the official ways to watch each (`services`).
+    Services,
     Watch,
     Listen,
     Play,
@@ -474,9 +478,10 @@ pub enum StoreCat {
     Search,
 }
 
-pub const STORE_CATS: [StoreCat; 11] = [
+pub const STORE_CATS: [StoreCat; 12] = [
     StoreCat::Featured,
     StoreCat::CatosApps,
+    StoreCat::Services,
     StoreCat::Watch,
     StoreCat::Listen,
     StoreCat::Play,
@@ -493,6 +498,7 @@ impl StoreCat {
         match self {
             Self::Featured => "Featured",
             Self::CatosApps => "CatosTV Apps",
+            Self::Services => "Streaming services",
             Self::Watch => "Watch",
             Self::Listen => "Listen",
             Self::Play => "Play",
@@ -509,6 +515,7 @@ impl StoreCat {
         match self {
             Self::Featured => "spark",
             Self::CatosApps => "apps",
+            Self::Services => "tv",
             Self::Watch => "play",
             Self::Listen => "music",
             Self::Play => "game",
@@ -996,6 +1003,9 @@ pub enum Overlay {
     /// Settings → Navigation & controllers → Key Mapper (see [`KeyStep`]); the
     /// backend captures remote keys while its step [`KeyStep::captures`].
     KeyMapper(KeyStep),
+    /// Settings → Bluetooth → Wii Remote: connecting, testing, calibrating,
+    /// setting up buttons.
+    Wii(wii::WiiDialog),
     /// Google Play certification instructions with the device id.
     Certify,
     /// "Which app store?" before the Android TV setup: two cards,
@@ -1022,6 +1032,12 @@ pub enum Overlay {
     },
     StoreApp {
         item: StoreItem,
+        index: usize,
+    },
+    /// A streaming service's page in the Store, or a question about it.
+    Service {
+        service: &'static crate::providers::Provider,
+        view: services::ServiceView,
         index: usize,
     },
     StoreSearch {
@@ -1058,6 +1074,7 @@ impl Overlay {
                 | KeyStep::Apps { index, .. },
             ) => Some(index),
             Overlay::KeyMapper(KeyStep::Capture { .. } | KeyStep::Confirm { .. }) => None,
+            Overlay::Wii(dialog) => dialog.index_mut(),
             Overlay::Quick { index }
             | Overlay::AppOptions { index, .. }
             | Overlay::AppUpdateNotes { index, .. }
@@ -1076,6 +1093,7 @@ impl Overlay {
             | Overlay::KeyboardLayouts { index }
             | Overlay::HdmiProfiles { index }
             | Overlay::StoreApp { index, .. }
+            | Overlay::Service { index, .. }
             | Overlay::StoreChoice { index }
             | Overlay::RepairConfirm { index }
             | Overlay::ApkList { index }
@@ -1128,6 +1146,10 @@ pub enum Target {
     SearchHit(usize),
     SettingsCat(usize),
     SettingsRow(usize),
+    /// A place on the slider of that row, 0 to 100 (see [`can_be_set`]).
+    SettingsLevel(usize, u8),
+    /// One of the accent colours (an index into them) in that row.
+    SettingsColour(usize, usize),
     /// Recents: card `i` (an index into the running apps) …
     RecentCard(usize),
     /// … its close (X) button …
@@ -1136,9 +1158,13 @@ pub enum Target {
     RecentCloseAll,
     /// Item `i` of the top overlay's list or button row.
     Item(usize),
+    /// A place on the bar of the volume in Quick settings, 0 to 100. The
+    /// volume is item `i`.
+    QuickLevel(usize, u8),
     /// A key of the top overlay's on-screen keyboard.
     OverlayKey(usize, usize),
-    /// The dimmed area around an overlay: a click closes it.
+    /// The dimmed area around an overlay: a click closes it. Without one:
+    /// back from an open page of Settings.
     Outside,
     /// Something in Catfyn: (row, column), meaning per screen
     /// (`fin::Fin::focus`).
@@ -1150,6 +1176,28 @@ pub enum Target {
     /// Home's media rows: tile `col` of row `row`.
     HomeMedia(usize, usize),
     NowPlaying(crate::playback::Source),
+}
+
+impl Target {
+    /// The thing it belongs to, wherever on it the pointer is.
+    pub fn whole(self) -> Self {
+        match self {
+            Self::SettingsLevel(i, _) | Self::SettingsColour(i, _) => Self::SettingsRow(i),
+            Self::QuickLevel(i, _) => Self::Item(i),
+            t => t,
+        }
+    }
+}
+
+/// A click on the slider of this row sets it. (Others show how far
+/// something is.)
+pub fn can_be_set(row: &settings::Row) -> bool {
+    let level = match row.id {
+        RowId::Volume | RowId::PictureFit => true,
+        RowId::Wii(id) => id.is_level(),
+        _ => false,
+    };
+    level && !row.disabled && matches!(row.kind, RowKind::Slider(_))
 }
 
 /// Side effects requested by the state machine. The GUI performs them.
@@ -1185,6 +1233,8 @@ pub enum Effect {
     SetWifi(bool),
     SetBluetooth(bool),
     VolumeStep(i8),
+    /// This level, and the sound on: a click on the bar.
+    SetVolume(u8),
     ToggleMute,
     Power(PowerAction),
     /// Exit the shell process; the session restarts it.
@@ -1304,6 +1354,10 @@ pub enum Effect {
     Fin(crate::fin::FinEffect),
     /// Open the built-in Files app.
     OpenFiles,
+    /// Settings → Bluetooth → Wii Remote.
+    Wii(wii::WiiEffect),
+    /// Store → Streaming services.
+    Service(services::ServiceEffect),
     /// inputd capture mode on/off (Controller navigation).
     PadCapture(bool),
     /// Remote key capture on/off (Key Mapper). On (again) also starts a
@@ -1391,6 +1445,12 @@ pub struct Shell {
     /// refresh while it connects) the focus goes back to it once it is
     /// there again, instead of staying wherever the shorter list put it.
     settings_kept: Option<(usize, RowId, usize)>,
+    /// Pages open on top of the category (Settings → Bluetooth → Wii
+    /// Remote → …), each with the row it was opened from.
+    wii_pages: Vec<(wii::WiiPage, usize)>,
+    /// How often a Wii Remote was asked to rumble and to run its lights: its
+    /// picture does the same.
+    pub wii_tried: wii::WiiTried,
     /// The VPN being turned on or off (its uuid), until the answer.
     pub vpn_busy: Option<String>,
     /// VPN files found for "Add a VPN".
@@ -1421,7 +1481,7 @@ pub struct Shell {
     pub files: Option<crate::files::Files>,
     /// Catfyn results for the Search page: (query, results).
     pub search_media: (String, Vec<crate::jellyfin::Item>),
-    /// Listings asked for by pointer moves (drained by `handle`).
+    /// Listings asked for by pointer moves (a click leaves them to `handle`).
     files_pending: Vec<crate::files::FilesEffect>,
     /// Home: focus is in the media rows under the apps: (row, column).
     pub home_media: Option<(usize, usize)>,
@@ -1450,6 +1510,9 @@ pub struct Shell {
     pub apk_stack: Vec<(String, usize)>,
     /// Remote key capture as last told to the backend (Key Mapper).
     key_capture: bool,
+    /// Puts an English text into the interface language, where one becomes
+    /// the user's own (the name of a copy).
+    pub tr: fn(&str) -> String,
 }
 
 impl Default for Shell {
@@ -1494,8 +1557,14 @@ pub fn grid_move(i: usize, action: Action, cols: usize, n: usize) -> Option<usiz
 }
 
 impl Shell {
+    /// One that speaks the language of `tr`.
+    pub fn speaking(tr: fn(&str) -> String) -> Self {
+        Self { tr, ..Self::new() }
+    }
+
     pub fn new() -> Self {
         Self {
+            tr: wii::english,
             page: Page::Home,
             top_focus: false,
             top_index: 0,
@@ -1517,6 +1586,8 @@ impl Shell {
             accent_pick: None,
             settings_editing: None,
             settings_kept: None,
+            wii_pages: Vec::new(),
+            wii_tried: Default::default(),
             vpn_busy: None,
             vpn_files: Scan::Idle,
             search_osk: Osk::new(false, "Search"),
@@ -1553,8 +1624,18 @@ impl Shell {
         }
     }
 
-    /// The rows of the current Settings category (Apps filtered).
+    /// The rows of the current Settings category (Apps filtered), or of the
+    /// page open on top of it.
     pub fn settings_rows(&self, ctx: &ShellContext) -> Vec<settings::Row> {
+        self.settings_rows_in(ctx, &wii::english)
+    }
+
+    /// Like [`Shell::settings_rows`], with the texts of the Wii Remote's
+    /// pages put together in the language of `tr`.
+    pub fn settings_rows_in(&self, ctx: &ShellContext, tr: wii::Tr) -> Vec<settings::Row> {
+        if let Some(page) = self.wii_page() {
+            return wii::rows(page, ctx, tr);
+        }
         let mut rows = settings::rows_for(self.current_category(), ctx, &self.apps_filter);
         if self.current_category() == Category::Network {
             rows.extend(settings::vpn_rows(&ctx.sys.vpns, self.vpn_busy.as_deref()));
@@ -1602,6 +1683,7 @@ impl Shell {
                 | Overlay::EthField { .. }
                 | Overlay::StoreSearch { .. }
                 | Overlay::AppsSearch { .. }
+                | Overlay::Wii(wii::WiiDialog::Name { .. })
                 | Overlay::HiddenPin(_),
             ) => true,
             Some(_) => false,
@@ -1692,6 +1774,7 @@ impl Shell {
                 self.settings_cat = 0;
                 self.settings_row = 0;
                 self.settings_editing = None;
+                self.wii_pages.clear();
             }
             Page::Store => self.store_grid = false,
             Page::Recents => {
@@ -1723,6 +1806,8 @@ impl Shell {
             }
             Overlay::KeyMapper(KeyStep::System { .. }) => SYSTEM_KEY_ACTIONS.len(),
             Overlay::KeyMapper(KeyStep::Apps { .. }) => key_mapper_apps(ctx).len().max(1),
+            Overlay::Wii(dialog) => self.wii_len(dialog, ctx),
+            Overlay::Service { service, view, .. } => self.service_len(service, *view, ctx),
             Overlay::AppUpdateNotes { app, .. } => ctx
                 .sys
                 .updates
@@ -1804,6 +1889,10 @@ impl Shell {
                 .filter(|app| catos_visible(*app, ctx))
                 .map(StoreItem::from_catos_app)
                 .collect(),
+            StoreCat::Services => services::listed(ctx)
+                .into_iter()
+                .map(StoreItem::from_service)
+                .collect(),
             StoreCat::Downloads => self.store_log.iter().map(|e| e.item.clone()).collect(),
             StoreCat::Installed => ctx
                 .sys
@@ -1875,6 +1964,10 @@ impl Shell {
             self.moving = false;
         }
         self.grid_index = self.grid_index.min(n_apps.saturating_sub(1));
+        // Pages belong to the rows they were opened from.
+        if self.page != Page::Settings || !self.settings_rows_focus {
+            self.wii_pages.clear();
+        }
         let rows = self.settings_rows(ctx);
         // Back to the row the focus was on, if the rows moved under it and
         // nothing else moved the focus since.
@@ -1975,8 +2068,11 @@ impl Shell {
                 if matches!(
                     row.id,
                     RowId::App(_) | RowId::BtDevice(_) | RowId::KdeDevice(_)
-                ) {
-                    continue; // apps are already listed; devices are noise
+                ) || (category == Category::Keys && matches!(row.id, RowId::Wii(_)))
+                {
+                    // Apps are already listed; devices are noise, and the
+                    // Wii Remote's pages are found under Bluetooth.
+                    continue;
                 }
                 let hay = format!("{} {}", row.title, category.title()).to_lowercase();
                 if hay.contains(&q) {
@@ -1984,6 +2080,15 @@ impl Shell {
                         category,
                         row: row.id,
                         title: row.title,
+                    });
+                }
+            }
+            for (row, title) in wii::SEARCHABLE {
+                if title.to_lowercase().contains(&q) {
+                    hits.push(SearchHit::Setting {
+                        category: Category::Bluetooth,
+                        row: RowId::Wii(row),
+                        title: title.into(),
                     });
                 }
             }
@@ -1998,6 +2103,11 @@ impl Shell {
             {
                 for it in self.search_media.1.iter().take(6) {
                     hits.push(SearchHit::Media(Box::new(it.clone())));
+                }
+            }
+            for service in services::listed(ctx) {
+                if service.name.to_lowercase().contains(&q) && !services::is_there(service, ctx) {
+                    hits.push(SearchHit::Store(StoreItem::from_service(service)));
                 }
             }
             let installed = |id: &str| ctx.sys.flatpaks.iter().any(|f| f.id == id);
@@ -2285,20 +2395,75 @@ impl Shell {
             | ShellCommand::VolumeUp
             | ShellCommand::VolumeDown
             | ShellCommand::Mute
-            | ShellCommand::VolumeOutputs => {}
+            | ShellCommand::VolumeOutputs
+            | ShellCommand::WiiButton(..)
+            | ShellCommand::WiiHand(_)
+            | ShellCommand::WiiChanged
+            | ShellCommand::WiiLaunch => {}
         }
         vec![]
+    }
+
+    /// Focusing `target` shows something else at once: a tab its page, a
+    /// category, a place or a season what is in it. The pointer also passes
+    /// over these on the way to other things, so it has to stay there first.
+    pub fn turns_page(&self, target: Target) -> bool {
+        match target {
+            Target::Top(i) => {
+                let page = TOP_ITEMS.get(i).and_then(|t| t.page());
+                page.is_some_and(|p| p != self.page)
+            }
+            Target::StoreCat(i) => i != self.store_cat,
+            Target::SettingsCat(i) => i != self.settings_cat,
+            Target::FilesPlace(i) => self.files.as_ref().is_some_and(|f| f.place != i),
+            Target::Fin(row, col) => self
+                .fin
+                .as_ref()
+                .is_some_and(|f| f.is_other_season(row, col)),
+            _ => false,
+        }
     }
 
     /// Pointer hover (`click == false`) or click on a registered target.
     pub fn pointer(&mut self, target: Target, click: bool, ctx: &ShellContext) -> Vec<Effect> {
         self.clamp(ctx);
-        let focused = self.focus_target(target, ctx);
-        if !click || !focused {
+        // Passing over the categories does not close an open page.
+        if !click && matches!(target, Target::SettingsCat(_)) && !self.wii_pages.is_empty() {
             return vec![];
+        }
+        if !self.focus_target(target, ctx) {
+            return vec![];
+        }
+        if !click {
+            // What a place or a season holds (a click's OK asks for it).
+            let files = std::mem::take(&mut self.files_pending);
+            let episodes = self.fin.as_mut().map(|f| f.load_focused());
+            return files
+                .into_iter()
+                .map(Effect::Files)
+                .chain(episodes.into_iter().flatten().map(Effect::Fin))
+                .collect();
         }
         if target == Target::Outside {
             self.handle(Action::Back, ctx)
+        } else if let Target::SettingsLevel(i, percent) = target {
+            self.settings_editing = None;
+            match self.settings_rows(ctx).get(i) {
+                Some(row) if can_be_set(row) => self.set_row(row.id, percent, ctx),
+                _ => vec![],
+            }
+        } else if let Target::SettingsColour(i, colour) = target {
+            self.settings_editing = None;
+            self.accent_pick = None;
+            let row = self.settings_rows(ctx).get(i).map(|r| r.id);
+            match prefs::ACCENTS.get(colour) {
+                Some((name, _)) if row == Some(RowId::Accent) && *name != ctx.prefs.accent => {
+                    vec![Effect::SetAccent(name.to_string())]
+                }
+                _ => vec![],
+            }
+        } else if let Target::QuickLevel(_, percent) = target {
+            self.set_row(RowId::Volume, percent, ctx)
         } else if let Target::SettingsRow(i) = target
             && let Some(row) = self.settings_rows(ctx).get(i)
             && row.kind == RowKind::Choice
@@ -2361,7 +2526,8 @@ impl Shell {
                 self.home_now_playing = false;
                 true
             }
-            Target::Outside => overlay_open,
+            // Also the way back out of an open page of Settings.
+            Target::Outside => overlay_open || !self.wii_pages.is_empty(),
             Target::Item(i) => {
                 let Some(top) = self.overlays.last() else {
                     return false;
@@ -2383,13 +2549,24 @@ impl Shell {
                     None => false,
                 }
             }
+            Target::QuickLevel(i, _) => {
+                let volume = self.quick_offset() + QUICK_ITEMS.len();
+                match self.overlays.last_mut() {
+                    Some(Overlay::Quick { index }) if i == volume && ctx.sys.volume.is_some() => {
+                        *index = i;
+                        true
+                    }
+                    _ => false,
+                }
+            }
             Target::OverlayKey(r, c) => match self.overlays.last_mut() {
                 Some(
                     Overlay::WifiPassword { osk, .. }
                     | Overlay::EthField { osk, .. }
                     | Overlay::DebugPassword { osk, .. }
                     | Overlay::StoreSearch { osk }
-                    | Overlay::AppsSearch { osk },
+                    | Overlay::AppsSearch { osk }
+                    | Overlay::Wii(wii::WiiDialog::Name { osk, .. }),
                 ) => {
                     osk.set_focus(r, c);
                     true
@@ -2399,7 +2576,7 @@ impl Shell {
             _ if overlay_open => false,
             Target::Top(i) if i < TOP_ITEMS.len() && self.page != Page::Settings => {
                 // A tab shows its page as soon as the pointer rests on it
-                // the Control Center pill waits for the click.
+                // (`turns_page`); the Control Center pill waits for the click.
                 if let Some(p) = TOP_ITEMS[i].page()
                     && p != self.page
                 {
@@ -2475,7 +2652,7 @@ impl Shell {
                 self.settings_editing = None;
                 true
             }
-            Target::SettingsRow(i)
+            Target::SettingsRow(i) | Target::SettingsLevel(i, _) | Target::SettingsColour(i, _)
                 if self.page == Page::Settings
                     && self
                         .settings_rows(ctx)
@@ -2759,6 +2936,10 @@ impl Shell {
     /// The full-screen Store page for `item`; its details load in the
     /// background ([`Effect::StoreDetails`]).
     fn open_store_app(&mut self, item: StoreItem) -> Vec<Effect> {
+        if let Some(service) = crate::providers::by_item_id(&item.id) {
+            self.open_service(service, services::ServiceView::Page);
+            return vec![];
+        }
         let native = CatosApp::from_storefront_id(&item.id).is_some();
         let id = item.id.clone();
         self.overlays.push(Overlay::StoreApp { item, index: 0 });
@@ -2928,14 +3109,12 @@ impl Shell {
                     Some(SearchHit::App(i)) => return self.activate_app(*i, ctx),
                     Some(SearchHit::Setting { category, row, .. }) => {
                         let (category, row) = (*category, *row);
-                        self.open_page(Page::Settings);
-                        self.settings_cat = Category::ALL
-                            .iter()
-                            .position(|c| *c == category)
-                            .unwrap_or(0);
-                        let rows = settings::rows(category, ctx);
-                        self.settings_row = rows.iter().position(|r| r.id == row).unwrap_or(0);
-                        self.settings_rows_focus = true;
+                        self.show_setting(category, row, ctx);
+                        if let RowId::Wii(id) = row
+                            && id != wii::WiiRow::Open
+                        {
+                            self.open_wii_at(id, ctx);
+                        }
                     }
                     Some(SearchHit::Store(item)) => {
                         return self.open_store_app(item.clone());
@@ -2954,6 +3133,18 @@ impl Shell {
             },
         }
         vec![]
+    }
+
+    /// Settings, with the focus on `row` of `category`.
+    fn show_setting(&mut self, category: Category, row: RowId, ctx: &ShellContext) {
+        self.open_page(Page::Settings);
+        self.settings_cat = Category::ALL
+            .iter()
+            .position(|c| *c == category)
+            .unwrap_or(0);
+        let rows = settings::rows(category, ctx);
+        self.settings_row = rows.iter().position(|r| r.id == row).unwrap_or(0);
+        self.settings_rows_focus = true;
     }
 
     /// Left/Right on an adjustable row. `None` → the row is not adjustable.
@@ -3022,7 +3213,33 @@ impl Shell {
                     nintendo: !ctx.prefs.nintendo_for(name),
                 }]
             }),
+            RowId::Wii(id) => Some(self.adjust_wii(id, delta, ctx)),
             _ => None,
+        }
+    }
+
+    /// A click on a slider: bring the row to this place (0 to 100).
+    fn set_row(&self, id: RowId, percent: u8, ctx: &ShellContext) -> Vec<Effect> {
+        let percent = percent.min(100);
+        match id {
+            RowId::Volume => match ctx.sys.volume {
+                // Whoever sets it wants to hear something.
+                Some(v) if v.percent != percent || (v.muted && percent > 0) => {
+                    vec![Effect::SetVolume(percent)]
+                }
+                _ => vec![],
+            },
+            RowId::PictureFit => {
+                let most = u32::from(display::MAX_SAFE_AREA_PCT);
+                let new = ((u32::from(percent) * most + 50) / 100) as u8;
+                if new == ctx.display.safe_area_pct {
+                    vec![]
+                } else {
+                    vec![Effect::SetSafeArea(new)]
+                }
+            }
+            RowId::Wii(id) => wii::set_level(id, percent, ctx),
+            _ => vec![],
         }
     }
 
@@ -3105,7 +3322,9 @@ impl Shell {
         self.accent_pick = None;
         match action {
             Action::Left | Action::Back => {
-                self.settings_rows_focus = false;
+                if !self.close_wii() {
+                    self.settings_rows_focus = false;
+                }
                 vec![]
             }
             // Headings are passed over.
@@ -3229,6 +3448,7 @@ impl Shell {
                 self.bt_scan = Scan::Busy;
                 vec![Effect::BtScan]
             }
+            RowId::Wii(id) => self.activate_wii(id, ctx),
             RowId::VideoOutput => {
                 let index = ctx
                     .video_outputs()
@@ -3397,6 +3617,12 @@ impl Shell {
         ) {
             return self.handle_hidden(action, ctx);
         }
+        if matches!(self.overlay(), Some(Overlay::Wii(_))) {
+            return self.handle_wii(action, ctx);
+        }
+        if matches!(self.overlay(), Some(Overlay::Service { .. })) {
+            return self.handle_service(action, ctx);
+        }
         let len = match self.overlays.last() {
             Some(o) => self.overlay_len(o, ctx),
             None => return vec![],
@@ -3444,7 +3670,9 @@ impl Shell {
         match top {
             Overlay::HiddenPin(_)
             | Overlay::HiddenApps { .. }
-            | Overlay::HiddenAppOptions { .. } => vec![],
+            | Overlay::HiddenAppOptions { .. }
+            | Overlay::Service { .. }
+            | Overlay::Wii(_) => vec![],
             Overlay::Quick { index } => {
                 let off = if self.quick_over_app {
                     app_items.len()
@@ -3542,7 +3770,14 @@ impl Shell {
                     AppOption::Resume => vec![Effect::Resume(app)],
                     AppOption::Restart => vec![Effect::Restart(app)],
                     AppOption::Close => vec![Effect::Close(app)],
-                    AppOption::Uninstall => vec![Effect::Uninstall(app)],
+                    AppOption::Uninstall => {
+                        // A website takes its sign-in with it: asked first.
+                        if let Some(service) = Self::website_service(app, ctx) {
+                            self.open_service(service, services::ServiceView::Remove);
+                            return vec![];
+                        }
+                        vec![Effect::Uninstall(app)]
+                    }
                     AppOption::Hide => {
                         if let Some(app) = ctx.apps.get(app) {
                             self.request_hidden_apps(
@@ -3651,6 +3886,11 @@ impl Shell {
                             return vec![];
                         };
                         let mac = d.address.clone();
+                        if crate::wiimote::device::is_remote_name(&d.name)
+                            && !bt_connected(sys, &mac)
+                        {
+                            return self.connect_wii(mac, ctx);
+                        }
                         self.bt_busy = Some(mac.clone());
                         if bt_connected(sys, &mac) {
                             vec![Effect::BtDisconnect(mac)]
@@ -3802,7 +4042,13 @@ impl Shell {
                     }
                     return vec![];
                 }
-                let mac = self.bt_scan.items()[i].address.clone();
+                let found = &self.bt_scan.items()[i];
+                let mac = found.address.clone();
+                if crate::wiimote::device::is_remote_name(&found.name) {
+                    // Its own way of pairing, and its driver to wait for.
+                    self.overlays.pop();
+                    return self.pair_wii(ctx);
+                }
                 self.bt_busy = Some(mac.clone());
                 vec![Effect::BtPair(mac)]
             }

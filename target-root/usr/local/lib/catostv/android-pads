@@ -27,8 +27,10 @@
 #
 # Only real game controllers (udev's joystick class) are passed. Keyboards,
 # remotes and mice are not (Android gets them through Waydroid already; a
-# second path would double every key), and neither is any virtual device,
-# CatosTV's own "CatosTV TV remote" / "CatosTV phone remote" keyboards included.
+# second path would double every key), and neither is any device a program
+# made (uinput), CatosTV's own "CatosTV TV remote" / "CatosTV phone remote"
+# keyboards included. A Wii Remote stays with CatosTV, which reads it
+# (catostv-inputd); the controller CatosTV makes out of it for games is passed.
 set -uo pipefail
 LXC=(-P /var/lib/waydroid/lxc -n waydroid)
 in_android() {
@@ -87,10 +89,16 @@ is_pad() {
   local dev=$1 props name
   props=$(udevadm info -q property "$dev" 2>/dev/null) || return 1
   grep -q '^ID_INPUT_JOYSTICK=1' <<<"$props" || return 1
-  # Never a virtual (uinput) device, whatever it declares.
-  grep -q '^DEVPATH=/devices/virtual/' <<<"$props" && return 1
   name=$(cat "/sys/class/input/${dev##*/}/device/name" 2>/dev/null)
-  [[ "$name" != CatosTV* ]]
+  case "$name" in
+    "CatosTV Wii gamepad") return 0 ;;
+    "Nintendo Wii Remote Pro Controller") ;;
+    CatosTV* | "Nintendo Wii Remote"*) return 1 ;;
+  esac
+  # Never another device a program made, whatever it declares. Only those are
+  # below virtual/input: BlueZ brings Bluetooth controllers in through
+  # /dev/uhid, which puts them below /devices/virtual/misc/uhid.
+  ! grep -q '^DEVPATH=/devices/virtual/input/' <<<"$props"
 }
 
 # Android is behind CatosTV or another app: it gets no controller now.

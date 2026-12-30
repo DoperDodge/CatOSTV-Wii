@@ -213,8 +213,10 @@ pub struct DeviceInfo {
     /// A game controller: the south face button (`BTN_SOUTH`) or generic
     /// joystick buttons (`BTN_TRIGGER`, cheap USB pads).
     pub gamepad: bool,
-    /// One of mouse mode's own devices ([`crate::cursor::is_own_device`]):
-    /// never read, or inputd would read back what it sends.
+    /// Read by nobody here: one of CatosTV's own devices
+    /// ([`crate::cursor::is_own_device`]; inputd would read back what it
+    /// sends), or a part of a Wii Remote, which has its own service
+    /// ([`crate::wiimote`]).
     pub own: bool,
     /// Has a key the Key Mapper can map ([`crate::key_mapper::KEYS`]), e.g.
     /// a remote's media-key device without a Back key.
@@ -280,7 +282,8 @@ pub fn device_info(
             .all(|code| has_key(&keys, code)),
         gamepad: has_key(&keys, crate::gamepad::BTN_SOUTH)
             || has_key(&keys, crate::gamepad::BTN_TRIGGER),
-        own: crate::cursor::is_own_device(name.trim()),
+        own: crate::cursor::is_own_device(name.trim())
+            || crate::wiimote::device::Node::of(name).is_some(),
         mappable: crate::key_mapper::KEYS
             .iter()
             .any(|k| has_key(&keys, k.code)),
@@ -417,9 +420,67 @@ const EVIOCGRAB: std::ffi::c_ulong = 0x4004_4590;
 /// `EVIOCGKEY(96)`: _IOC(_IOC_READ, 'E', 0x18, 96), the keys held now
 /// (KEY_MAX 0x2ff → 96 bytes).
 const EVIOCGKEY_96: std::ffi::c_ulong = 0x8060_4518;
-
+/// `EVIOCSFF`: _IOW('E', 0x80, struct ff_effect).
+const EVIOCSFF: std::ffi::c_ulong = 0x4030_4580;
 unsafe extern "C" {
     fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
+}
+
+/// Hold (`on`) or let go of a device: while held, only this program gets its
+/// events.
+pub fn hold(file: &File, on: bool) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: EVIOCGRAB takes an int argument by value.
+    let r = unsafe { ioctl(file.as_raw_fd(), EVIOCGRAB, on as std::ffi::c_int) };
+    if r < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The keys that are down right now, as a bitmap for [`has_key`].
+pub fn keys_down(file: &File) -> Option<Vec<u64>> {
+    use std::os::fd::AsRawFd;
+    let mut words = [0u64; 12];
+    // SAFETY: EVIOCGKEY(96) writes at most 96 bytes into `words`.
+    let r = unsafe { ioctl(file.as_raw_fd(), EVIOCGKEY_96, words.as_mut_ptr()) };
+    (r > 0).then(|| words.iter().map(|w| u64::from_le(*w)).collect())
+}
+
+/// `struct ff_effect` for a rumble of `ms`: type, id (-1 = a new one),
+/// direction, trigger, replay {length, delay}, then the rumble's magnitudes.
+fn rumble_effect(id: i16, ms: u16) -> [u16; 24] {
+    const FF_RUMBLE: u16 = 0x50;
+    let mut e = [0u16; 24];
+    e[0] = FF_RUMBLE;
+    e[1] = id as u16;
+    e[5] = ms;
+    // Strong and weak motor.
+    e[8] = 0xffff;
+    e[9] = 0xffff;
+    e
+}
+
+/// Rumble for `ms` (the kernel ends it by itself, whatever happens to this
+/// program). `effect` remembers the device's effect: start with -1.
+pub fn rumble(mut file: &File, effect: &mut i16, ms: u16) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    const EV_FF: u16 = 0x15;
+    let mut e = rumble_effect(*effect, ms);
+    // SAFETY: EVIOCSFF reads one struct ff_effect (48 bytes) and writes the
+    // effect's id into it.
+    let r = unsafe { ioctl(file.as_raw_fd(), EVIOCSFF, e.as_mut_ptr()) };
+    if r < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    *effect = e[1] as i16;
+    file.write_all(&encode_event(&RawEvent {
+        ev_type: EV_FF,
+        code: e[1],
+        value: 1,
+        ..RawEvent::default()
+    }))
 }
 
 impl Watcher {
@@ -466,32 +527,22 @@ impl Watcher {
     /// Is any key of this device down right now? Holding a device with a
     /// key down would leave that key stuck for everyone else.
     pub fn keys_held(&self, id: &str) -> bool {
-        use std::os::fd::AsRawFd;
-        let Some((f, _)) = self.files.get(id) else {
-            return false;
-        };
-        let mut bits = [0u8; 96];
-        // SAFETY: EVIOCGKEY(96) writes at most 96 bytes into `bits`.
-        let r = unsafe { ioctl(f.as_raw_fd(), EVIOCGKEY_96, bits.as_mut_ptr()) };
-        r > 0 && bits.iter().any(|b| *b != 0)
+        self.files
+            .get(id)
+            .and_then(|(f, _)| keys_down(f))
+            .is_some_and(|keys| keys.iter().any(|w| *w != 0))
     }
 
     /// Hold (`on`) or let go of a keyboard or remote: while held, only
     /// this program gets its keys. Controllers are never held.
     pub fn grab(&self, id: &str, on: bool) -> std::io::Result<()> {
-        use std::os::fd::AsRawFd;
         let Some((f, pad)) = self.files.get(id) else {
             return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
         };
         if *pad {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
-        // SAFETY: EVIOCGRAB takes an int argument by value.
-        let r = unsafe { ioctl(f.as_raw_fd(), EVIOCGRAB, on as std::ffi::c_int) };
-        if r < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
+        hold(f, on)
     }
 
     /// `/dev/input` + `/sys/class/input`.
@@ -592,18 +643,27 @@ impl Watcher {
     }
 }
 
-/// `(min, max)` of absolute axis `abs` (EVIOCGABS), if the device has it.
-fn abs_range(file: &File, abs: u16) -> Option<(i32, i32)> {
+/// Absolute axis `abs` (EVIOCGABS): value, minimum, maximum, …
+fn abs_info(file: &File, abs: u16) -> Option<[i32; 6]> {
     use std::os::fd::AsRawFd;
-    unsafe extern "C" {
-        fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
-    }
     // _IOR('E', 0x40 + abs, struct input_absinfo), 6 × i32.
     let req: std::ffi::c_ulong = 0x8018_4540 + abs as std::ffi::c_ulong;
     let mut info = [0i32; 6];
     // SAFETY: EVIOCGABS writes exactly one struct input_absinfo (24 bytes).
     let r = unsafe { ioctl(file.as_raw_fd(), req, info.as_mut_ptr()) };
-    (r >= 0 && info[2] > info[1]).then_some((info[1], info[2]))
+    (r >= 0).then_some(info)
+}
+
+/// Where absolute axis `abs` is right now.
+pub fn axis_now(file: &File, abs: u16) -> Option<i32> {
+    abs_info(file, abs).map(|i| i[0])
+}
+
+/// `(min, max)` of absolute axis `abs`, if the device has it.
+fn abs_range(file: &File, abs: u16) -> Option<(i32, i32)> {
+    abs_info(file, abs)
+        .filter(|i| i[2] > i[1])
+        .map(|i| (i[1], i[2]))
 }
 
 /// Controller sticks reported in mouse mode: left X / Y, right X / Y.
@@ -860,6 +920,37 @@ mod tests {
         let cec = device_info("event7", p, "CatosTV remote", "3", REMOTE_KEYS);
         assert!(cec.relay && cec.is_interesting() && !cec.capturable());
         assert!(!power.mappable, "the power key is not mappable");
+    }
+
+    #[test]
+    fn a_wii_remote_is_left_to_its_own_service() {
+        // The core buttons (arrows, 1, 2, A, B, Home, plus, minus).
+        let words = "1 8000000000000 0 0";
+        let of = |name: &str| device_info("event9", PathBuf::from("/x"), name, "3", words);
+        for name in ["Nintendo Wii Remote", "Nintendo Wii Remote Nunchuk"] {
+            let d = of(name);
+            assert!(d.own && !d.is_interesting() && !d.capturable(), "{name}");
+        }
+        for name in [
+            "Nintendo Wii Remote Pro Controller",
+            "Nintendo Wii Remote Balance Board",
+            "Some keyboard",
+        ] {
+            assert!(!of(name).own, "{name}");
+        }
+        for name in [crate::cursor::WII_KEYS_NAME, crate::cursor::WII_PAD_NAME] {
+            assert!(of(name).own, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_rumble_effect_looks_like_the_kernels() {
+        let e = rumble_effect(-1, 250);
+        assert_eq!(std::mem::size_of_val(&e), 48);
+        assert_eq!((e[0], e[1] as i16, e[5]), (0x50, -1, 250));
+        // The magnitudes start at byte 16.
+        assert_eq!((e[8], e[9]), (0xffff, 0xffff));
+        assert!(e[10..].iter().all(|w| *w == 0));
     }
 
     #[test]

@@ -664,6 +664,49 @@ impl<H: Copy> Canvas<H> {
             (pos2(rect.min.x + r, rect.max.y - r), FRAC_PI_2),
             (pos2(rect.min.x + r, rect.min.y + r), 2.0 * FRAC_PI_2),
         ];
+        let steps = 8;
+        let outline = corners.into_iter().flat_map(|(o, a0)| {
+            (0..=steps).map(move |k| {
+                let a = a0 + FRAC_PI_2 * k as f32 / steps as f32;
+                pos2(o.x + r * a.cos(), o.y + r * a.sin())
+            })
+        });
+        self.gradient(rect, outline, color, top, bottom);
+    }
+
+    /// [`Self::polygon`] filled with a top-to-bottom gradient.
+    pub fn polygon_gradient(&self, pts: &[(f32, f32)], color: Rgb, top: u8, bottom: u8) {
+        let pts: Vec<Pos2> = pts.iter().map(|&(x, y)| self.p(x, y)).collect();
+        let rect = Rect::from_points(&pts);
+        self.gradient(rect, pts.into_iter(), color, top, bottom);
+    }
+
+    /// The band between two outlines of as many points, fading from `color`
+    /// on the first to nothing on the second.
+    pub fn band(&self, from: &[(f32, f32)], to: &[(f32, f32)], color: Color32) {
+        let mut mesh = Mesh::default();
+        for (&(ax, ay), &(bx, by)) in from.iter().zip(to) {
+            mesh.colored_vertex(self.p(ax, ay), color);
+            mesh.colored_vertex(self.p(bx, by), Color32::TRANSPARENT);
+        }
+        let n = mesh.vertices.len() as u32;
+        for i in (0..n).step_by(2) {
+            let next = (i + 2) % n;
+            mesh.add_triangle(i, i + 1, next);
+            mesh.add_triangle(i + 1, next + 1, next);
+        }
+        self.painter.add(Shape::mesh(mesh));
+    }
+
+    /// A convex outline within `rect`, as a fan around its middle.
+    fn gradient(
+        &self,
+        rect: Rect,
+        outline: impl Iterator<Item = Pos2>,
+        color: Rgb,
+        top: u8,
+        bottom: u8,
+    ) {
         let col = |y: f32| {
             let t = ((y - rect.min.y) / rect.height().max(1.0)).clamp(0.0, 1.0);
             theme::rgba(
@@ -674,13 +717,8 @@ impl<H: Copy> Canvas<H> {
         let mut mesh = Mesh::default();
         let c = rect.center();
         mesh.colored_vertex(c, col(c.y));
-        let steps = 8;
-        for (o, a0) in corners {
-            for k in 0..=steps {
-                let a = a0 + FRAC_PI_2 * k as f32 / steps as f32;
-                let p = pos2(o.x + r * a.cos(), o.y + r * a.sin());
-                mesh.colored_vertex(p, col(p.y));
-            }
+        for p in outline {
+            mesh.colored_vertex(p, col(p.y));
         }
         let n = mesh.vertices.len() as u32 - 1;
         for i in 1..=n {

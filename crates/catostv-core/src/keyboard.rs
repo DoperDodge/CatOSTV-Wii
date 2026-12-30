@@ -7,10 +7,10 @@
 //! * on the installed system, in `/home/catostv/.config/labwc/environment`
 //!   (Wayland session) and `/etc/vconsole.conf` (text console, rarely seen).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::process::{Cmd, Runner};
-use crate::{Error, Result};
+use crate::{Error, Result, env};
 
 /// `(xkb layout, label, console keymap)`. The first entry is the default.
 /// Console keymap names are from kbd's `/usr/share/kbd/keymaps` (verify a
@@ -99,21 +99,33 @@ pub fn environment_path(home: &Path) -> std::path::PathBuf {
         .join("labwc/environment")
 }
 
-pub fn apply_layout(r: &mut dyn Runner, path: &Path, layout: &str) -> Result<()> {
+/// That file, and the copy the compositor goes by while HDR is on
+/// (`catostv-session`).
+pub fn environment_paths(home: &Path) -> [PathBuf; 2] {
+    let copy = env::runtime_dir().join("catostv-labwc-hdr/environment");
+    [environment_path(home), copy]
+}
+
+/// Use another layout. `paths` are the [`environment_paths`]: the first is made
+/// if it isn't there, the copy never is.
+pub fn apply_layout(r: &mut dyn Runner, paths: &[PathBuf], layout: &str) -> Result<()> {
     if !is_valid(layout) {
         return Err(Error::msg("Unknown keyboard layout"));
     }
-    let old = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.into()),
-    };
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    for (i, path) in paths.iter().enumerate() {
+        let old = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && i == 0 => String::new(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let temp = path.with_extension("tmp");
+        std::fs::write(&temp, set_layout_in_environment(&old, layout))?;
+        std::fs::rename(temp, path)?;
     }
-    let temp = path.with_extension("tmp");
-    std::fs::write(&temp, set_layout_in_environment(&old, layout))?;
-    std::fs::rename(temp, path)?;
     r.run_ok(&Cmd::new("labwc").arg("--reconfigure"))?;
     Ok(())
 }
@@ -126,6 +138,8 @@ pub fn vconsole_conf(layout: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::fake::FakeRunner;
+    use crate::testutil::TempDir;
 
     #[test]
     fn layouts_are_unique_and_safe() {
@@ -144,6 +158,32 @@ mod tests {
         assert_eq!(LAYOUTS[0].0, DEFAULT);
         assert!(is_valid("de"));
         assert!(!is_valid("de; rm -rf /"));
+    }
+
+    #[test]
+    fn a_new_layout_is_used_with_hdr_too() {
+        let dir = TempDir::new("layout-hdr");
+        let files = [
+            dir.path().join("labwc/environment"),
+            dir.path().join("hdr/environment"),
+        ];
+        let text = |i: usize| std::fs::read_to_string(&files[i]).unwrap();
+        let mut r = FakeRunner::new();
+        apply_layout(&mut r, &files, "de").unwrap();
+        assert_eq!(text(0), "XKB_DEFAULT_LAYOUT=de\n");
+        assert!(!files[1].exists(), "no HDR, no copy");
+        // The compositor goes by its copy while HDR is on.
+        dir.write(
+            "hdr/environment",
+            "XKB_DEFAULT_LAYOUT=de\nXCURSOR_SIZE=32\n",
+        );
+        apply_layout(&mut r, &files, "fr").unwrap();
+        assert_eq!(text(0), "XKB_DEFAULT_LAYOUT=fr\n");
+        assert_eq!(text(1), "XKB_DEFAULT_LAYOUT=fr\nXCURSOR_SIZE=32\n");
+        let seen: Vec<String> = r.seen.iter().map(Cmd::display).collect();
+        assert_eq!(seen, ["labwc --reconfigure"; 2]);
+        assert!(apply_layout(&mut r, &files, "de; true").is_err());
+        assert_eq!(text(1), "XKB_DEFAULT_LAYOUT=fr\nXCURSOR_SIZE=32\n");
     }
 
     #[test]

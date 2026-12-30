@@ -30,6 +30,8 @@ pub fn icon_names(app: &AppEntry) -> Vec<String> {
         }
     };
     match &app.source {
+        // A letter instead of the logo somebody drew after the service's.
+        AppSource::Website { .. } => return v,
         AppSource::Flatpak { app_id } => {
             push(app_id);
             push(&app_id.to_lowercase());
@@ -163,6 +165,11 @@ mod tests {
         ));
         assert_eq!(a[0], "com.aurora.store");
         assert!(!a.contains(&"store".to_string()));
+        // Papirus has pictures after some services' logos: not used.
+        let web = AppSource::Website {
+            service: "netflix".into(),
+        };
+        assert!(icon_names(&entry("firefox --kiosk", web)).is_empty());
     }
 
     #[test]

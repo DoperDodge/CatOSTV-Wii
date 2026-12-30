@@ -742,6 +742,12 @@ pub fn level<H: Copy>(
     }
 }
 
+/// Where the track of a slider row lies in a row at `x` that is `w` wide: its
+/// left end and its length.
+pub fn slider_track(x: f32, w: f32) -> (f32, f32) {
+    (x + w - 218.0, 130.0)
+}
+
 /// A row in a vertical list (settings rows, Wi-Fi networks, disks...).
 pub struct ListRow<'a> {
     pub title: &'a str,
@@ -767,6 +773,23 @@ impl<'a> ListRow<'a> {
 
 /// Corner radius of list rows (and of their focus).
 pub const ROW_RADIUS: f32 = 20.0;
+
+/// Text size of a row's value.
+fn value_size() -> f32 {
+    if theme::flat() { 16.0 } else { 15.0 }
+}
+
+/// The spinner of a list row that is busy: left of its switch or its value.
+pub fn row_spinner<H: Copy>(c: &Canvas<H>, rect: Rect, row: &ListRow, now: f64) {
+    let (x, y) = c.to_design(rect.min);
+    let (w, h) = c.dsize(rect);
+    let taken = match row.kind {
+        Some(RowKind::Toggle(_)) => 44.0,
+        _ => 24.0 + c.text_width(row.value, value_size(), Weight::Medium),
+    };
+    let x = x + w - 18.0 - taken - 22.0;
+    spinner(c, x, y + h / 2.0, 9.0, now);
+}
 
 pub fn list_row<H: Copy>(c: &Canvas<H>, rect: Rect, row: &ListRow, t: f32) {
     list_row_focus(c, rect, row, t, true);
@@ -829,7 +852,7 @@ fn list_row_focus<H: Copy>(c: &Canvas<H>, rect: Rect, row: &ListRow, t: f32, own
     }
     let label_size = if theme::flat() { 18.0 } else { 16.5 };
     let subtitle_size = if theme::flat() { 14.0 } else { 13.0 };
-    let value_size = if theme::flat() { 16.0 } else { 15.0 };
+    let value_size = value_size();
     let value_w = if row.value.is_empty() {
         0.0
     } else {
@@ -890,12 +913,13 @@ fn list_row_focus<H: Copy>(c: &Canvas<H>, rect: Rect, row: &ListRow, t: f32, own
         Some(RowKind::Toggle(on)) => toggle(c, row.title, rx - 44.0, cy - 13.0, on),
         Some(RowKind::Slider(v)) => {
             value_text(c, rx, theme::text2());
+            let (left, length) = slider_track(x, w);
             level(
                 c,
                 row.title,
-                rx - 200.0,
+                left,
                 cy - 3.0,
-                130.0,
+                length,
                 v as f32 / 100.0,
                 theme::accent(),
             );

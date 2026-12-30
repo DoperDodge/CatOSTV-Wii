@@ -24,11 +24,16 @@
 //! |                 | (Flathub store), `android` (Waydroid, USB APKs)      |
 //! | System adapters | `net`, `bluetooth`, `audio`, `power`, `compositor`,  |
 //! |                 | `sysinfo` (free storage)                             |
+//! | Compositor      | `wayland` (wire client), `toplevel` (windows),       |
+//! |                 | `wlpointer` (moves the pointer), `idle` (input after |
+//! |                 | a quiet while)                                       |
 //! | Devices         | `display` (wlr-randr), `cec` (HDMI-CEC → keys)       |
 //! | IPC             | `ipc` (compositor shortcuts → shell)                 |
 //! | LAN daemons     | `http`, `ssdp`, `signal` (castd / remoted plumbing)  |
 //! | Casting         | `dlna` (MediaRenderer), `mpv` (player), `dial` (YouTube) |
 //! | Phone remote    | `remote` (web remote), `kdeconnect` (KDE Connect)    |
+//! | Wii Remote      | `wiimote` (buttons, pointer, profiles, engine)       |
+//! | Streaming       | `providers` (services, test records, websites)       |
 
 pub mod env;
 pub mod error;
@@ -58,6 +63,7 @@ pub mod install;
 
 pub mod apps;
 pub mod lifecycle;
+pub mod providers;
 
 pub mod android;
 pub mod catos_apps;
@@ -80,6 +86,7 @@ pub mod brightness;
 pub mod cec;
 pub mod compositor;
 pub mod display;
+pub mod idle;
 pub mod net;
 pub mod power;
 pub mod toplevel;
@@ -87,7 +94,10 @@ pub mod uinput;
 pub mod updates;
 pub mod upnext;
 pub mod usage;
+pub mod wayland;
+pub mod wiimote;
 pub mod wlfilter;
+pub mod wlpointer;
 
 pub mod ipc;
 
@@ -256,6 +266,16 @@ mod repo_consistency {
             .is_file()
         );
         assert!(repo_file("scripts/build-iso.sh").contains("scripts/configure-live-initramfs.py"));
+    }
+
+    #[test]
+    fn a_release_says_which_edition_it_is() {
+        // A fork's TVs ask the original's server too, until it has its own.
+        // Without this line the next release there would replace the fork.
+        let conf = repo_file("target-root/etc/catostv/updates.conf");
+        assert_eq!(crate::updates::parse_edition(&conf), "wii");
+        assert!(crate::updates::parse_config(&conf).is_some());
+        assert!(repo_file("scripts/make-update.sh").contains("\"edition\": edition"));
     }
 
     #[test]

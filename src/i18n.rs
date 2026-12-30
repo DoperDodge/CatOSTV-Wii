@@ -12,7 +12,48 @@ pub use rust_i18n::t;
 /// no catalogue entry falls back to the key itself, so untranslated
 /// text renders as it always did). Owned return suits display sites.
 pub fn tr(text: &str) -> String {
+    #[cfg(test)]
+    if let Some(text) = trial::tr(text) {
+        return text;
+    }
     t!(text).to_string()
+}
+
+/// A language for one test (the real one is shared by all threads), and
+/// what it has no words for.
+#[cfg(test)]
+pub mod trial {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+
+    struct Trial {
+        locale: &'static str,
+        missing: BTreeSet<String>,
+    }
+
+    thread_local! {
+        static TRIAL: RefCell<Option<Trial>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn tr(text: &str) -> Option<String> {
+        TRIAL.with_borrow_mut(|trial| {
+            let t = trial.as_mut()?;
+            if t.locale != "en" && crate::_rust_i18n_try_translate(t.locale, text).is_none() {
+                t.missing.insert(text.to_owned());
+            }
+            Some(rust_i18n::t!(text, locale = t.locale).to_string())
+        })
+    }
+
+    /// Returns the texts that are not in the catalogue of `locale`.
+    pub fn speak(locale: &'static str, f: impl FnOnce()) -> BTreeSet<String> {
+        TRIAL.set(Some(Trial {
+            locale,
+            missing: BTreeSet::new(),
+        }));
+        f();
+        TRIAL.take().map(|t| t.missing).unwrap_or_default()
+    }
 }
 
 /// Apply the interface preference. Auto follows the system's message locale.

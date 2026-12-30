@@ -17,6 +17,9 @@
 //! account); installing is the root unit [`INSTALL_UNIT`], which downloads
 //! and verifies everything again itself and never uses files the interface
 //! fetched.
+//!
+//! A fork's manifests also say `"edition"`, the name in its [`CONFIG`]: a
+//! release of another edition is never installed over it.
 
 use crate::mpv::{Json, parse_json};
 use crate::process::{Cmd, Runner};
@@ -36,6 +39,8 @@ pub const STATE: &str = "/run/catostv/update-state";
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Manifest {
     pub version: String,
+    /// Which CatosTV this is a release of; the original names none.
+    pub edition: String,
     /// "YYYY/MM/DD" on archive.archlinux.org.
     pub archive_date: String,
     pub notes: Vec<String>,
@@ -52,6 +57,9 @@ pub enum Check {
     /// (for "What's new in this version").
     UpToDate(Manifest),
     Available(Manifest),
+    /// Newer, but of another edition: it would replace this one and take
+    /// what it adds away.
+    Other(Manifest),
 }
 
 /// The install unit's progress.
@@ -78,20 +86,24 @@ pub fn read_state() -> Option<InstallState> {
     parse_state(&std::fs::read_to_string(STATE).ok()?)
 }
 
-/// The manifest address from the config text.
-pub fn parse_config(text: &str) -> Option<String> {
+fn config_value(text: &str, key: &str) -> Option<String> {
     text.lines()
         .map(str::trim)
         .filter(|l| !l.starts_with('#'))
         .find_map(|l| {
             let (k, v) = l.split_once('=')?;
-            (k.trim() == "url").then(|| v.trim().to_string())
+            (k.trim() == key).then(|| v.trim().to_string())
         })
-        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
 }
 
-pub fn configured_url() -> Option<String> {
-    parse_config(&std::fs::read_to_string(CONFIG).ok()?)
+/// The manifest address from the config text.
+pub fn parse_config(text: &str) -> Option<String> {
+    config_value(text, "url").filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+}
+
+/// Which CatosTV this TV runs, from the config text; empty for the original.
+pub fn parse_edition(text: &str) -> String {
+    config_value(text, "edition").unwrap_or_default()
 }
 
 fn is_archive_date(s: &str) -> bool {
@@ -118,6 +130,7 @@ pub fn parse_manifest(text: &str) -> Option<Manifest> {
     let pkg = j.get("package")?;
     let m = Manifest {
         version: s(j.get("version"))?,
+        edition: s(j.get("edition")).unwrap_or_default(),
         archive_date: s(j.get("archive_date"))?,
         notes: j
             .get("notes")
@@ -162,6 +175,17 @@ pub fn newer(candidate: &str, current: &str) -> bool {
         }
     }
     !a_pre && b_pre
+}
+
+/// What a release is to a TV that runs this version of `edition`.
+fn compare(m: Manifest, edition: &str) -> Check {
+    if !newer(&m.version, crate::env::version()) {
+        Check::UpToDate(m)
+    } else if m.edition == edition {
+        Check::Available(m)
+    } else {
+        Check::Other(m)
+    }
 }
 
 /// pacman's mirror list for one day of the Arch Linux Archive.
@@ -223,7 +247,8 @@ pub fn fetch_verified(
 /// Fetch the manifest and its signature, verify, compare with the running
 /// version. Runs `curl` and `gpgv`; call from a worker thread.
 pub fn check(r: &mut dyn Runner) -> Result<Check, String> {
-    let Some(url) = configured_url() else {
+    let conf = std::fs::read_to_string(CONFIG).unwrap_or_default();
+    let Some(url) = parse_config(&conf) else {
         return Ok(Check::NotSetUp);
     };
     if !Path::new(KEYRING).exists() {
@@ -231,16 +256,22 @@ pub fn check(r: &mut dyn Runner) -> Result<Check, String> {
     }
     let dir = crate::env::runtime_dir().join("catostv-update-check");
     let m = fetch_verified(r, &url, KEYRING, &dir)?;
-    Ok(if newer(&m.version, crate::env::version()) {
-        Check::Available(m)
+    Ok(compare(m, &parse_edition(&conf)))
+}
+
+/// For the installer, which goes by a release of its own edition only: the
+/// day of another one's packages isn't what this edition was tested with.
+fn of_edition(m: Manifest, edition: &str) -> Result<Manifest, String> {
+    if m.edition == edition {
+        Ok(m)
     } else {
-        Check::UpToDate(m)
-    })
+        Err("no release of this edition".into())
+    }
 }
 
 /// The day of the Arch Linux Archive a live ISO was built from (written by
 /// scripts/build-iso.sh): the installer's pin when the update server
-/// cannot be reached.
+/// cannot be reached or has no release of this edition.
 pub const LIVE_ARCHIVE_DATE: &str = "/usr/share/catostv/archive-date";
 
 /// What [`prepare_live`] did, for the install log.
@@ -249,7 +280,8 @@ pub enum Prepared {
     /// Pinned to the newest release's day; `Some(version)` if that release
     /// is newer than the ISO and its files replaced the ISO's.
     Release(String, Option<String>),
-    /// Server unreachable or unverifiable: pinned to the ISO's own day.
+    /// Server unreachable or unverifiable, or no release of this edition:
+    /// pinned to the ISO's own day.
     IsoDate(String, String),
     /// Nothing to pin to: the fastest current mirrors (reflector).
     Mirrors(String),
@@ -277,7 +309,8 @@ fn archive_day_exists(r: &mut dyn Runner, date: &str) -> bool {
 ///    against the signed SHA-256) and put its binaries and files where the
 ///    installer copies them from.
 ///
-/// Without a verified answer: the ISO's own day, else the fastest mirrors.
+/// Without a verified answer, or with a release of another edition: the ISO's
+/// own day, else the fastest mirrors.
 pub fn prepare_live(r: &mut dyn Runner) -> Prepared {
     use crate::install::{LIVE_BIN_DIR, OVERLAY_DIR, reflector_cmd};
     let ok = |o: &crate::Result<crate::process::Output>| o.as_ref().is_ok_and(|o| o.success());
@@ -287,7 +320,8 @@ pub fn prepare_live(r: &mut dyn Runner) -> Prepared {
     let keyring = format!("{OVERLAY_DIR}{KEYRING}");
     let dir = Path::new("/tmp/catostv-release");
     let release = match parse_config(&conf) {
-        Some(url) if Path::new(&keyring).exists() => fetch_verified(r, &url, &keyring, dir),
+        Some(url) if Path::new(&keyring).exists() => fetch_verified(r, &url, &keyring, dir)
+            .and_then(|m| of_edition(m, &parse_edition(&conf))),
         _ => Err("updates aren't set up in this ISO".into()),
     };
     let why = match release {
@@ -413,6 +447,114 @@ mod tests {
             archive_mirrorlist("2026/10/15")
                 .contains("Server = https://archive.archlinux.org/repos/2026/10/15/$repo/os/$arch")
         );
+    }
+
+    #[test]
+    fn a_release_of_another_edition_is_never_an_update() {
+        assert_eq!(
+            parse_edition("# which\nedition = wii\nurl = https://x"),
+            "wii"
+        );
+        assert_eq!(parse_edition("url = https://x/m.json\n#edition = no"), "");
+        let named = GOOD.replacen('{', r#"{"edition": "wii", "#, 1);
+        assert_eq!(parse_manifest(&named).unwrap().edition, "wii");
+        // The original CatosTV's releases name none.
+        assert_eq!(parse_manifest(GOOD).unwrap().edition, "");
+
+        let what = |version: &str, edition: &str, ours: &str| {
+            let release = Manifest {
+                version: version.into(),
+                edition: edition.into(),
+                ..parse_manifest(GOOD).unwrap()
+            };
+            match compare(release, ours) {
+                Check::Available(_) => "update",
+                Check::Other(_) => "another edition",
+                _ => "nothing new",
+            }
+        };
+        assert_eq!(what("999", "", ""), "update");
+        assert_eq!(what("999", "wii", "wii"), "update");
+        assert_eq!(what("999", "", "wii"), "another edition");
+        assert_eq!(what("999", "wii", ""), "another edition");
+        for edition in ["", "wii"] {
+            assert_eq!(what(crate::env::version(), edition, "wii"), "nothing new");
+            // The installer goes by a release of its own edition only: another
+            // one's day of the archive isn't what this one was tested with.
+            let m = Manifest {
+                edition: edition.into(),
+                ..Manifest::default()
+            };
+            assert_eq!(of_edition(m, "wii").is_ok(), edition == "wii");
+        }
+        assert_eq!(
+            shown_notes(&compare(
+                Manifest {
+                    version: "999".into(),
+                    ..parse_manifest(GOOD).unwrap()
+                },
+                "wii"
+            )),
+            None,
+            "not news about this one"
+        );
+    }
+
+    /// The root script that installs updates, with everything it would touch
+    /// replaced: what it says about a release for a TV with this
+    /// `updates.conf`.
+    fn updater_says(conf: &str, manifest: &str) -> String {
+        const DRIVER: &str = r#"
+import importlib.machinery, importlib.util, sys, types
+script, folder, manifest = sys.argv[1:]
+loader = importlib.machinery.SourceFileLoader("update", script)
+u = importlib.util.module_from_spec(importlib.util.spec_from_loader("update", loader))
+loader.exec_module(u)
+u.CONFIG, u.KEYRING, u.STATE, u.WORK = (f"{folder}/{n}" for n in ("conf", "conf", "state", "work"))
+def fetch(url, path, limit):
+    if path.endswith(".zst"):
+        sys.exit("downloads the release")
+    open(path, "w").write(manifest)
+u.fetch = fetch
+answer = types.SimpleNamespace(returncode=0, stdout="catostv 0.1\n")
+u.subprocess = types.SimpleNamespace(run=lambda *a, **k: answer)
+u.main()
+"#;
+        let dir = crate::testutil::TempDir::new("updater");
+        std::fs::write(dir.path().join("conf"), conf).unwrap();
+        let script = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target-root/usr/local/lib/catostv/update"
+        );
+        let out = std::process::Command::new("python3")
+            .args(["-I", "-B", "-c", DRIVER, script])
+            .arg(dir.path())
+            .arg(manifest)
+            .output()
+            .expect("python3");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    #[test]
+    fn the_updater_keeps_to_this_edition_too() {
+        let theirs = "url = https://u.example/m.json\n";
+        let ours = "url = https://u.example/m.json\nedition = wii\n";
+        let named = GOOD.replacen('{', r#"{"edition": "wii", "#, 1);
+        let installs = |conf, manifest: &str| {
+            let said = updater_says(conf, manifest);
+            assert_ne!(
+                said.contains("downloads the release"),
+                said.contains("failed: This release is for another edition of CatosTV"),
+                "{said}"
+            );
+            said.contains("downloads the release")
+        };
+        assert!(installs(theirs, GOOD) && installs(ours, &named));
+        assert!(!installs(ours, GOOD) && !installs(theirs, &named));
     }
 
     #[test]

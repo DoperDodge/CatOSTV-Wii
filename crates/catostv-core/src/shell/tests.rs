@@ -6,6 +6,9 @@ use crate::display::DisplayPrefs;
 use crate::prefs::UiPrefs;
 use crate::settings::{AppView, SystemSnapshot};
 
+mod services_flow;
+mod wii_flow;
+
 struct Fixture {
     apps: Vec<AppView>,
     sys: SystemSnapshot,
@@ -1424,6 +1427,104 @@ fn pointer_hover_focuses_and_click_activates() {
     assert_eq!(s.search_osk.text(), "q");
 }
 
+/// The pointer passes over tabs and categories on the way to other things.
+#[test]
+fn what_turns_the_page_is_known_beforehand() {
+    let f = Fixture::new();
+    let mut s = Shell::new();
+    // Home is open. The Control Center only opens with a click.
+    let tabs: Vec<bool> = (0..TOP_ITEMS.len())
+        .map(|i| s.turns_page(Target::Top(i)))
+        .collect();
+    assert_eq!(tabs, [false, true, true, true, true, false]);
+    assert!(!s.turns_page(Target::Top(99)));
+    assert!(!s.turns_page(Target::Rail(1)));
+
+    s.pointer(Target::Top(3), true, &f.ctx());
+    assert_eq!(s.page, Page::Store);
+    assert!(!s.turns_page(Target::StoreCat(0)));
+    assert!(s.turns_page(Target::StoreCat(2)));
+    s.pointer(Target::StoreCat(2), false, &f.ctx());
+    assert!(!s.turns_page(Target::StoreCat(2)));
+    assert!(!s.turns_page(Target::StoreItem(1)));
+
+    open_settings(&mut s, &f, Category::Display);
+    assert!(!s.turns_page(Target::SettingsCat(cat_index(Category::Display))));
+    assert!(s.turns_page(Target::SettingsCat(cat_index(Category::Sound))));
+    assert!(!s.turns_page(Target::SettingsRow(1)));
+}
+
+fn place(name: &str) -> crate::files::Entry {
+    crate::files::Entry {
+        name: name.into(),
+        path: format!("/{name}"),
+        kind: crate::files::Kind::Folder,
+        size: 0,
+    }
+}
+
+#[test]
+fn a_place_under_the_pointer_shows_its_files() {
+    let f = Fixture::new();
+    let mut s = Shell::new();
+    let (files, _) = crate::files::Files::open(vec![place("Home"), place("USB")]);
+    s.files = Some(files);
+    assert!(!s.turns_page(Target::FilesPlace(0)));
+    assert!(s.turns_page(Target::FilesPlace(1)));
+    let list = Effect::Files(crate::files::FilesEffect::List("/USB".into()));
+    assert_eq!(
+        s.pointer(Target::FilesPlace(1), false, &f.ctx()),
+        vec![list.clone()],
+        "asked for at once, not with the next key"
+    );
+    assert!(s.pointer(Target::FilesPlace(1), false, &f.ctx()).is_empty());
+    // A click on another one asks once as well.
+    s.pointer(Target::FilesPlace(0), false, &f.ctx());
+    let clicked = s.pointer(Target::FilesPlace(1), true, &f.ctx());
+    assert_eq!(clicked.iter().filter(|e| **e == list).count(), 1);
+}
+
+#[test]
+fn a_season_under_the_pointer_shows_its_episodes() {
+    use crate::fin::{Fin, FinEffect};
+    let item = |id: &str, kind: &str| crate::jellyfin::Item {
+        id: id.into(),
+        kind_raw: kind.into(),
+        name: id.into(),
+        ..Default::default()
+    };
+    let f = Fixture::new();
+    let mut s = Shell::new();
+    let (mut fin, _) = Fin::open(&crate::jellyfin::Accounts::default());
+    fin.open_series(item("show", "Series"));
+    fin.on_seasons(
+        "show",
+        Result::Ok(vec![item("s1", "Season"), item("s2", "Season")]),
+    );
+    let episodes = vec![item("e1", "Episode"), item("e2", "Episode")];
+    fin.on_episodes("s1", Result::Ok(episodes));
+    s.fin = Some(fin);
+    let load = |id: &str| {
+        vec![Effect::Fin(FinEffect::LoadEpisodes {
+            series: "show".into(),
+            season: id.into(),
+        })]
+    };
+    assert!(!s.turns_page(Target::Fin(0, 0)));
+    assert!(!s.turns_page(Target::Fin(1, 1)), "an episode");
+    assert!(s.turns_page(Target::Fin(0, 1)));
+    assert_eq!(s.pointer(Target::Fin(0, 1), false, &f.ctx()), load("s2"));
+    // Once, and a click on another season asks once as well.
+    assert!(s.pointer(Target::Fin(0, 1), false, &f.ctx()).is_empty());
+    assert_eq!(s.pointer(Target::Fin(0, 0), true, &f.ctx()), load("s1"));
+    // Back on the season that is shown: its episodes stay.
+    if let Some(fin) = s.fin.as_mut() {
+        fin.on_episodes("s1", Result::Ok(vec![item("e1", "Episode")]));
+    }
+    assert!(s.pointer(Target::Fin(1, 0), false, &f.ctx()).is_empty());
+    assert!(s.pointer(Target::Fin(0, 0), false, &f.ctx()).is_empty());
+}
+
 #[test]
 fn escape_gesture_maps_to_leave_app() {
     let mut s = Shell::new();
@@ -1443,6 +1544,139 @@ fn quick_settings_volume_row() {
     assert_eq!(press(&mut s, &f, &[Ok]), vec![Effect::ToggleMute]);
     press(&mut s, &f, &[Up]);
     assert!(matches!(s.overlay(), Some(Overlay::Quick { index: 4 })));
+}
+
+#[test]
+fn a_click_on_a_slider_sets_it() {
+    let click = |f: &Fixture, page: Category, id: RowId, percent: u8| {
+        let mut s = Shell::new();
+        open_settings(&mut s, f, page);
+        let rows = s.settings_rows(&f.ctx());
+        let i = rows.iter().position(|r| r.id == id).unwrap();
+        assert_eq!(s.settings_row, 0);
+        // Another one was being changed with the arrows.
+        s.settings_editing = Some((s.settings_cat, 0));
+        let effects = s.pointer(Target::SettingsLevel(i, percent), true, &f.ctx());
+        assert_eq!((s.settings_row, s.settings_editing), (i, None));
+        effects
+    };
+    let mut f = Fixture::new();
+    // From 40 %.
+    let volume = |f: &Fixture, percent| click(f, Category::Sound, RowId::Volume, percent);
+    for percent in [0, 35, 65, 100] {
+        assert_eq!(volume(&f, percent), [Effect::SetVolume(percent)]);
+    }
+    assert_eq!(volume(&f, 40), []);
+    // While it is muted a click brings the sound back, where it was as well.
+    f.sys.volume.as_mut().unwrap().muted = true;
+    assert_eq!(volume(&f, 40), [Effect::SetVolume(40)]);
+    assert_eq!(volume(&f, 5), [Effect::SetVolume(5)]);
+    f.sys.volume.as_mut().unwrap().percent = 0;
+    assert_eq!(volume(&f, 0), []);
+    f.sys.volume = None;
+    assert_eq!(volume(&f, 65), []);
+    // The picture shrinks by up to 10 %.
+    let fit = |f: &Fixture, percent| click(f, Category::Display, RowId::PictureFit, percent);
+    assert_eq!(fit(&f, 30), [Effect::SetSafeArea(3)]);
+    assert_eq!(fit(&f, 95), [Effect::SetSafeArea(10)]);
+    assert_eq!(fit(&f, 0), []);
+    // The bar of a setup that is running only shows something.
+    f.sys.appliance = true;
+    f.sys.android.installed = true;
+    f.sys.android_setup = Some(crate::android::SetupState {
+        step: 2,
+        total: 6,
+        ..Default::default()
+    });
+    let mut s = Shell::new();
+    open_settings(&mut s, &f, Category::Android);
+    let rows = s.settings_rows(&f.ctx());
+    let i = rows.iter().position(|r| r.id == RowId::AndroidState);
+    let i = i.unwrap();
+    assert!(matches!(rows[i].kind, RowKind::Slider(_)));
+    assert!(!can_be_set(&rows[i]));
+    let e = s.pointer(Target::SettingsLevel(i, 90), true, &f.ctx());
+    assert_eq!(e, []);
+    // Along the bar the hand stays on the same thing.
+    assert_eq!(Target::SettingsLevel(i, 90).whole(), Target::SettingsRow(i));
+    assert_eq!(Target::SettingsRow(i).whole(), Target::SettingsRow(i));
+}
+
+#[test]
+fn a_click_on_a_colour_takes_it() {
+    let f = Fixture::new();
+    let mut s = Shell::new();
+    open_settings(&mut s, &f, Category::Customization);
+    let rows = s.settings_rows(&f.ctx());
+    let i = rows.iter().position(|r| r.id == RowId::Accent).unwrap();
+    let teal = crate::prefs::accent_index("teal");
+    // The hand only passes over it.
+    let e = s.pointer(Target::SettingsColour(i, teal), false, &f.ctx());
+    assert_eq!((s.settings_row, e), (i, vec![]));
+    // Another one was being picked with the arrows.
+    assert_eq!(press(&mut s, &f, &[Ok, Right]), []);
+    assert!(s.settings_editing.is_some() && s.accent_pick.is_some());
+    let e = s.pointer(Target::SettingsColour(i, teal), true, &f.ctx());
+    assert_eq!(e, [Effect::SetAccent("teal".into())]);
+    assert_eq!((s.settings_editing, s.accent_pick), (None, None));
+    // The colour it has, one there isn't, and a row without colours.
+    let now = crate::prefs::accent_index(&f.prefs.accent);
+    let other = if i > 0 { i - 1 } else { i + 1 };
+    for (row, colour) in [(i, now), (i, 99), (other, teal)] {
+        let e = s.pointer(Target::SettingsColour(row, colour), true, &f.ctx());
+        assert_eq!(e, [], "{row}, {colour}");
+    }
+    let row = Target::SettingsColour(i, teal).whole();
+    assert_eq!(row, Target::SettingsRow(i));
+}
+
+#[test]
+fn a_click_on_the_volume_in_quick_settings_sets_it() {
+    let mut f = Fixture::new();
+    for over_app in [false, true] {
+        let mut s = Shell::new();
+        s.quick_app = Some(QuickApp {
+            name: "FreeTube".into(),
+            mouse: Some(false),
+        });
+        s.open_quick(over_app);
+        let row = s.quick_offset() + QUICK_ITEMS.len();
+        let mut point = |target, click| {
+            let effects = s.pointer(target, click, &f.ctx());
+            let Some(Overlay::Quick { index }) = s.overlay() else {
+                panic!("closed");
+            };
+            (*index, effects)
+        };
+        // From 40 %.
+        for (percent, effects) in [
+            (65, vec![Effect::SetVolume(65)]),
+            (0, vec![Effect::SetVolume(0)]),
+            (40, vec![]),
+        ] {
+            let level = Target::QuickLevel(row, percent);
+            assert_eq!(point(level, true), (row, effects), "{percent}");
+        }
+        // Beside the bar it is OK, as with the keys.
+        let mute = vec![Effect::ToggleMute];
+        assert_eq!(point(Target::Item(row), true), (row, mute));
+        // Along the bar the hand stays on the same thing.
+        assert_eq!(Target::QuickLevel(row, 9).whole(), Target::Item(row));
+        // A tile has no level.
+        assert_eq!(point(Target::Item(row - 1), false), (row - 1, vec![]));
+        assert_eq!(point(Target::QuickLevel(0, 65), true), (row - 1, vec![]));
+    }
+    // Another list has a row of that number, but no volume.
+    let mut s = Shell::new();
+    s.open_quick(false);
+    s.overlays.push(Overlay::Power { index: 0 });
+    let level = Target::QuickLevel(QUICK_ITEMS.len(), 65);
+    assert_eq!(s.pointer(level, true, &f.ctx()), []);
+    // The volume isn't known any more.
+    s.overlays.pop();
+    f.sys.volume = None;
+    assert_eq!(s.pointer(level, true, &f.ctx()), []);
+    assert!(matches!(s.overlay(), Some(Overlay::Quick { index: 0 })));
 }
 
 #[test]
@@ -2003,6 +2237,28 @@ fn updates_page_offers_the_found_version() {
 }
 
 #[test]
+fn a_release_of_another_edition_is_said_but_not_offered() {
+    let mut f = Fixture::new();
+    f.sys.updates.check = Some(Result::Ok(crate::updates::Check::Other(
+        crate::updates::Manifest {
+            version: "9.0.0".into(),
+            ..Default::default()
+        },
+    )));
+    let rows = crate::settings::rows(Category::Updates, &f.ctx());
+    let ids: Vec<RowId> = rows.iter().map(|r| r.id).collect();
+    assert_eq!(
+        ids,
+        [RowId::UpdateStatus, RowId::UpdateOther, RowId::UpdateCheck]
+    );
+    assert_eq!(rows[0].value, "No update for this edition");
+    assert_eq!(rows[1].title, "CatosTV 9.0.0");
+    let mut s = Shell::new();
+    open_settings(&mut s, &f, Category::Updates);
+    assert_eq!(press(&mut s, &f, &[Down, Ok]), vec![]);
+}
+
+#[test]
 fn android_try_again_keeps_the_store() {
     // E: after a failed setup, "Try again" starts the setup again with the
     // store chosen before, instead of asking for the store again.
@@ -2154,26 +2410,27 @@ fn settings_focus_comes_back_to_a_row_that_was_missing_for_a_moment() {
     let mut f = Fixture::new();
     f.sys.bluetooth.available = true;
     f.sys.bluetooth.powered = true;
-    let buds = crate::bluetooth::Device {
-        address: "AA:BB:CC:DD:EE:02".into(),
-        name: "Buds".into(),
+    let device = |n: u8, name: &str| crate::bluetooth::Device {
+        address: format!("AA:BB:CC:DD:EE:0{n}"),
+        name: name.into(),
     };
-    f.sys.bt_devices = vec![buds.clone()];
+    let paired = vec![device(1, "Speaker"), device(2, "Buds")];
+    f.sys.bt_devices = paired.clone();
     let mut s = Shell::new();
     open_settings(&mut s, &f, Category::Bluetooth);
-    press(&mut s, &f, &[Down, Down]);
-    assert_eq!(s.settings_row, 2, "on the buds");
+    press(&mut s, &f, &[Down, Down, Down]);
+    assert_eq!(s.settings_row, 3, "on the buds");
     f.sys.bt_devices.clear();
     s.clamp(&f.ctx());
-    assert_eq!(s.settings_row, 1, "the buds' row is gone for now");
+    assert_eq!(s.settings_row, 2, "the buds' row is gone for now");
     s.clamp(&f.ctx());
-    f.sys.bt_devices = vec![buds];
+    f.sys.bt_devices = paired;
     s.clamp(&f.ctx());
-    assert_eq!(s.settings_row, 2, "back on the buds");
+    assert_eq!(s.settings_row, 3, "back on the buds");
     // Moving away yourself is not undone.
     press(&mut s, &f, &[Up]);
     s.clamp(&f.ctx());
-    assert_eq!(s.settings_row, 1);
+    assert_eq!(s.settings_row, 2);
 }
 
 #[test]

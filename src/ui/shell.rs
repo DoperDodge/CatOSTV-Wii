@@ -13,19 +13,20 @@ use crate::theme::{self, Weight};
 use crate::widgets::{self, ButtonStyle, ListRow};
 use catostv_core::installer::Scan;
 use catostv_core::prefs;
+use catostv_core::providers;
 use catostv_core::settings::{self, AppView, Category, RowId, RowKind, ShellContext};
 use catostv_core::shell::{
     self, AppOption, BT_OPTIONS, CONFIRM_ITEMS, Overlay, POWER_ITEMS, Page, QUICK_COLS,
     QUICK_ITEMS, QuickApp, QuickAppItem, QuickItem, STORE_CATS, STORE_COLS, SearchFocus, SearchHit,
-    Shell, StoreCat, StoreItem, StoreJob, TOP_ITEMS, Target, TopItem,
+    Shell, StoreCat, StoreItem, StoreJob, TOP_ITEMS, Target, TopItem, wii::WiiRow,
 };
 use eframe::egui::{Align2, Color32, Rect};
 use std::collections::HashMap;
 
-type C = Canvas<Target>;
+pub(super) type C = Canvas<Target>;
 
 /// Local alias for the source-as-key translator (see `crate::i18n`).
-fn tr(text: &str) -> String {
+pub(super) fn tr(text: &str) -> String {
     crate::i18n::tr(text)
 }
 
@@ -93,7 +94,7 @@ pub fn clock(h24: bool) -> Clock {
     }
 }
 
-fn focus_t(c: &C, id: impl std::hash::Hash + std::fmt::Debug, focused: bool) -> f32 {
+pub(super) fn focus_t(c: &C, id: impl std::hash::Hash + std::fmt::Debug, focused: bool) -> f32 {
     c.anim(id, if focused { 1.0 } else { 0.0 })
 }
 
@@ -193,9 +194,13 @@ fn draw_animated_overlay(c: &C, v: &ShellView) {
         return;
     }
     let Some(overlay) = shown else { return };
+    let kind = match &overlay {
+        Overlay::Wii(d) => super::wii::kind(d),
+        _ => 0,
+    };
     let enter = c.entrance(
         "overlay-kind",
-        std::mem::discriminant(&overlay),
+        (std::mem::discriminant(&overlay), kind),
         motion::SHEET,
     );
     let k = open.min(enter);
@@ -1595,6 +1600,10 @@ fn store_icon_or_mono(c: &C, v: &ShellView, item: &StoreItem, cx: f32, cy: f32, 
         icons::draw(c, app.icon(), cx, cy, size * 0.65, theme::text());
         return;
     }
+    if let Some(service) = providers::by_item_id(&item.id) {
+        super::services::mark(c, service, cx, cy, size);
+        return;
+    }
     if let Some(tex) = v
         .store_icons
         .get(&item.id)
@@ -1684,6 +1693,9 @@ fn store_empty(v: &ShellView, cat: StoreCat, n: usize) -> Option<(String, String
     let s = v.shell;
     if cat == StoreCat::CatosApps {
         return (n == 0).then(|| (tr("No CatosTV apps"), String::new()));
+    }
+    if cat == StoreCat::Services {
+        return (n == 0).then(|| (tr("No streaming services"), String::new()));
     }
     if !v.ctx.sys.flatpak_available && v.ctx.sys.appliance {
         return Some((
@@ -1848,6 +1860,9 @@ fn draw_store(c: &C, v: &ShellView) {
                 Weight::Regular,
             );
         }
+        (None, Some(item)) if cat == StoreCat::Services => {
+            super::services::spotlight(c, v, item, x0);
+        }
         (None, Some(item)) => {
             store_icon_or_mono(c, v, item, x0 + 64.0, 168.0, 84.0);
             c.text(
@@ -1974,6 +1989,7 @@ fn draw_store(c: &C, v: &ShellView) {
         // Installed: a small tick in the corner. Installing: a thin bar
         // along the bottom of the tile.
         let (_, frac, installed) = store_status(v, item);
+        super::services::corner(c, v, item, x + w - 18.0, y + 18.0);
         let update = catostv_core::catos_apps::App::from_storefront_id(&item.id)
             .is_some_and(|app| s.catos_store.has_update(app, v.ctx));
         if update && frac.is_none() {
@@ -2209,6 +2225,12 @@ fn draw_search(c: &C, v: &ShellView) {
                 category.icon().to_string(),
                 String::new(),
             ),
+            SearchHit::Store(item) if providers::by_item_id(&item.id).is_some() => (
+                item.name.clone(),
+                tr("Streaming service"),
+                "tv".to_string(),
+                tr("Details"),
+            ),
             // Not installed yet: OK opens its page with Install first.
             SearchHit::Store(item) => (
                 item.name.clone(),
@@ -2300,7 +2322,7 @@ fn row_icon(id: settings::RowId) -> Option<&'static str> {
         R::RestartShell => "refresh",
         R::Reboot => "restart",
         R::PowerOff => "power",
-        R::UpdateStatus | R::UpdateCheck | R::UpdateInstall => "download",
+        R::UpdateStatus | R::UpdateCheck | R::UpdateInstall | R::UpdateOther => "download",
         R::Storage => "disk",
         R::ClockFormat => "clock",
         R::HomeBackground => "image",
@@ -2316,6 +2338,7 @@ fn row_icon(id: settings::RowId) -> Option<&'static str> {
         R::DebugRelay => "android",
         R::DebugGpu => "chip",
         R::DebugBuild => "info",
+        R::Wii(id) => return id.icon(),
     })
 }
 
@@ -2443,18 +2466,31 @@ fn draw_settings(c: &C, v: &ShellView) {
         },
     );
     let cat = s.current_category();
-    let enter = c.entrance("settings-category", s.settings_cat, motion::PAGE);
+    // A page of the Wii Remote's settings is a place of its own.
+    let page = eframe::egui::Id::new((cat.title(), s.wii_depth(), format!("{:?}", s.wii_page())));
+    let enter = c.entrance("settings-category", page, motion::PAGE);
     let content = c
         .translated(0.0, 10.0 * (1.0 - enter))
         .opacity(0.35 + 0.65 * enter);
     let c = &content;
-    widgets::title(c, 384.0, 60.0, &tr(cat.title()), 28.0);
+    match s.wii_title(v.ctx, &tr) {
+        Some(title) => {
+            // Back, for the pointer; keys have their own.
+            let back = c.r(374.0, 54.0, 40.0, 40.0);
+            c.fill(back, 20.0, theme::rgba(theme::WHITE, 16));
+            icons::draw(c, "back", 394.0, 74.0, 17.0, theme::text2());
+            c.hit(back, Target::Outside);
+            let title = c.fit(&title, 740.0, 28.0, Weight::Semibold);
+            widgets::title(c, 428.0, 60.0, &title, 28.0);
+        }
+        None => widgets::title(c, 384.0, 60.0, &tr(cat.title()), 28.0),
+    }
     if let Some((label, dot)) = category_status(cat, v.ctx) {
         let label = c.fit(&label, 300.0, 13.0, Weight::Medium);
         let w = widgets::chip_width(c, &label, dot.is_some());
         widgets::chip(c, 1188.0 - w, 66.0, &label, dot);
     }
-    let rows = s.settings_rows(v.ctx);
+    let rows = s.settings_rows_in(v.ctx, &tr);
     // 8 rows end at 670, inside the 688 panel edge (nothing on or
     // past the glass edge).
     let (row_h, gap, top) = (60.0, 10.0, 120.0);
@@ -2463,7 +2499,7 @@ fn draw_settings(c: &C, v: &ShellView) {
     // Smooth scrolling: the list glides to keep the focused row on screen,
     // drawn through a clip so rows slide in and out at the edges.
     let first = s.settings_row.saturating_sub(visible - 1);
-    let scroll = c.anim(("settings-scroll", cat.title()), first as f32 * step);
+    let scroll = c.anim(("settings-scroll", page), first as f32 * step);
     // Clipped to the glass: rows slide in and out under the panel's top
     // and bottom margins, never past its edge.
     let list = c.clipped(356.0, top - 8.0, 860.0, 682.0 - (top - 8.0));
@@ -2471,7 +2507,7 @@ fn draw_settings(c: &C, v: &ShellView) {
     // the rows' text; it fades when focus leaves the list.
     if rows_on > 0.01 && !rows.is_empty() && !theme::flat() {
         let at = c.anim(
-            ("settings-highlight", cat.title()),
+            ("settings-highlight", page),
             s.settings_row.min(rows.len() - 1) as f32 * step,
         );
         let primary = rows
@@ -2487,7 +2523,7 @@ fn draw_settings(c: &C, v: &ShellView) {
         let y = top + k as f32 * step - scroll;
         let t = focus_t(
             c,
-            ("row", cat.title(), k),
+            ("row", page, k),
             no_overlay && s.settings_rows_focus && s.settings_row == k,
         );
         let rect = list.r(368.0, y, 836.0, row_h);
@@ -2506,12 +2542,15 @@ fn draw_settings(c: &C, v: &ShellView) {
         };
         let focused = no_overlay && s.settings_rows_focus && s.settings_row == k;
         let slides = accent_row || matches!(row.kind, RowKind::Slider(_));
+        // Put together in the interface language already.
+        let ready = matches!(row.id, RowId::Wii(id) if id != WiiRow::Open);
         let subtitle = match () {
             // Nothing on a slider or the colours says OK opens it.
             _ if !editing && focused && slides && !row.disabled && row.subtitle.is_empty() => {
                 tr("OK to change")
             }
             _ if !editing => match row.id {
+                _ if ready => row.subtitle.clone(),
                 RowId::HdmiAudio => row.subtitle.clone(),
                 RowId::Resolution if v.ctx.output().is_some() => row.subtitle.clone(),
                 _ => tr(&row.subtitle),
@@ -2522,14 +2561,17 @@ fn draw_settings(c: &C, v: &ShellView) {
         // Apps show their own icon.
         let app = match row.id {
             settings::RowId::App(i) => v.ctx.apps.get(i),
+            RowId::Wii(WiiRow::App(i)) => shell::key_mapper_apps(v.ctx).get(i).copied(),
             _ => None,
         };
-        let title = if row.id == RowId::AppSearch && !s.apps_filter.trim().is_empty() {
+        let title = if ready || (row.id == RowId::AppSearch && !s.apps_filter.trim().is_empty()) {
             row.title.clone()
         } else {
             settings_row_title(row.id, &row.title)
         };
         let value = match row.id {
+            _ if ready => row.value.clone(),
+            RowId::Wii(_) => shell::wii::summary(v.ctx.sys, &tr),
             RowId::Accent => String::new(),
             RowId::HdmiProfiles | RowId::DebugGpu => row.value.clone(),
             RowId::VideoOutput if !v.ctx.display.primary.is_empty() => row.value.clone(),
@@ -2547,23 +2589,23 @@ fn draw_settings(c: &C, v: &ShellView) {
             }
             _ => tr(&row.value),
         };
-        widgets::list_row_under_highlight(
-            &list,
-            rect,
-            &ListRow {
-                title: &title,
-                subtitle: &subtitle,
-                value: &value,
-                kind: Some(kind),
-                icon: if app.is_some() {
-                    Some("")
-                } else {
-                    row_icon(row.id)
-                },
-                disabled: row.kind == RowKind::Soon || row.disabled,
+        let look = ListRow {
+            title: &title,
+            subtitle: &subtitle,
+            value: &value,
+            kind: Some(kind),
+            icon: match row.id {
+                // Drawn below: the app's icon, the hand itself.
+                _ if app.is_some() => Some(""),
+                RowId::Wii(WiiRow::Look) => Some(""),
+                id => row_icon(id),
             },
-            t,
-        );
+            disabled: row.kind == RowKind::Soon || row.disabled,
+        };
+        widgets::list_row_under_highlight(&list, rect, &look, t);
+        if row.id == RowId::Wii(WiiRow::Look) {
+            super::wii::hand_badge(&list, 368.0 + 20.0 + 19.84, y + row_h / 2.0, t);
+        }
         if let Some(a) = app {
             widgets::app_icon(
                 &list,
@@ -2576,14 +2618,7 @@ fn draw_settings(c: &C, v: &ShellView) {
             );
         }
         if row.busy {
-            // Left of the toggle (its right edge is 18 px inside the row).
-            widgets::spinner(
-                &list,
-                368.0 + 836.0 - 18.0 - 44.0 - 22.0,
-                y + row_h / 2.0,
-                9.0,
-                v.now,
-            );
+            widgets::row_spinner(&list, rect, &look, v.now);
         }
         if editing {
             list.outline(
@@ -2595,10 +2630,23 @@ fn draw_settings(c: &C, v: &ShellView) {
         }
         if accent_row {
             let pick = if editing { s.accent_pick } else { None };
-            draw_accent_swatches(&list, v, 1180.0, y + row_h / 2.0, pick);
+            draw_accent_swatches(&list, v, y + row_h / 2.0, pick);
         }
         if y > top - row_h * 0.5 && y < top + visible as f32 * step - row_h * 0.5 {
             c.hit(rect, Target::SettingsRow(k));
+            if accent_row {
+                for i in 0..prefs::ACCENTS.len() {
+                    let left = colour_x(i) - COLOUR_STEP / 2.0;
+                    let place = list.r(left, y, COLOUR_STEP, row_h);
+                    c.hit(place, Target::SettingsColour(k, i));
+                }
+            }
+            if shell::can_be_set(row) {
+                let track = widgets::slider_track(368.0, 836.0);
+                set_by_click(&list, track, (y, row_h), 12.0, |percent| {
+                    Target::SettingsLevel(k, percent)
+                });
+            }
         }
     }
     // Updates: the release notes as one box under the buttons.
@@ -2642,15 +2690,20 @@ fn draw_settings(c: &C, v: &ShellView) {
     }
 }
 
+/// From the middle of one accent swatch to that of the next.
+const COLOUR_STEP: f32 = 34.0;
+
+/// Where the middle of accent swatch `i` is; the last one ends at 1180.
+pub fn colour_x(i: usize) -> f32 {
+    1180.0 - 12.0 - (prefs::ACCENTS.len() - 1 - i) as f32 * COLOUR_STEP
+}
+
 /// The accent swatches: the current colour has a check; `pick` (Left/Right
 /// on the row, before OK) a ring.
-fn draw_accent_swatches(c: &C, v: &ShellView, right: f32, cy: f32, pick: Option<usize>) {
+fn draw_accent_swatches(c: &C, v: &ShellView, cy: f32, pick: Option<usize>) {
     let current = &v.ctx.prefs.accent;
-    let n = prefs::ACCENTS.len() as f32;
-    let step = 34.0;
-    let x0 = right - (n - 1.0) * step - 12.0;
     for (i, (name, _)) in prefs::ACCENTS.iter().enumerate() {
-        let x = x0 + i as f32 * step;
+        let x = colour_x(i);
         let col = theme::accent_rgb_of(name);
         if name == current {
             c.shadow(
@@ -2757,7 +2810,14 @@ fn quick_tile(item: QuickItem, ctx: &ShellContext) -> (&'static str, &'static st
 const RESET_TITLE: &str = "Reset Android?";
 const RESET_TEXT: &str = "This removes all Android apps, sign-ins and app data, and sets Android up again. It takes a few minutes. CatosTV, your media and your settings aren't affected. A copy of the previous Android data is kept until the next reset. Afterwards, Google Play needs this TV registered again; Settings → Android shows the new ID.";
 
-fn modal_header(c: &C, mx: f32, my: f32, icon: Option<&str>, title: &str, w: f32) -> f32 {
+pub(super) fn modal_header(
+    c: &C,
+    mx: f32,
+    my: f32,
+    icon: Option<&str>,
+    title: &str,
+    w: f32,
+) -> f32 {
     let mut tx = mx + 36.0;
     if let Some(i) = icon {
         icons::draw(c, i, mx + 50.0, my + 50.0, 24.0, theme::accent());
@@ -2852,7 +2912,7 @@ fn draw_power(c: &C, index: usize) {
     );
 }
 
-fn button_column(
+pub(super) fn button_column(
     c: &C,
     id: &str,
     x: f32,
@@ -2873,9 +2933,33 @@ fn button_column(
 /// Height of the "searching" radar shown in an empty Wi-Fi / Bluetooth list.
 const RADAR_H: f32 = 220.0;
 
-fn list_modal_h(rows: usize, visible: usize) -> f32 {
+pub(super) fn list_modal_h(rows: usize, visible: usize) -> f32 {
     132.0 + rows.clamp(1, visible) as f32 * 60.0
 }
+
+/// A click on a bar brings it to that place, in steps of 5. `track`: its left
+/// end and its length, `row`: from where down and how far. The ends reach
+/// `more` further: nobody aims at the last pixel.
+fn set_by_click(
+    c: &C,
+    (left, length): (f32, f32),
+    (y, h): (f32, f32),
+    more: f32,
+    to: impl Fn(u8) -> Target,
+) {
+    const STEPS: u8 = 20;
+    let one = length / f32::from(STEPS);
+    for n in 0..=STEPS {
+        let from = left + (f32::from(n) - 0.5) * one;
+        let from = if n == 0 { from - more } else { from };
+        let more = if n == 0 || n == STEPS { more } else { 0.0 };
+        c.hit(c.r(from, y, one + more, h), to(n * (100 / STEPS)));
+    }
+}
+
+/// Where the bar of the volume lies in Quick settings: its left end and its
+/// length.
+pub const QUICK_VOLUME: (f32, f32) = (920.0, 240.0);
 
 /// Scrollable list of rows in a modal; registers `Target::Item(k)`.
 /// A Quick settings panel: the same sheet as Quick settings, with
@@ -2900,7 +2984,7 @@ fn qs_panel(c: &C, icon: &str, title: &str) -> f32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn modal_list(
+pub(super) fn modal_list(
     c: &C,
     id: &str,
     x: f32,
@@ -2924,7 +3008,7 @@ fn modal_list(
     }
 }
 
-fn status_line(c: &C, x: f32, y: f32, text: &str) {
+pub(super) fn status_line(c: &C, x: f32, y: f32, text: &str) {
     if !text.is_empty() {
         c.text(
             x,
@@ -2945,6 +3029,12 @@ fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
         Overlay::HiddenPin(_) | Overlay::HiddenApps { .. } | Overlay::HiddenAppOptions { .. } => {
             draw_hidden(c, v, overlay)
         }
+        Overlay::Wii(d) => super::wii::draw(c, v, d),
+        Overlay::Service {
+            service,
+            view,
+            index,
+        } => super::services::draw(c, v, service, *view, *index),
         Overlay::Quick { index } => {
             c.scrim();
             let panel = c.r(
@@ -3079,7 +3169,11 @@ fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
                 let base = c.r(868.0, vy, 360.0, 56.0);
                 let bar = widgets::grow(base, t * 0.4);
                 widgets::card(c, bar, 28.0, t);
+                // Beside the bar a click mutes, as OK does.
                 c.hit(base, Target::Item(vi));
+                set_by_click(c, QUICK_VOLUME, (vy, 56.0), 2.0, |percent| {
+                    Target::QuickLevel(vi, percent)
+                });
                 icons::draw(
                     c,
                     if vol.muted { "muted" } else { "speaker" },
@@ -3091,9 +3185,9 @@ fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
                 widgets::level(
                     c,
                     "quick-volume",
-                    920.0,
+                    QUICK_VOLUME.0,
                     vy + 25.0,
-                    240.0,
+                    QUICK_VOLUME.1,
                     vol.percent as f32 / 100.0,
                     if vol.muted {
                         theme::text3()
@@ -4786,7 +4880,31 @@ fn draw_hidden(c: &C, v: &ShellView, overlay: &Overlay) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::preview::Stage;
     use super::*;
+
+    #[test]
+    fn a_busy_rows_spinner_covers_neither_its_value_nor_its_switch() {
+        let place = |c: &Canvas<Target>| c.r(368.0, 120.0, 836.0, 60.0);
+        let mut stage = Stage::new();
+        for (kind, right) in [
+            (RowKind::Action, 18.0),
+            (RowKind::Toggle(Some(true)), 18.0 + 44.0),
+        ] {
+            let row = ListRow {
+                value: "Until restart",
+                kind: Some(kind),
+                ..ListRow::simple("Debug SSH")
+            };
+            stage.play(0.1, |c, _| widgets::row_spinner(c, place(c), &row, 0.4));
+            let spinner = stage.painted();
+            assert!(spinner.is_positive() && spinner.right() < 368.0 + 836.0 - right);
+            stage.play(0.1, |c, _| widgets::list_row(c, place(c), &row, 0.0));
+            for t in stage.texts() {
+                assert!(!t.rect.intersects(spinner), "{kind:?}: {}", t.text);
+            }
+        }
+    }
 
     #[test]
     fn provider_row_names_are_verbatim_even_when_they_match_a_catalog_key() {

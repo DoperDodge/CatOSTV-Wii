@@ -11,8 +11,9 @@
 //! input and drawing.
 
 use catostv::canvas::Canvas;
+use catostv::hand::Hand;
 use catostv::images::Images;
-use catostv::pointer::Pointer;
+use catostv::pointer::{Hover, Mouse, Pointer, PutDown};
 use catostv::ui::shell::{self as view, ShellView};
 use catostv::{catfyn, config, jobs::Jobs, keys, theme};
 use catostv_core::apps::{AppEntry, AppSource};
@@ -23,18 +24,25 @@ use catostv_core::display::{self, DisplayPrefs};
 use catostv_core::fin::{self, Fin, FinEffect};
 use catostv_core::first_party;
 use catostv_core::flatpak::{self, InstallPhase, InstallProgress};
-use catostv_core::input::{Action, InputMapper};
+use catostv_core::input::{Action, InputMapper, while_opening};
 use catostv_core::ipc::{self, ShellCommand};
 use catostv_core::jellyfin::{self as jf, Item};
 use catostv_core::key_mapper;
-use catostv_core::lifecycle::{AppManager, LaunchResult, LifecycleEvent};
+use catostv_core::lifecycle::{AppManager, AppState, LaunchResult, LifecycleEvent};
 use catostv_core::net::{self, WifiNetwork};
 use catostv_core::prefs::{self, UiPrefs};
 use catostv_core::process::{Cmd, Runner, SystemRunner, find_executable};
+use catostv_core::providers::website;
 use catostv_core::settings::{AppView, RemoteInfo, ShellContext, SystemSnapshot};
+use catostv_core::shell::services::ServiceEffect;
+use catostv_core::shell::wii::{RUMBLE_MS, WiiEffect, WiiWatch};
 use catostv_core::shell::{Effect, Page, Shell, StoreItem, StoreJob, Target};
+use catostv_core::wiimote::button::Button;
+use catostv_core::wiimote::pairing::PairEvent;
+use catostv_core::wiimote::status::{self as wii_status, Control};
 use catostv_core::{
-    android, cec, compositor, cursor, desktop, env, kdeconnect, keyboard, power, remote, uinput,
+    android, cec, compositor, cursor, desktop, env, idle, kdeconnect, keyboard, power, remote,
+    uinput,
 };
 use eframe::egui::{self, Rect};
 use std::cell::RefCell;
@@ -79,6 +87,8 @@ enum Msg {
     /// A command from catostv-ctl / catostv-inputd, with when it arrived.
     Ipc(ShellCommand, Instant),
     MappedApp(String),
+    /// The search for a new Wii Remote (its number) has something to say.
+    WiiPair(u64, PairEvent),
     System(Box<SystemSnapshot>, Vec<AppEntry>),
     Playback(Vec<catostv_core::playback::NowPlaying>),
     PlayerGone(catostv_core::playback::Source),
@@ -99,6 +109,8 @@ enum Msg {
     Apks(Result<Vec<android::FileEntry>, String>),
     /// An Android app was launched: now switch to the app desktop.
     AndroidOpened(String),
+    /// It could not be launched, and why.
+    AndroidFailed(String),
     /// Android was restarted for the current display. Resume the launch.
     AndroidRetry(AndroidTask, Result<(), String>),
     /// Back on an Android app's first screen: CatosTV took over again.
@@ -201,6 +213,8 @@ struct Watch {
     mouse_live: bool,
     /// Last time the shell drew a frame; old = the shell is hidden.
     last_frame: Option<Instant>,
+    /// Or it has switched the display off (`ShellApp::blank_since`).
+    dark: Dark,
     appliance: bool,
     key_mapper_open: bool,
     key_map: BTreeMap<u16, key_mapper::Action>,
@@ -214,6 +228,42 @@ struct Watch {
     blank: Option<Instant>,
     /// When a frame was last drawn while blank (see [`wait_for_blank`]).
     blank_drawn: Option<Instant>,
+}
+
+/// An idle TV whose screensaver is off: its picture is black, and a moment
+/// later its display off. CatosTV is in front.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Dark {
+    #[default]
+    No,
+    Yes,
+    /// Somebody is back. CatosTV has not drawn anything since.
+    Ending,
+}
+
+impl Watch {
+    /// CatosTV is behind an app: it draws no frames. It draws none with the
+    /// display off either, but then it is in front.
+    fn is_behind(&self) -> bool {
+        self.dark == Dark::No && self.last_frame.is_none_or(|t| t.elapsed() > HIDDEN_AFTER)
+    }
+
+    /// Somebody presses something, and the display comes on.
+    fn stirs(&mut self) {
+        if self.dark == Dark::Yes {
+            self.dark = Dark::Ending;
+        }
+    }
+
+    /// CatosTV draws again. Was it dark?
+    fn is_back(&mut self) -> bool {
+        let dark = std::mem::take(&mut self.dark) != Dark::No;
+        if dark {
+            // Its last frame is an old one, but no app was in front.
+            self.last_frame = Some(Instant::now());
+        }
+        dark
+    }
 }
 
 /// The shell repaints at least once a second while visible.
@@ -292,6 +342,8 @@ fn spawn_app_watcher(
         let mut mouse_for: Option<(uinput::Front, Option<String>, bool)> = None;
         // Whether a controller presses keys in the app in front, as last set.
         let mut pad_keys: Option<bool> = None;
+        // The app a Wii Remote's profile is chosen by, as last written.
+        let mut profile_app: Option<Option<String>> = None;
         // The Android app on screen has been seen in front since it was
         // opened (so Android's home screen showing afterwards means the user
         // backed out of it, not that it is still starting).
@@ -345,8 +397,7 @@ fn spawn_app_watcher(
                     w.foreground.clone(),
                     w.android_front,
                     w.appliance,
-                    w.last_frame.is_none_or(|t| t.elapsed() > HIDDEN_AFTER)
-                        || w.blank.is_some_and(|t| t.elapsed() > BEHIND_APP_AFTER),
+                    w.is_behind() || w.blank.is_some_and(|t| t.elapsed() > BEHIND_APP_AFTER),
                     w.foreground_window.clone(),
                     w.mouse,
                 )
@@ -496,6 +547,14 @@ fn spawn_app_watcher(
                 eprintln!("catostv: Android came over Home; back to Home");
                 let _ = compositor::show_shell_workspace(&mut SystemRunner, true);
             }
+            // An app or a cast has taken the screen while the display was off,
+            // and the UI loop doesn't run to notice it.
+            if all
+                .as_ref()
+                .is_some_and(|list| !list.iter().any(|t| t.activated && t.app_id == SHELL_APP_ID))
+            {
+                lock(&watch).dark = Dark::No;
+            }
             // What the remotes are talking to (catostv_core::uinput): Android
             // gets Android TV keys (Back = KEY_BACK).
             let now_front = match (hidden, android_front) {
@@ -503,6 +562,11 @@ fn spawn_app_watcher(
                 (true, true) => uinput::Front::Android,
                 (true, false) => uinput::Front::App,
             };
+            let app = fg.clone().filter(|_| now_front != uinput::Front::Shell);
+            if appliance && profile_app.as_ref() != Some(&app) {
+                uinput::set_front_app(app.as_deref());
+                profile_app = Some(app);
+            }
             if front != Some(now_front) && appliance {
                 uinput::set_front(now_front);
                 // Controllers go to Android only while it is in front
@@ -739,7 +803,9 @@ fn spawn_app_watcher(
                     fg.as_deref() == Some(ev.id())
                         || (android_front && ev.id() == android::SESSION_APP_ID)
                 });
-                if front_ended && appliance {
+                // On a dark TV CatosTV is in front already, and switching to it
+                // would light the display (`compositor::show_shell_after_cast`).
+                if front_ended && appliance && lock(&watch).dark != Dark::Yes {
                     // Back to CatosTV right away; the UI catches up (and
                     // handles the event) once it is visible again.
                     let _ = compositor::show_shell_workspace(&mut SystemRunner, true);
@@ -824,10 +890,34 @@ fn spawn_app_watcher(
     }
 }
 
+/// The first key, click or movement lights a dark display. swayidle does that
+/// too, but not while something plays on behind CatosTV (`idle`).
+fn light_when_somebody_is_back(watch: Arc<Mutex<Watch>>, light_up: impl Fn() + Send + 'static) {
+    let run = move || -> catostv_core::Result<()> {
+        let mut input = idle::Input::connect()?;
+        loop {
+            input.wait()?;
+            lock(&watch).stirs();
+            light_up();
+        }
+    };
+    let started = std::thread::Builder::new()
+        .name("catostv-input".into())
+        .spawn(move || {
+            let Err(e) = run() else { return };
+            eprintln!("catostv-shell: {e}");
+        });
+    if let Err(e) = started {
+        eprintln!("catostv-shell: could not wait for input: {e}");
+    }
+}
+
 /// Something to do once the Android session is up.
 #[derive(Clone)]
 enum AndroidTask {
     Launch(String),
+    /// Google Play's page of an app.
+    StorePage(String),
     InstallApk(String),
     OpenAurora,
     /// Put Aurora Store on Home after setup (no launch).
@@ -854,9 +944,13 @@ struct ShellApp {
     mapper: InputMapper,
     pointer: Pointer,
     hits: Vec<(Rect, Target)>,
-    hover: Option<Target>,
+    hover: Hover<Target>,
     /// Where the pointer was last seen.
     pointer_at: Option<egui::Pos2>,
+    /// What the Wii Remote points with, drawn by the shell itself.
+    hand: Hand,
+    /// Under the hand when A went down on the test page.
+    hand_pressed: Option<Target>,
     configured: Vec<AppEntry>,
     discovered: Vec<AppEntry>,
     apps: Vec<AppEntry>,
@@ -881,6 +975,9 @@ struct ShellApp {
     /// Only its exit switches the TV back to the shell.
     foreground: Option<String>,
     pending_restart: HashSet<String>,
+    /// Websites taken off this TV while Firefox was still closing: its app
+    /// id → the service. The profile goes when Firefox is gone.
+    pending_forget: HashMap<String, String>,
     /// The Waydroid session was started by this shell instance (once, at
     /// start-up or right after setup) so Android apps open without delay.
     android_started: bool,
@@ -924,6 +1021,8 @@ struct ShellApp {
     key_capture_deadline: Option<Instant>,
     /// Controller navigation waiting for the next frame.
     pending_nav: Vec<catostv_core::input::Action>,
+    /// The Wii Remotes' service.
+    wii: catostv::wii::Link,
     /// Last time the shell asked to be full screen again, how many times
     /// in a row, and the screen size it last saw.
     refit_at: Option<Instant>,
@@ -954,6 +1053,9 @@ struct ShellApp {
     /// The screensaver while it shows, the last weather and when it came,
     /// and the last key, click or app change (for the idle start).
     saver: Option<catostv::saver::Slideshow>,
+    /// What started it, if somebody did.
+    put_down: PutDown,
+    mouse: Mouse,
     /// Pictures behind the interface, and which kind (Settings →
     /// Customization → Home background).
     home_bg: Option<(String, catostv::saver::Slideshow)>,
@@ -1080,13 +1182,22 @@ fn snapshot(appliance: bool, home: &Path) -> (SystemSnapshot, Vec<AppEntry>) {
             Path::new("/sys/class/input"),
         )
         .into_iter()
-        .filter(|d| d.gamepad)
+        .filter(|d| d.gamepad && !is_wii_part(&d.name))
         .map(|d| d.name)
         .collect(),
+        // Kept up to date by `catostv::wii::Link`.
+        wii: Default::default(),
+        service_tests: catostv_core::providers::record::load(home).0,
     };
     let mut discovered = catos_apps::discover(home);
     discovered.extend(desktop::discover(home));
     (sys, discovered)
+}
+
+/// A Wii Remote has its own page: neither its parts nor the game controller
+/// it plays is one to set up under Navigation & controllers.
+fn is_wii_part(name: &str) -> bool {
+    name == cursor::WII_PAD_NAME || catostv_core::wiimote::device::Node::of(name).is_some()
 }
 
 /// Run a flatpak transaction, streaming progress to the shell.
@@ -1204,7 +1315,7 @@ impl ShellApp {
         let mut app = Self {
             hidden_apps: Vec::new(),
             pin_attempts: Default::default(),
-            shell: Shell::new(),
+            shell: Shell::speaking(catostv::i18n::tr),
             restart_after_update: None,
             updates_checked_at: None,
             catos_apps_checked_at: None,
@@ -1217,8 +1328,10 @@ impl ShellApp {
             mapper: InputMapper::new(),
             pointer: Pointer::new(),
             hits: Vec::new(),
-            hover: None,
+            hover: Hover::default(),
             pointer_at: None,
+            hand: Hand::default(),
+            hand_pressed: None,
             configured: Vec::new(),
             discovered: Vec::new(),
             apps: Vec::new(),
@@ -1230,6 +1343,7 @@ impl ShellApp {
             })),
             sys: SystemSnapshot {
                 appliance,
+                wii: catostv::wii::read(),
                 ..SystemSnapshot::default()
             },
             prefs,
@@ -1244,6 +1358,7 @@ impl ShellApp {
             playback_reading: false,
             foreground: None,
             pending_restart: HashSet::new(),
+            pending_forget: HashMap::new(),
             android_started: false,
             android_home: Vec::new(),
             android_running: Vec::new(),
@@ -1278,6 +1393,7 @@ impl ShellApp {
             pending_scale: None,
             pending_video_output: false,
             pending_nav: Vec::new(),
+            wii: Default::default(),
             refit_at: None,
             refits: 0,
             refit_screen: None,
@@ -1291,6 +1407,8 @@ impl ShellApp {
             volume_until: None,
             volume_since: Instant::now(),
             saver: None,
+            put_down: PutDown::default(),
+            mouse: Mouse::default(),
             weather: None,
             saver_fetching: false,
             home_bg: None,
@@ -1303,6 +1421,7 @@ impl ShellApp {
         };
         let (tx, ctx) = app.jobs.sender();
         let watch = app.watch.clone();
+        app.empty_website_trash();
         let _ = key_mapper::set_capture(false);
         let config = compositor::config_path(&app.home);
         if config.is_file() || !app.prefs.key_map.is_empty() {
@@ -1317,7 +1436,33 @@ impl ShellApp {
             }
         }
         let key_sender = Mutex::new(uinput::KeySender::new(cursor::MAPPED_KEYS_NAME));
+        let light_up = app.power.waker();
         if let Err(e) = ipc::spawn_listener(ipc::socket_path(), move |cmd| {
+            // With the display off nothing is drawn and the UI loop rests: it
+            // would hear of this only once something else had lit the display.
+            if cmd.wakes() {
+                lock(&watch).stirs();
+                light_up();
+            }
+            // A button of the Wii Remote opens an app, as a mapped key does.
+            if cmd == ShellCommand::WiiLaunch {
+                let Some(id) = wii_status::asked_app() else {
+                    return;
+                };
+                let (appliance, hidden) = {
+                    let w = lock(&watch);
+                    (
+                        w.appliance,
+                        w.is_behind() || w.blank.is_some_and(|t| t.elapsed() > BEHIND_APP_AFTER),
+                    )
+                };
+                let _ = tx.send(Msg::MappedApp(id));
+                ctx.request_repaint();
+                if appliance && hidden {
+                    let _ = compositor::show_shell_workspace(&mut SystemRunner, true);
+                }
+                return;
+            }
             let cmd = if let ShellCommand::MappedKey(code) = cmd {
                 let (action, appliance, hidden) = {
                     let w = lock(&watch);
@@ -1327,8 +1472,7 @@ impl ShellApp {
                     (
                         w.key_map.get(&code).cloned(),
                         w.appliance,
-                        w.last_frame.is_none_or(|t| t.elapsed() > HIDDEN_AFTER)
-                            || w.blank.is_some_and(|t| t.elapsed() > BEHIND_APP_AFTER),
+                        w.is_behind() || w.blank.is_some_and(|t| t.elapsed() > BEHIND_APP_AFTER),
                     )
                 };
                 match action {
@@ -1397,11 +1541,7 @@ impl ShellApp {
             if matches!(cmd, ShellCommand::Escape) {
                 let (appliance, hidden) = {
                     let w = lock(&watch);
-                    (
-                        w.appliance,
-                        w.last_frame
-                            .is_none_or(|t| t.elapsed() > Duration::from_millis(1500)),
-                    )
+                    (w.appliance, w.is_behind())
                 };
                 if appliance && hidden {
                     // The message goes first, so the very first frame after
@@ -1426,11 +1566,7 @@ impl ShellApp {
             ) {
                 let (appliance, hidden) = {
                     let w = lock(&watch);
-                    (
-                        w.appliance,
-                        w.last_frame
-                            .is_none_or(|t| t.elapsed() > Duration::from_millis(1500)),
-                    )
+                    (w.appliance, w.is_behind())
                 };
                 // A film plays: its control bar draws the volume panel, so
                 // the window never comes over the film (two 4K layers to
@@ -1458,6 +1594,8 @@ impl ShellApp {
             eprintln!("catostv-shell: {e}");
             app.show_toast(&cc.egui_ctx, "Remote shortcuts are unavailable");
         }
+        // Tell the Wii Remotes' service that a new interface is listening.
+        let _ = Control::Reload.send();
         // Android apps the last interface left open close too (Android
         // itself keeps running, so they reopen quickly): a reload stops all
         // apps.
@@ -1476,6 +1614,9 @@ impl ShellApp {
             });
         }
         spawn_app_watcher(app.manager.clone(), app.watch.clone(), app.jobs.sender());
+        if appliance {
+            light_when_somebody_is_back(app.watch.clone(), app.power.waker());
+        }
         app.reload_apps(&cc.egui_ctx);
         if appliance && !app.prefs.key_guide_seen {
             app.shell.show_key_guide();
@@ -1505,6 +1646,7 @@ impl ShellApp {
     fn rebuild_apps(&mut self) {
         let mut apps =
             catostv_core::apps::merge(&self.configured, &self.discovered, |a| a.is_installed());
+        apps.extend(website::entries(&self.prefs.websites, &apps, &self.home));
         // Apps whose program is missing are not shown at all;
         // a running one stays so it can be resumed/closed.
         apps.retain(|a| a.is_installed() || self.mgr().is_running(&a.id));
@@ -1530,6 +1672,75 @@ impl ShellApp {
                 running: self.mgr().is_running(&entry.id),
             })
             .collect();
+    }
+
+    /// Store → Streaming services.
+    fn apply_service(&mut self, ctx: &egui::Context, effect: ServiceEffect) {
+        match effect {
+            ServiceEffect::AddWebsite(site) => self.add_website(ctx, site),
+            ServiceEffect::RemoveWebsite(service) => self.remove_website(ctx, service),
+            ServiceEffect::GooglePlay(package) => {
+                let play = self.apps.iter().find(|a| {
+                    matches!(&a.source, AppSource::Android { package } if package == android::PLAY_PACKAGE)
+                });
+                if let Some(play) = play {
+                    self.launch_cold = !self.sys.android.session;
+                    self.launching = Some((play.id.clone(), Instant::now()));
+                }
+                self.android(ctx, AndroidTask::StorePage(package.into()));
+            }
+        }
+    }
+
+    /// Put a service's website among the apps.
+    fn add_website(&mut self, ctx: &egui::Context, site: website::Added) {
+        let (service, id) = (site.id.clone(), website::app_id(&site.id));
+        // Nothing of an earlier time comes back, such as a sign-in. (Of a
+        // copy that is still closing it goes with that, `handle_lifecycle`.)
+        if self.prefs.website(&service).is_none() && !self.pending_forget.contains_key(&id) {
+            self.forget_website(ctx, &service);
+        }
+        self.prefs.add_website(site);
+        self.save_prefs(ctx);
+        self.rebuild_apps();
+        if let Some(app) = self.apps.iter().find(|a| a.id == id) {
+            let text = catostv::i18n::tr("%1 is on Home now").replace("%1", &app.name);
+            self.show_toast(ctx, &text);
+        }
+    }
+
+    /// Take a service's website off this TV: the app, and everything
+    /// Firefox keeps for it, which signs out there.
+    fn remove_website(&mut self, ctx: &egui::Context, service: &str) {
+        self.prefs.websites.retain(|w| w.id != service);
+        self.save_prefs(ctx);
+        let id = website::app_id(service);
+        self.pending_restart.remove(&id);
+        // Firefox writes there until it is gone (`handle_lifecycle`).
+        if self.mgr().close(&id) {
+            self.pending_forget.insert(id, service.to_string());
+        } else {
+            self.forget_website(ctx, service);
+        }
+        self.rebuild_apps();
+    }
+
+    fn forget_website(&mut self, ctx: &egui::Context, service: &str) {
+        if let Err(e) = website::forget(&self.home, service) {
+            eprintln!("catostv-shell: removing {service}: {e}");
+            self.show_toast(ctx, &e.to_string());
+        }
+        self.empty_website_trash();
+    }
+
+    fn empty_website_trash(&self) {
+        let home = self.home.clone();
+        self.jobs.spawn(move || {
+            if let Err(e) = website::empty_trash(&home) {
+                eprintln!("catostv-shell: deleting a removed website: {e}");
+            }
+            Msg::Nothing
+        });
     }
 
     fn save_hidden_prefs(&mut self, ctx: &egui::Context, prefs: prefs::UiPrefs) -> bool {
@@ -1598,6 +1809,11 @@ impl ShellApp {
                     .find(|a| a.id == f)
             })
             .map(|a| a.name.clone())
+            // CatosTV's own players are apps without an entry.
+            .or_else(|| {
+                let player = catostv_core::playback::Source::from_window;
+                Some(player(self.foreground.as_deref()?)?.label().into())
+            })
             .or_else(|| self.foreground.clone())
             .unwrap_or_else(|| "App".into());
         // Offered as chosen, showing whether it is on right now.
@@ -1702,11 +1918,18 @@ impl ShellApp {
         eprintln!("catostv: idle, screen off");
         self.saver = Some(catostv::saver::Slideshow::new(Vec::new()));
         self.blank_since = Some(Instant::now());
+        lock(&self.watch).dark = Dark::Yes;
     }
 
     /// The screen comes back: forget the black phase, switch the display on.
     fn wake_display(&mut self) {
         self.blank_since = None;
+        if lock(&self.watch).is_back() {
+            // Nobody has seen yet what they press, nor what they still hold.
+            self.mapper.reset();
+            self.pointer.let_go();
+            self.wake.lit(self.started.elapsed().as_secs_f64());
+        }
         self.power.on();
     }
 
@@ -1777,6 +2000,22 @@ impl ShellApp {
                 self.sys.updates.install,
                 Some(catostv_core::updates::InstallState::Running(_))
             )
+    }
+
+    /// Show the new volume at once, and set it unless a newer one comes first.
+    fn set_volume(&mut self, percent: u8, unmute: bool) {
+        self.sys.volume = Some(audio::VolumeState {
+            percent,
+            muted: self.sys.volume.is_some_and(|v| v.muted) && !unmute,
+        });
+        let seq = VOLUME_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        self.jobs.spawn(move || {
+            let _guard = lock(&VOLUME_LOCK);
+            if VOLUME_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq {
+                return Msg::Nothing;
+            }
+            Msg::Volume(audio::set(&mut SystemRunner, percent, unmute).map_err(|e| e.to_string()))
+        });
     }
 
     fn keep_volume_panel(&mut self) {
@@ -2036,6 +2275,7 @@ impl ShellApp {
                     .cloned()
                     .unwrap_or_else(|| app_id.clone()),
             ),
+            AppSource::Website { service } => Some(website::app_id(service)),
             AppSource::Configured => self.windows.get(id).cloned(),
         }
     }
@@ -2079,6 +2319,22 @@ impl ShellApp {
         }
         if let AppSource::Android { package } = &app.source {
             return self.android(ctx, AndroidTask::Launch(package.clone()));
+        }
+        if let AppSource::Website { service } = &app.source {
+            // Firefox doesn't start with a profile its last run still has.
+            if self.mgr().state(&app.id) == AppState::Closing {
+                self.pending_restart.insert(app.id.clone());
+                return;
+            }
+            let ready = match self.prefs.website(service) {
+                Some(site) => website::prepare(&self.home, site),
+                None => return,
+            };
+            if let Err(e) = ready {
+                self.end_launch();
+                self.show_toast(ctx, &e.to_string());
+                return;
+            }
         }
         let before: HashSet<String> = if self.appliance {
             catostv_core::toplevel::list()
@@ -2170,11 +2426,15 @@ impl ShellApp {
             return;
         }
         let quiet = matches!(task, AndroidTask::InstallAurora);
+        let opens_app = matches!(
+            task,
+            AndroidTask::Launch(_) | AndroidTask::StorePage(_) | AndroidTask::OpenAurora
+        );
         let stale_socket = self.sys.android.session
             && android::session_is_stale(Path::new(android::SESSION_CONFIG));
         let stale_size = self.appliance
             && self.sys.android.session
-            && matches!(task, AndroidTask::Launch(_) | AndroidTask::OpenAurora)
+            && opens_app
             && std::fs::read_to_string(
                 catostv_core::env::runtime_dir().join(android::SESSION_OUTPUTS),
             )
@@ -2210,13 +2470,20 @@ impl ShellApp {
             .map_or(self.prefs.android_variant == "vanilla", |image| {
                 image.ends_with("-vanilla")
             });
-        let home_requests = if matches!(task, AndroidTask::Launch(_) | AndroidTask::OpenAurora) {
+        let home_requests = if opens_app {
             std::mem::take(&mut self.android_home)
         } else {
             Vec::new()
         };
         self.jobs.spawn(move || {
             let mut r = SystemRunner;
+            let opened = |result: catostv_core::Result<()>, pkg: &str| match result {
+                Ok(()) => Msg::AndroidOpened(pkg.to_string()),
+                Err(e) if e.to_string().contains("timed out") => Msg::AndroidFailed(
+                    "Android is not responding. Settings → Android → Restart Android".into(),
+                ),
+                Err(e) => Msg::AndroidFailed(e.to_string()),
+            };
             let launch = |r: &mut dyn Runner, pkg: &str| -> Msg {
                 let result = android::open_app(
                     r,
@@ -2226,16 +2493,16 @@ impl ShellApp {
                     android::read_top().as_deref(),
                     &mut std::thread::sleep,
                 );
-                match result {
-                    Ok(()) => Msg::AndroidOpened(pkg.to_string()),
-                    Err(e) if e.to_string().contains("timed out") => Msg::Toast(
-                        "Android is not responding. Settings → Android → Restart Android".into(),
-                    ),
-                    Err(e) => Msg::Toast(e.to_string()),
-                }
+                opened(result, pkg)
             };
             if let AndroidTask::Launch(pkg) = &task {
                 return launch(&mut r, pkg);
+            }
+            if let AndroidTask::StorePage(pkg) = &task {
+                let booted = android::is_booted();
+                let sleep = &mut std::thread::sleep;
+                let result = android::open_play_page(&mut r, pkg, &home_requests, booted, sleep);
+                return opened(result, android::PLAY_PACKAGE);
             }
             let mut sleep = |d: Duration| std::thread::sleep(d);
             let apps = match android::wait_until_ready(&mut r, android::READY_TIMEOUT, &mut sleep) {
@@ -2261,7 +2528,9 @@ impl ShellApp {
                 eprintln!("catostv: Android icons updated ({} apps)", apps.len());
             }
             match task {
-                AndroidTask::Launch(_) => unreachable!("launch handled before app refresh"),
+                AndroidTask::Launch(_) | AndroidTask::StorePage(_) => {
+                    unreachable!("launch handled before app refresh")
+                }
                 AndroidTask::InstallApk(path) => {
                     // Through Android's package manager as root
                     // (Waydroid's own install service is broken on the TV
@@ -2356,6 +2625,64 @@ impl ShellApp {
                 &catostv::i18n::tr("Could not save: %1").replace("%1", &e.to_string()),
             );
         }
+    }
+
+    fn apply_wii(&mut self, ctx: &egui::Context, effect: WiiEffect) {
+        match effect {
+            WiiEffect::Save(config) => {
+                if let Err(e) = config.save() {
+                    let text = catostv::i18n::tr("Could not save: %1");
+                    self.show_toast(ctx, &text.replace("%1", &e.to_string()));
+                }
+                self.sys.wii.config = *config;
+                let _ = Control::Reload.send();
+            }
+            WiiEffect::Pair => {
+                let (tx, ui) = self.jobs.sender();
+                self.wii.search(move |search, event| {
+                    let _ = tx.send(Msg::WiiPair(search, event));
+                    ui.request_repaint();
+                });
+            }
+            WiiEffect::Rumble(remote) => _ = Control::Rumble(remote, RUMBLE_MS).send(),
+            WiiEffect::Lights(remote) => _ = Control::Lights(remote).send(),
+            WiiEffect::Unpick => _ = Control::Unpick.send(),
+        }
+    }
+
+    /// Settings → Bluetooth → Wii Remote: keep the service to what the open
+    /// page needs, and take in what it says.
+    fn tick_wii(&mut self, ctx: &egui::Context, focused: bool) {
+        if !self.shell.wii_pairing() {
+            self.wii.stop_search();
+        }
+        // Behind an app, or under the screensaver, the remote is a remote.
+        let want = if focused && self.over_app.is_none() && self.saver.is_none() {
+            self.shell.wii_watch(&self.sys)
+        } else {
+            WiiWatch::Off
+        };
+        let now = Instant::now();
+        self.wii.watch(want, now);
+        if want == WiiWatch::Off {
+            return;
+        }
+        if self.wii.follow(&mut self.sys.wii, now) {
+            self.shell.on_wii_status(keys::now(ctx), &self.sys);
+        }
+        ctx.request_repaint_after(wii_status::FRAME);
+    }
+
+    /// What the Wii Remote's hand is on.
+    fn under_hand(&self) -> Option<Target> {
+        let at = self.pointer_at.filter(|_| self.hand.is_here())?;
+        view::hit_test(&self.hits, at)
+    }
+
+    /// Beside a dialog there is nothing to press, although a click there
+    /// closes it. Without one the same target is a page's back button.
+    fn is_button(&self, t: Target) -> bool {
+        t != Target::Outside || self.shell.overlay().is_none()
     }
 
     fn sync_key_mapper(&self) {
@@ -2630,6 +2957,7 @@ impl ShellApp {
                             }
                         });
                     }
+                    AppSource::Website { service } => self.remove_website(ctx, &service),
                     AppSource::Configured => {}
                 }
             }
@@ -2656,27 +2984,13 @@ impl ShellApp {
                 }
                 Some(v) => {
                     let percent = (i16::from(v.percent) + i16::from(delta)).clamp(0, 100) as u8;
-                    let unmute = delta > 0;
-                    self.sys.volume = Some(audio::VolumeState {
-                        percent,
-                        muted: v.muted && !unmute,
-                    });
-                    let seq = VOLUME_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                    self.jobs.spawn(move || {
-                        let _guard = lock(&VOLUME_LOCK);
-                        if VOLUME_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq {
-                            return Msg::Nothing;
-                        }
-                        Msg::Volume(
-                            audio::set(&mut SystemRunner, percent, unmute)
-                                .map_err(|e| e.to_string()),
-                        )
-                    })
+                    self.set_volume(percent, delta > 0);
                 }
                 None => self.jobs.spawn(move || {
                     Msg::Volume(audio::step(&mut SystemRunner, delta).map_err(|e| e.to_string()))
                 }),
             },
+            Effect::SetVolume(percent) => self.set_volume(percent, percent > 0),
             Effect::ToggleMute => self.jobs.spawn(|| {
                 Msg::Volume(audio::toggle_mute(&mut SystemRunner).map_err(|e| e.to_string()))
             }),
@@ -2763,8 +3077,8 @@ impl ShellApp {
                 Msg::DebugSsh(mode, result.map_err(|e| e.to_string()))
             }),
             Effect::SetKeyboardLayout(layout) => {
-                let path = keyboard::environment_path(&self.home);
-                self.job(move |r| keyboard::apply_layout(r, &path, layout));
+                let paths = keyboard::environment_paths(&self.home);
+                self.job(move |r| keyboard::apply_layout(r, &paths, layout));
             }
             Effect::DebugPassword(pw) => self.jobs.spawn(move || {
                 use catostv_core::debug;
@@ -2830,6 +3144,8 @@ impl ShellApp {
             Effect::BtConnect(mac) => self.job(move |r| bluetooth::connect(r, &mac)),
             Effect::BtDisconnect(mac) => self.job(move |r| bluetooth::disconnect(r, &mac)),
             Effect::BtForget(mac) => self.job(move |r| bluetooth::remove(r, &mac)),
+            Effect::Wii(effect) => self.apply_wii(ctx, effect),
+            Effect::Service(effect) => self.apply_service(ctx, effect),
             Effect::VpnUp { uuid, name } => self.jobs.spawn(move || {
                 Msg::VpnDone(
                     catostv_core::vpn::up(&mut SystemRunner, &uuid, &name)
@@ -2991,6 +3307,7 @@ impl ShellApp {
                 self.leave_to_shell = true;
                 self.shell.go_home();
                 self.start_saver();
+                self.put_down.begin(Instant::now());
             }
             Effect::SetFinAutoplay(on) => {
                 self.prefs.fin_autoplay = on;
@@ -3996,15 +4313,12 @@ impl ShellApp {
     }
 
     fn handle_message(&mut self, ctx: &egui::Context, msg: Msg) {
-        // The phone remote and catostv-ctl come in here, not as input, so
-        // neither the shell's own check nor swayidle sees them: they wake
-        // a dark screen and end the screensaver here. A move or OK that
-        // only did that does nothing else, like a key on the screensaver.
+        // The Wii Remote, game controllers and catostv-ctl come in here, not
+        // as input, so neither the shell's own check nor swayidle sees them:
+        // they wake a dark screen and end the screensaver here. A move or OK
+        // that only did that does nothing else, like a key on the screensaver.
         if let Msg::Ipc(cmd, _) = &msg
-            && !matches!(
-                cmd,
-                ShellCommand::PadCaptured | ShellCommand::KeyCaptured(_)
-            )
+            && cmd.wakes()
             && (self.saver.is_some() || self.blank_since.is_some() || self.power.is_off())
         {
             self.saver = None;
@@ -4076,6 +4390,51 @@ impl ShellApp {
                     None => self.show_toast(ctx, "This app is unavailable"),
                 }
             }
+            Msg::Ipc(ShellCommand::WiiChanged, _) => self.wii.changed(),
+            Msg::Ipc(ShellCommand::WiiHand(look), _) => {
+                self.hand.tell(look, self.started.elapsed().as_secs_f64());
+                if look.is_none() {
+                    self.hover.left();
+                }
+                ctx.request_repaint();
+            }
+            Msg::Ipc(ShellCommand::WiiButton(button, down), _) => {
+                self.last_input = Instant::now();
+                let over = self.under_hand();
+                let views = self.views();
+                let media = self.visible_media();
+                let sctx = ShellContext {
+                    apps: &views,
+                    sys: &self.sys,
+                    prefs: &self.prefs,
+                    display: &self.display,
+                    media: &media,
+                };
+                let mut effects = self.shell.on_wii_button(button, down, &sctx);
+                // The test page only hears that A went down and up: pressing
+                // what the hand is on, on letting go of it, is done here.
+                // Beside the sheet is no button: people press A anywhere.
+                if button == Button::A && self.shell.wii_watch(&self.sys) == WiiWatch::Test {
+                    let pressed = self.hand_pressed.take();
+                    if down {
+                        self.hand_pressed = over.filter(|t| *t != Target::Outside);
+                    } else if let Some(t) = pressed.filter(|_| pressed == over) {
+                        effects.extend(self.shell.pointer(t, true, &sctx));
+                    }
+                }
+                for effect in effects {
+                    self.apply(ctx, effect);
+                }
+            }
+            Msg::WiiPair(search, event) => {
+                if self.wii.is_current(search) {
+                    // It is in the list of devices now.
+                    if matches!(event, PairEvent::Connected(_)) {
+                        self.refresh_soon();
+                    }
+                    self.shell.on_wii_pair(event);
+                }
+            }
             Msg::Ipc(ShellCommand::PadCaptured, _) => {
                 if let Some(code) = catostv_core::gamepad::read_captured() {
                     for e in self.shell.on_pad_captured(code) {
@@ -4096,6 +4455,11 @@ impl ShellApp {
             }
             Msg::Ipc(cmd, _) => {
                 self.mapper.reset();
+                self.hover.forget();
+                // The splash would hide what was asked for.
+                if cmd != ShellCommand::Reload {
+                    self.end_launch();
+                }
                 // Home, the power key and the like have already taken the
                 // window back to the CatosTV desktop (rc.xml).
                 self.over_app = None;
@@ -4200,6 +4564,10 @@ impl ShellApp {
                 // Home requests. Wait for its focus report without adding
                 // another half second after the app is ready.
                 self.show_app_when_ready(&front, Duration::ZERO);
+            }
+            Msg::AndroidFailed(e) => {
+                self.end_launch();
+                self.show_toast(ctx, &e);
             }
             Msg::Lifecycle(ev) => self.handle_lifecycle(ctx, ev),
             Msg::ApkDone(text) => {
@@ -4869,8 +5237,10 @@ impl ShellApp {
             self.catos_apps_checked_at = None;
         }
         let hidden_apps = std::mem::take(&mut self.sys.hidden_apps);
+        let wii = std::mem::take(&mut self.sys.wii);
         self.sys = s;
         self.sys.hidden_apps = hidden_apps;
+        self.sys.wii = wii;
         self.autostart_android(ctx);
         self.refresh_home_media();
         // A phone asking to pair gets a pop-up right away.
@@ -4893,10 +5263,15 @@ impl ShellApp {
     fn handle_lifecycle(&mut self, ctx: &egui::Context, ev: LifecycleEvent) {
         eprintln!("catostv: app lifecycle {ev:?}");
         let id = ev.id().to_string();
+        if let Some(service) = self.pending_forget.remove(&id) {
+            self.forget_website(ctx, &service);
+        }
         // The app ended: its launch screen too (its window may never have
         // been noticed).
+        let mut opening = false;
         if self.launching.as_ref().is_some_and(|(l, _)| *l == id) {
             self.launching = None;
+            opening = true;
         }
         if self.launch_end.as_ref().is_some_and(|(l, _)| *l == id) {
             self.launch_end = None;
@@ -4911,6 +5286,10 @@ impl ShellApp {
         match ev {
             LifecycleEvent::Closed { .. } if self.pending_restart.remove(&id) => {
                 if let Some(i) = self.apps.iter().position(|a| a.id == id) {
+                    // Opened while it was closing: this start is that one.
+                    if opening {
+                        self.launching = Some((id.clone(), Instant::now()));
+                    }
                     self.launch(ctx, i);
                 }
             }
@@ -5122,6 +5501,9 @@ impl eframe::App for ShellApp {
         for msg in self.jobs.drain() {
             self.handle_message(ctx, msg);
         }
+        if self.wii.catch_up(&mut self.sys) {
+            self.refresh_soon();
+        }
         if self.appliance
             && self.started.elapsed() >= Duration::from_secs(30)
             && self
@@ -5188,7 +5570,8 @@ impl eframe::App for ShellApp {
         let due = self
             .last_refresh
             .is_none_or(|t| t.elapsed().as_secs_f64() > every);
-        if due {
+        // (One that is asked for while another runs comes after it.)
+        if due && !self.refreshing {
             self.last_refresh = Some(Instant::now());
             self.refresh_system();
         }
@@ -5277,11 +5660,10 @@ impl eframe::App for ShellApp {
         }
         // Back from an app (no frames while it was in front): the idle
         // time starts now.
-        if focused && !self.was_focused
-            || lock(&self.watch)
-                .last_frame
-                .is_some_and(|t| t.elapsed() > Duration::from_secs(2))
-        {
+        let paused = lock(&self.watch)
+            .last_frame
+            .is_some_and(|t| t.elapsed() > Duration::from_secs(2));
+        if focused && !self.was_focused || paused {
             self.last_input = Instant::now();
         }
         // The window has the keys again (Home, or over the app): show
@@ -5330,30 +5712,42 @@ impl eframe::App for ShellApp {
             self.mapper
                 .map(&events, keys::now(&ctx), self.shell.text_mode())
         };
-        // Back or Home while the splash shows: it goes, nothing else happens.
         let mut actions = actions;
-        if self.launching.is_some()
-            && actions
-                .iter()
-                .any(|a| matches!(a, Action::Back | Action::Home))
-        {
-            actions.clear();
-            self.end_launch();
-        }
         if !actions.is_empty() || !self.pending_nav.is_empty() {
             self.keep_volume_panel();
         }
         let mut p = self.pointer.collect(&ctx);
+        self.pointer_at = p.moved_to.or(self.pointer_at);
+        let by_hand = self.hand.moves_pointer(mono);
+        if by_hand {
+            self.pointer.hide(&ctx);
+            if let Some(pos) = p.moved_to {
+                self.hand.moved(pos);
+            }
+        }
+        if self.mouse.takes(&p, by_hand) {
+            let _ = Control::Mouse.send();
+        }
         if quiet {
             p = Default::default();
             self.pending_nav.clear();
         }
+        if self.saver.is_some() {
+            // Nobody points at what is behind it.
+            p.moved_to = None;
+            p.moves = p.moves && self.put_down.is_back(Instant::now());
+            if !p.moves {
+                self.pointer.hide(&ctx);
+            }
+        }
         let touched = !actions.is_empty()
             || !self.pending_nav.is_empty()
-            || p.moved_to.is_some()
+            || p.moves
             || p.click.is_some()
             || p.back
-            || p.wheel != 0;
+            || p.wheel != 0
+            // The display is on again already.
+            || p.stirs && self.blank_since.is_some();
         if touched || !focused || self.over_app.is_some() {
             self.last_input = Instant::now();
         }
@@ -5371,6 +5765,26 @@ impl eframe::App for ShellApp {
             self.pending_nav.clear();
             p = Default::default();
             self.shell.go_home();
+        }
+        // Something else has lit the display: swayidle does when a film starts
+        // to play behind CatosTV, and a TV that is plugged in again is on. Or
+        // an app has had the screen.
+        if self.blank_since.is_some()
+            && (paused || self.power.lit_by_others() || lock(&self.watch).dark != Dark::Yes)
+        {
+            self.saver = None;
+            self.wake_display();
+            self.last_input = Instant::now();
+        }
+        if self.launching.is_some() {
+            actions.append(&mut self.pending_nav);
+            if std::mem::take(&mut p.back) {
+                actions.push(Action::Back);
+            }
+            (p.click, p.wheel) = (None, 0);
+            if while_opening(&mut actions) {
+                self.end_launch();
+            }
         }
         if self.saver_due() {
             self.start_saver();
@@ -5402,6 +5816,11 @@ impl eframe::App for ShellApp {
                 media: &media,
             };
             let nav = std::mem::take(&mut self.pending_nav);
+            let pressed = !actions.is_empty()
+                || !nav.is_empty()
+                || p.click.is_some()
+                || p.back
+                || p.wheel != 0;
             for action in actions.into_iter().chain(nav) {
                 effects.extend(self.shell.handle(action, &sctx));
             }
@@ -5410,23 +5829,33 @@ impl eframe::App for ShellApp {
             // the pointer over a list made it scroll by itself.
             // Hit rects are from the previous frame.
             // The pointer moving onto something focuses it (a tab shows its
-            // page), as in the rest of CatosTV a click is OK on it.
-            // Only a pointer that really moves picks things: coming back
-            // from an app under a resting pointer reports a move too (it
-            // would open the tab it rests on).
+            // page once the pointer stays), as in the rest of CatosTV a click
+            // is OK on it.
+            let now = Instant::now();
             if let Some(pos) = p.moved_to {
-                let moved = self
-                    .pointer_at
-                    .map_or(ctx.input(|i| i.time) > 1.5, |at| (at - pos).length() > 2.0);
-                self.pointer_at = Some(pos);
-                let over = view::hit_test(&self.hits, pos);
-                if moved
-                    && over != self.hover
-                    && let Some(t) = over
-                {
-                    effects.extend(self.shell.pointer(t, false, &sctx));
+                let over = view::hit_test(&self.hits, pos).map(Target::whole);
+                let settled = ctx.input(|i| i.time) > 1.5;
+                if let Some(t) = self.hover.moved(pos, over, settled) {
+                    if self.shell.turns_page(t) {
+                        self.hover.wait(now);
+                    } else {
+                        effects.extend(self.shell.pointer(t, false, &sctx));
+                    }
+                    // The remote ticks when the hand comes onto a button
+                    // (the service knows whether it should).
+                    if self.hand.is_here() && self.is_button(t) {
+                        let _ = Control::Hover.send();
+                    }
                 }
-                self.hover = over;
+            }
+            if let Some(t) = self.hover.stayed(now) {
+                effects.extend(self.shell.pointer(t, false, &sctx));
+            }
+            if pressed {
+                self.hover.forget();
+            }
+            if let Some(due) = self.hover.due() {
+                ctx.request_repaint_after(due.saturating_duration_since(now));
             }
             if let Some(pos) = p.click
                 && let Some(t) = view::hit_test(&self.hits, pos)
@@ -5449,6 +5878,7 @@ impl eframe::App for ShellApp {
         for e in effects {
             self.apply(&ctx, e);
         }
+        self.tick_wii(&ctx, focused);
         if self.shell.volume.is_none() {
             self.volume_until = None;
         } else if self.volume_until.is_some_and(|t| Instant::now() >= t) {
@@ -5703,6 +6133,20 @@ impl eframe::App for ShellApp {
             || self.animating()
             || now.duration_since(self.page_since).as_secs_f32() < 0.3;
         self.hits = c.take_hits();
+        if self.launching.is_some() {
+            // Its picture covers them.
+            self.hits.clear();
+        }
+        if self.saver.is_none() && !frame_blank {
+            let target = self.under_hand().is_some_and(|t| self.is_button(t));
+            let holds = self.shell.wii_watch(&self.sys) == WiiWatch::Test
+                && self.sys.wii.status.as_ref().is_some_and(|s| {
+                    let owner = s.remotes.iter().find(|r| r.owner);
+                    owner.is_some_and(|r| r.buttons.contains(Button::B))
+                });
+            let mono = self.started.elapsed().as_secs_f64();
+            self.hand.show(&c, mono, self.pointer_at, target, holds);
+        }
         self.fetch_fin_images();
         {
             let mut w = lock(&self.watch);
@@ -5886,5 +6330,223 @@ fn wait_for_window(want: &str, budget: Duration) -> bool {
             return false;
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_in_front_of_a_dark_home_screen() {
+        let mut w = Watch {
+            last_frame: Some(Instant::now()),
+            ..Watch::default()
+        };
+        assert!(!w.is_behind());
+        w.last_frame = Instant::now().checked_sub(2 * HIDDEN_AFTER);
+        assert!(w.is_behind());
+        w.dark = Dark::Yes;
+        assert!(!w.is_behind());
+        // Nor while the display comes on, nor before the next frame.
+        w.stirs();
+        assert!(w.dark == Dark::Ending && !w.is_behind());
+        assert!(w.is_back() && !w.is_behind());
+        // Behind an app everything is pressed in the app.
+        w.last_frame = Instant::now().checked_sub(2 * HIDDEN_AFTER);
+        w.stirs();
+        assert!(w.is_behind() && !w.is_back() && w.is_behind());
+    }
+
+    /// The shell as it runs, without a screen: frame after frame, with what is
+    /// pressed in each.
+    struct Tv {
+        app: ShellApp,
+        ctx: egui::Context,
+    }
+
+    impl Tv {
+        fn new() -> Self {
+            a_home_of_its_own();
+            let ctx = egui::Context::default();
+            let mut app = ShellApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+            // This computer isn't the TV: it is not asked for anything.
+            app.refreshing = true;
+            app.playback_reading = true;
+            app.power = display::PowerSwitch::with_worker(|_| {});
+            let mut tv = Self { app, ctx };
+            tv.runs_for(0.1);
+            tv
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let size = egui::vec2(1280.0, 720.0);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            };
+            let mut out = self.ctx.clone().run_ui(input, |ui| {
+                use eframe::App;
+                let mut frame = eframe::Frame::_new_kittest();
+                self.app.logic(&ui.ctx().clone(), &mut frame);
+                self.app.ui(ui, &mut frame);
+            });
+            out.textures_delta.clear();
+        }
+
+        fn runs_for(&mut self, secs: f64) {
+            let t0 = Instant::now();
+            while t0.elapsed().as_secs_f64() < secs {
+                self.frame(vec![]);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// Nobody has pressed anything for a minute.
+        fn goes_black(&mut self) {
+            self.app.last_input = ago(61);
+            self.frame(vec![]);
+            assert!(self.app.blank_since.is_some());
+        }
+
+        /// Two seconds later its display is off, and nothing is drawn.
+        fn goes_off(&mut self) {
+            self.goes_black();
+            self.app.blank_since = Some(ago(2));
+            self.frame(vec![]);
+            assert!(self.app.power.is_off());
+            lock(&self.app.watch).last_frame = Some(ago(60));
+        }
+
+        fn opened_or_moved(&self) -> bool {
+            self.app.shell.files.is_some() || self.app.shell.moving
+        }
+    }
+
+    fn ago(secs: u64) -> Instant {
+        let long = Duration::from_secs(secs);
+        Instant::now().checked_sub(long).expect("up for a minute")
+    }
+
+    /// Not that of whoever runs these tests. It is thrown away with the
+    /// programs that are built for them.
+    fn a_home_of_its_own() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let built = std::env::current_exe().unwrap();
+            let home = built.with_file_name("catostv-shell-test");
+            let _ = std::fs::remove_dir_all(&home);
+            let config = home.join(".config/catostv");
+            std::fs::create_dir_all(&config).unwrap();
+            std::fs::create_dir_all(home.join("run")).unwrap();
+            let apps = "[[app]]\nname = \"Files\"\ncommand = \"catostv:files\"\n\
+                        [[app]]\nname = \"Catfyn\"\ncommand = \"catostv:fin\"\n";
+            std::fs::write(config.join("apps.toml"), apps).unwrap();
+            // The other theme fetches a picture.
+            let prefs = "theme = flat\nscreensaver = false\nscreensaver_minutes = 1\n";
+            std::fs::write(config.join("ui.conf"), prefs).unwrap();
+            // SAFETY: nothing else reads the environment meanwhile: every
+            // shell here is made after this.
+            unsafe {
+                std::env::set_var("HOME", &home);
+                std::env::set_var("XDG_RUNTIME_DIR", home.join("run"));
+                std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+                std::env::set_var("XDG_STATE_HOME", home.join("state"));
+                std::env::set_var("XDG_CACHE_HOME", home.join("cache"));
+                std::env::set_var("XDG_DATA_HOME", home.join("data"));
+                std::env::remove_var("CATOSTV_APPLIANCE");
+                std::env::remove_var("WAYLAND_DISPLAY");
+            }
+        });
+    }
+
+    /// OK, and a click on the first app.
+    fn presses(tv: &Tv) -> [[egui::Event; 2]; 2] {
+        let on_files = |(_, t): &&(Rect, Target)| matches!(t, Target::Rail(0));
+        let files = tv.app.hits.iter().find(on_files).unwrap().0.center();
+        let key = |pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: files,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        [[true, false].map(key), [true, false].map(button)]
+    }
+
+    #[test]
+    fn what_lights_a_dark_tv_does_nothing_else() {
+        let lights = |off: bool, held: f64, which: usize| {
+            let mut tv = Tv::new();
+            let [down, up] = presses(&tv)[which].clone();
+            let what = format!("{down:?}, off: {off}, held: {held}");
+            if off {
+                tv.goes_off()
+            } else {
+                tv.goes_black()
+            }
+            tv.frame(vec![down.clone()]);
+            tv.runs_for(held);
+            tv.frame(vec![up.clone()]);
+            tv.runs_for(0.05);
+            assert!(tv.app.blank_since.is_none(), "lights it: {what}");
+            assert!(!tv.opened_or_moved(), "{what}");
+            let again = |tv: &mut Tv| {
+                tv.frame(vec![down.clone()]);
+                tv.frame(vec![up.clone()]);
+                tv.frame(vec![]);
+            };
+            if held < 1.0 {
+                again(&mut tv);
+                assert!(!tv.opened_or_moved(), "nobody sees it yet: {what}");
+                tv.runs_for(1.1 - held);
+            }
+            again(&mut tv);
+            assert!(tv.app.shell.files.is_some(), "then it works: {what}");
+        };
+        std::thread::scope(|s| {
+            for off in [false, true] {
+                // Tapped, or held until the picture is there.
+                for held in [0.05, 1.2] {
+                    for which in 0..2 {
+                        s.spawn(move || lights(off, held, which));
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_dark_tv_that_something_else_has_lit_shows_home() {
+        // The TV was plugged in again a moment after it went off.
+        let mut tv = Tv::new();
+        tv.goes_off();
+        lock(&tv.app.watch).last_frame = Some(Instant::now());
+        tv.runs_for(1.7);
+        assert!(tv.app.blank_since.is_none() && !tv.app.power.is_off());
+        // Shift, which only the compositor tells of. The picture is black, and
+        // then the display is off.
+        for off in [false, true] {
+            let mut tv = Tv::new();
+            if off {
+                tv.goes_off()
+            } else {
+                tv.goes_black()
+            }
+            lock(&tv.app.watch).last_frame = Some(Instant::now());
+            tv.frame(vec![]);
+            assert!(tv.app.blank_since.is_some(), "nobody there, off: {off}");
+            lock(&tv.app.watch).stirs();
+            tv.app.power.waker()();
+            tv.frame(vec![]);
+            assert!(tv.app.blank_since.is_none(), "off: {off}");
+        }
     }
 }

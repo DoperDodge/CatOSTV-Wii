@@ -215,11 +215,17 @@
       <!-- End TV output window placement -->
     </windowRule>
 
-    <!-- CatosTV's own windows (app_id catostv-shell) stay on the CatosTV desktop.
-         This rule comes after the catch-all so it wins. -->
-    <windowRule identifier="catostv-*" serverDecoration="no">
+    <!-- CatosTV's own window (app_id catostv-shell) stays on the CatosTV desktop.
+         This rule comes after the catch-all so it wins. It is for that one
+         window only: Files plays films in one called catostv-files-player,
+         and an app on this desktop cannot be left with Home. The catch-all took
+         the focus from the window, and labwc does not give it back for a
+         move to the desktop that is shown already: without Focus a keyboard
+         does nothing on Home until the first app has been opened. -->
+    <windowRule identifier="catostv-shell" serverDecoration="no">
       <action name="SendToDesktop" to="1" follow="yes" />
       <action name="SetDecorations" decorations="none" />
+      <action name="Focus" />
     </windowRule>
 
     <!-- Nobody gets server-side decorations. -->

@@ -648,10 +648,21 @@ pub fn plan(cfg: &InstallConfig) -> Result<Plan> {
         // this ISO's day, else the fastest mirrors); a newer release's files
         // replace the ISO's. pacstrap copies the pinned list into the new
         // system. See updates::prepare_live.
+        //
+        // And pacman gets the keys it checks packages with. The live system
+        // makes them at boot, but only once a time server has set the clock:
+        // never on a network that blocks those, and then all packages would be
+        // refused after they were loaded. (Waits if it is under way, and does
+        // nothing if it is done.)
         step(
             "Checking for updates",
             false,
             vec![
+                Op::run(Cmd::new("systemctl").args([
+                    "start",
+                    "--job-mode=ignore-dependencies",
+                    "pacman-init.service",
+                ])),
                 // releng's own reflector.service may still be rewriting the
                 // same file from boot; stop it first.
                 Op::try_run(Cmd::new("systemctl").args(["stop", "reflector.service"])),
@@ -710,8 +721,7 @@ pub fn plan(cfg: &InstallConfig) -> Result<Plan> {
             vec![
                 Op::run(
                     Cmd::new("mkfs.fat")
-                        .args(["-F", "32", "-n", ESP_LABEL, &esp])
-                        .timeout(SLOW),
+                        .args(["-F", "32", "-n", ESP_LABEL, &esp]),
                 ),
                 Op::run(
                     Cmd::new("mkfs.ext4")
@@ -858,7 +868,7 @@ pub fn plan(cfg: &InstallConfig) -> Result<Plan> {
                     path: m("/etc/locale.gen"),
                     line: format!("{LOCALE} UTF-8"),
                 },
-                Op::run(chroot(["locale-gen"]).timeout(SLOW)),
+                Op::run(chroot(["locale-gen"])),
                 Op::AssertExists(m(&format!("/usr/share/zoneinfo/{tz}"))),
                 Op::run(chroot([
                     "ln".to_string(),
@@ -912,7 +922,7 @@ pub fn plan(cfg: &InstallConfig) -> Result<Plan> {
             "Making it bootable",
             true,
             vec![
-                Op::run(chroot(["bootctl", "install"]).timeout(SLOW)),
+                Op::run(chroot(["bootctl", "install"])),
                 Op::Write {
                     path: m("/boot/loader/loader.conf"),
                     contents: loader_conf(),
@@ -1532,7 +1542,7 @@ mod tests {
                 .contains(&Op::Check(Check::DiskEligible("/dev/nvme0n1".into())))
         );
         // Before the first destructive step only the (tolerated) update
-        // check runs.
+        // check runs, and pacman gets its keys.
         let first_destructive = p.steps.iter().position(|s| s.destructive).unwrap();
         assert_eq!(first_destructive, 2);
         assert!(matches!(
@@ -1540,13 +1550,44 @@ mod tests {
             Some(Op::Run { cmd, allow_fail: true, .. })
                 if cmd.program.ends_with("catostv-diag") && cmd.args == ["install-prepare"]
         ));
-        assert!(p.steps[1].ops.iter().all(|o| matches!(
-            o,
-            Op::Run {
-                allow_fail: true,
+        let must: Vec<String> = (p.steps[1].ops.iter())
+            .filter_map(|o| match o {
+                Op::Run {
+                    allow_fail: true, ..
+                } => None,
+                o => Some(o.describe()),
+            })
+            .collect();
+        assert_eq!(
+            must,
+            ["$ systemctl start --job-mode=ignore-dependencies pacman-init.service"]
+        );
+    }
+
+    /// Without its keys pacman refuses every package, after they were loaded
+    /// and long after the disk was erased.
+    #[test]
+    fn without_pacmans_keys_the_disk_stays_as_it_is() {
+        let p = plan(&cfg("/dev/vda")).unwrap();
+        let mut host = MemHost {
+            failing_command: Some(("systemctl", "Job for pacman-init.service failed")),
+            ..MemHost::default()
+        };
+        let mut events = Vec::new();
+        assert!(execute(&p, &mut host, &mut |e| events.push(e)).is_err());
+        assert!(matches!(
+            events.last().unwrap(),
+            InstallEvent::Failed {
+                disk_modified: false,
                 ..
             }
-        )));
+        ));
+        assert!(
+            !host
+                .ran
+                .iter()
+                .any(|c| c.starts_with("sgdisk") || c.starts_with("wipefs"))
+        );
     }
 
     #[test]
@@ -2040,12 +2081,18 @@ mod tests {
     #[test]
     fn install_commands_get_time_for_slow_disks() {
         // Copying CatosTV's files ran into the 4 s query default on a slow
-        // machine. Every install command has minutes unless it set a time.
+        // machine, making the languages into 45 s. Every install command has
+        // minutes; the few that may fail can have less.
         let p = plan(&cfg("/dev/vda")).unwrap();
         for step in &p.steps {
             for op in &step.ops {
-                if let Op::Run { cmd, .. } = op {
-                    assert!(cmd.timeout >= SLOW, "{}: {}", step.label, cmd.display());
+                if let Op::Run { cmd, allow_fail } = op {
+                    let least = if *allow_fail {
+                        SLOW
+                    } else {
+                        Duration::from_secs(600)
+                    };
+                    assert!(cmd.timeout >= least, "{}: {}", step.label, cmd.display());
                 }
             }
         }

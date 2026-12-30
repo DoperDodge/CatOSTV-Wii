@@ -66,6 +66,11 @@ pleasant on a TV. Phone-only apps open but may expect a touch screen.
   Android apps resume where you left them.
 - **Controllers**: while an Android app or game is in front, every button
   goes to it, except **Guide**, which is always CatosTV's Home.
+- **Wii Remote**: the D-pad, A and B work like those of a TV remote. For apps
+  that want a finger or a mouse, give them the profile *Pointer and mouse*, for
+  games *Game controller*
+  ([Wii Remote](MANUAL.md#wii-remote) → Buttons → *Profiles for single apps*).
+  The pointer is Android's own arrow, not CatosTV's hand.
 - **Quick settings** (F10, or the TV remote's Settings key) work over
   Android apps too: volume, Wi-Fi, Bluetooth, and *Back to app* / *Close*.
 - **Uninstalling**: hold OK on the app's tile → **Uninstall**.
@@ -99,7 +104,11 @@ pleasant on a TV. Phone-only apps open but may expect a touch screen.
   (see *Google Play certification* above). SmartTube, Jellyfin, Plex,
   Kodi, Twitch and most free and live TV apps play normally. Apps that
   insist on hardware protection, such as Netflix, Prime Video and Disney+,
-  refuse to play, keep loading or drop to low quality.
+  refuse to play, keep loading or drop to low quality. Registering the TV
+  doesn't change that: it isn't the certification these services ask for.
+  **Store → Streaming services** shows the way for each service, and
+  [this page](docs/STREAMING-SERVICES.md) says why some are blocked and what
+  helps instead.
 - **Casting to Android apps**: Android's built-in Chromecast receiver isn't
   available. CatosTV's own casting (DLNA, YouTube "link with TV") still
   works. See the [manual](MANUAL.md#your-phone).

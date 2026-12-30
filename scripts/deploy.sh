@@ -153,6 +153,7 @@ if [ "$OVERLAY" = 1 ]; then
   fi
   sudo systemctl daemon-reload
   command -v dconf >/dev/null && sudo dconf update || true
+  sudo /usr/local/lib/catostv/wii-cursors || true
   sudo udevadm control --reload || true
   # Virtual keyboard for the remotes (70-catostv-uinput.rules).
   sudo modprobe uinput 2>/dev/null || true
@@ -273,25 +274,29 @@ PY
   fi
 fi
 if [ "$SESSION" = 1 ]; then
-  # `systemctl restart greetd` alone can leave the old labwc running (it
-  # then keeps the screen and the new session shows black): end the TV
-  # account's session first.
-  echo "restarting the TV session"
   # Stop Android first and wait for it.
   sudo -u catostv XDG_RUNTIME_DIR=/run/user/$(id -u catostv) timeout 20 waydroid session stop 2>/dev/null || true
   for _ in $(seq 1 20); do
     [ "$(sudo lxc-info -P /var/lib/waydroid/lxc -n waydroid -sH 2>/dev/null)" = RUNNING ] || break
     sleep 1
   done
-  sudo systemctl stop greetd
-  sudo loginctl terminate-user catostv 2>/dev/null || true
-  sleep 2
-  sudo pkill -9 -u catostv 2>/dev/null || true
-  sudo systemctl start greetd
 else
   sudo pkill -x catostv-shell || true
   for d in catostv-inputd catostv-cecd catostv-castd catostv-remoted; do sudo pkill -x "$d" || true; done
 fi
 sudo rm -rf "$STAGE"
 echo "done: $(catostv-diag version 2>/dev/null || echo installed)"
+if [ "$SESSION" = 1 ]; then
+  # `systemctl restart greetd` alone can leave the old labwc running (it
+  # then keeps the screen and the new session shows black): end the TV
+  # account's session first. This login usually is one of them and ends too,
+  # so a unit of the system does it, or nobody would start greetd again.
+  echo "restarting the TV session"
+  sudo systemd-run --quiet --collect sh -c 'sleep 1
+    systemctl stop greetd
+    loginctl terminate-user catostv
+    sleep 2
+    pkill -9 -u catostv
+    systemctl start greetd'
+fi
 REMOTE

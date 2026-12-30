@@ -62,6 +62,7 @@ pub const SLEEP_QUIET_SECS: f64 = 6.0;
 pub struct WakeGuard {
     gap: Option<f64>,
     woke_at: Option<f64>,
+    lit_at: Option<f64>,
 }
 
 impl WakeGuard {
@@ -78,8 +79,15 @@ impl WakeGuard {
         woke
     }
 
+    /// Only the display was off. It comes back, and nobody sees yet what they
+    /// press.
+    pub fn lit(&mut self, mono: f64) {
+        self.lit_at = Some(mono);
+    }
+
     pub fn input_blocked(&self, mono: f64) -> bool {
-        self.woke_at.is_some_and(|w| mono - w < INPUT_QUIET_SECS)
+        let quiet = |since: Option<f64>| since.is_some_and(|t| mono - t < INPUT_QUIET_SECS);
+        quiet(self.woke_at) || quiet(self.lit_at)
     }
 
     pub fn sleep_blocked(&self, mono: f64) -> bool {
@@ -117,5 +125,9 @@ mod tests {
         assert!(!g.sleep_blocked(17.2));
         // Only once per sleep.
         assert!(!g.observe(161.2, 11.2));
+        // The display was off, nothing else: Sleep can be chosen at once.
+        g.lit(30.0);
+        assert!(g.input_blocked(30.9) && !g.sleep_blocked(30.9));
+        assert!(!g.input_blocked(31.1));
     }
 }

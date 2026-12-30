@@ -688,7 +688,7 @@ fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
 
 /// Replace `path` with `text` through a new file beside it (mode `mode`),
 /// so a reader sees the old or the new content, never a mix.
-fn write_atomic(path: &Path, text: &str, mode: u32) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, text: &str, mode: u32) -> Result<()> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())

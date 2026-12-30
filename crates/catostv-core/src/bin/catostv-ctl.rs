@@ -77,10 +77,9 @@ fn adjust_brightness(increase: bool) -> catostv_core::error::Result<()> {
 }
 
 fn prepare_cast() {
-    use catostv_core::{env, mpv, playback::Source, uinput};
+    use catostv_core::{display, env, mpv, playback::Source, uinput};
     let mut r = SystemRunner;
-    let _ = ipc::send(ShellCommand::Wake);
-    let _ = r.run(&Cmd::new("wlopm").args(["--on", "*"]));
+    display::light_for_cast(&mut r);
     for source in [Source::Catfyn, Source::Cast, Source::Player] {
         let _ = mpv::ipc_request(
             &env::runtime_dir().join(source.socket()),
@@ -211,7 +210,7 @@ fn main() {
     }
     // A key code only comes through `mapped-key` above; `key-captured` is
     // catostv-inputd's alone.
-    let Some(cmd) = ShellCommand::parse(&arg).filter(|c| !c.has_code()) else {
+    let Some(cmd) = ShellCommand::parse(&arg).filter(|c| !c.has_code() && !c.is_wii()) else {
         eprintln!("{}", ShellCommand::usage());
         std::process::exit(2);
     };

@@ -14,6 +14,7 @@
 use crate::apps::AppEntry;
 use crate::error::{Error, Result};
 use crate::process::{SIGKILL, SIGTERM, signal_group};
+use crate::wiimote;
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -219,6 +220,8 @@ impl AppManager {
         let child = Command::new(&argv[0])
             .args(&argv[1..])
             .env("CATOSTV_APP_ID", &app.id)
+            // The hand of a Wii Remote, where it is the pointer now.
+            .envs(wiimote::theme::for_apps().map(|t| ("XCURSOR_THEME", t)))
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr)

@@ -17,6 +17,10 @@
 //! can turn this off or swap A/B (`~/.config/catostv/ui.conf`, re-read every
 //! few seconds).
 //!
+//! Wii Remotes have a service of their own (`inputd/wiimote.rs`): the hand
+//! that follows the sensor bar, their buttons, Nunchuk and Classic
+//! Controller (`catostv_core::wiimote`). Nothing else here reads them.
+//!
 //! Mouse mode (`catostv_core::cursor`): while the shell says it is on for
 //! the Linux app in front, this program holds the keyboards and remotes,
 //! moves a virtual mouse with the arrows (OK clicks, held OK is the right
@@ -40,6 +44,10 @@
 
 #[path = "inputd/bluetooth.rs"]
 mod bluetooth;
+#[path = "inputd/tv.rs"]
+mod tv;
+#[path = "inputd/wiimote.rs"]
+mod wiimote;
 
 use catostv_core::cursor::{self, Click, Clicker, Dir, Motion, Role};
 use catostv_core::evdev::{self, DeviceMsg, ScanNotice, Watcher};
@@ -105,8 +113,11 @@ fn main() {
         print_devices(&watcher);
         return;
     }
-    if !dry_run && let Err(e) = bluetooth::start(dev_dir.into(), sys_dir.into()) {
+    if !dry_run && let Err(e) = bluetooth::start(dev_dir.clone().into(), sys_dir.clone().into()) {
         log(&format!("could not watch Bluetooth remotes: {e}"));
+    }
+    if !dry_run && let Err(e) = wiimote::start(dev_dir.into(), sys_dir.into()) {
+        log(&format!("could not watch Wii Remotes: {e}"));
     }
     run(&mut watcher, dry_run);
 }
@@ -118,7 +129,9 @@ fn print_devices(watcher: &Watcher) {
         return;
     }
     for d in devices {
-        let status = if !d.is_interesting() {
+        let status = if catostv_core::wiimote::device::Node::of(&d.name).is_some() {
+            "WII   ".to_string()
+        } else if !d.is_interesting() {
             "skip  ".to_string()
         } else {
             // Non-blocking so a FIFO test fixture cannot hang the listing.
@@ -214,7 +227,7 @@ fn notify(title: &str, body: &str) {
         "-a".to_string(),
         "CatosTV".to_string(),
         "-t".to_string(),
-        "4000".to_string(),
+        cursor::NOTE.as_millis().to_string(),
         "-p".to_string(),
     ];
     if let Some(id) = std::fs::read_to_string(&id_path)
@@ -267,6 +280,8 @@ struct Mouse {
     scroll_rest: (f64, f64),
     last_frame: Option<f64>,
     next_check: Option<Instant>,
+    /// Who has been told how the pointer works.
+    told: cursor::Told,
 }
 
 impl Mouse {
@@ -318,12 +333,21 @@ impl Mouse {
                 m.reset();
             }
             log("mouse mode on");
-            notify(
-                "Mouse pointer on",
-                "Arrows move it, OK clicks, Back turns it off.",
-            );
+            if self.told.on(uinput::front_app(), now) {
+                // (With a Wii Remote that points, arrows and Back are the app's.)
+                let points = catostv_core::wiimote::status::Status::read()
+                    .is_some_and(|s| s.main().is_some_and(|r| r.points));
+                notify(
+                    "Mouse pointer on",
+                    if points {
+                        "Point with the Wii Remote, OK clicks."
+                    } else {
+                        "Arrows move it, OK clicks, Back turns it off."
+                    },
+                );
+            }
         } else if !want && self.on {
-            self.leave(watcher, pads, false);
+            self.leave(watcher, pads, cursor::has_ended());
         }
         if self.on {
             self.hold_all(watcher);
@@ -375,6 +399,7 @@ impl Mouse {
         self.rest = (0.0, 0.0);
         self.scroll_rest = (0.0, 0.0);
         self.last_frame = None;
+        self.told.off(by_user, Instant::now());
         log(if by_user {
             "mouse mode off (by the user)"
         } else {

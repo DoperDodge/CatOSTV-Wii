@@ -10,7 +10,7 @@
 //! refresh, disk, globe, spark, store, android, cast, keyboard, palette,
 //! phone, remote, download, trash, usb, plus, close, back, headphones,
 //! sun, cloud, rain, snow, storm, fog, clock, timer, info, chip, hdr,
-//! sync, image, key, terminal, pin, restart.
+//! sync, image, key, terminal, pin, restart, sensor-bar, target.
 //! Anything else is drawn as a monogram.
 
 use crate::canvas::Canvas;
@@ -622,6 +622,25 @@ pub fn draw<H: Copy>(c: &Canvas<H>, name: &str, cx: f32, cy: f32, size: f32, col
                 w,
                 color,
             );
+        }
+        // Two groups of infrared lights in a long bar.
+        "sensor-bar" => {
+            let (x0, y0) = at(-0.95, 0.12);
+            c.outline(c.r(x0, y0, 1.9 * u, 0.46 * u), 0.2 * u, w, color);
+            for side in [-0.58, 0.58] {
+                let (x, y) = at(side, 0.35);
+                c.circle(x, y, w * 0.75, color);
+                let (x, y) = at(side, -0.02);
+                c.polyline(&arc(x, y, 0.34 * u, -PI * 0.78, -PI * 0.22, 8), w, color);
+                c.polyline(&arc(x, y, 0.68 * u, -PI * 0.7, -PI * 0.3, 8), w, color);
+            }
+        }
+        "target" => {
+            c.ring(cx, cy, 0.62 * u, w, color);
+            c.circle(cx, cy, w * 1.05, color);
+            for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                c.segment(at(dx * 0.62, dy * 0.62), at(dx * 0.98, dy * 0.98), w, color);
+            }
         }
         // Full screen: two corner brackets pointing out / in.
         "expand" => {

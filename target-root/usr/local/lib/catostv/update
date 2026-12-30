@@ -99,14 +99,15 @@ def version_key(v):
 
 def main():
     state("running", "Checking the update")
-    url = None
+    config = {}
     try:
         for line in open(CONFIG):
             k, _, v = line.strip().partition("=")
-            if k.strip() == "url" and not line.lstrip().startswith("#"):
-                url = v.strip()
+            if not line.lstrip().startswith("#"):
+                config.setdefault(k.strip(), v.strip())
     except OSError:
         pass
+    url = config.get("url")
     if not url or not re.match(r"^https?://", url):
         fail("Updates aren't set up yet")
     if not os.path.exists(KEYRING):
@@ -139,6 +140,9 @@ def main():
     if version_key(version) <= version_key(current):
         state("done", current)
         return
+    # It would replace this edition and take what it adds away.
+    if m.get("edition", "") != config.get("edition", ""):
+        fail("This release is for another edition of CatosTV")
 
     state("running", f"Downloading CatosTV {version}")
     pkg = f"{WORK}/catostv.tar.zst"

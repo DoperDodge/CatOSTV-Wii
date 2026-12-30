@@ -1,30 +1,20 @@
 //! Which app windows exist, and bringing one to the front, through the
 //! compositor's `zwlr_foreign_toplevel_management_v1` protocol (labwc
-//! implements it). A tiny std-only Wayland client: it speaks the wire
-//! protocol over the compositor socket, binds `wl_seat` and the toplevel
-//! manager, reads the window list, and can ask for one window to be
-//! activated (labwc raises and focuses it, switching to its desktop).
+//! implements it). A small Wayland client ([`crate::wayland`]): it binds
+//! `wl_seat` and the toplevel manager, reads the window list, and can ask
+//! for one window to be activated (labwc raises and focuses it, switching
+//! to its desktop).
 //!
 //! Why: every app shares the App desktop, and switching to it showed
 //! whichever window was on top, FreeTube instead of the Android app you
 //! had just opened.
-//!
-//! Wire format (wayland.freedesktop.org, "Wire Format"): each message is
-//! `object id: u32`, `size << 16 | opcode: u32`, then arguments; `uint`,
-//! `object` and `new_id` are 32-bit, a string is its length including the
-//! NUL then the bytes padded to 4, an array is its byte length then the
-//! bytes padded to 4. Little-endian on all CatosTV targets.
 
 use crate::error::{Error, Result};
-use std::io::{Read, Write};
+use crate::wayland::{Arg, Conn, DISPLAY, REGISTRY, connect, rd_str, rd_u32, rd_u32_array};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
-use std::time::Duration;
 
 pub const MANAGER_INTERFACE: &str = "zwlr_foreign_toplevel_manager_v1";
 
-const DISPLAY: u32 = 1;
-const REGISTRY: u32 = 2;
 /// zwlr_foreign_toplevel_handle_v1 `state` values.
 const STATE_MINIMIZED: u32 = 1;
 const STATE_ACTIVATED: u32 = 2;
@@ -49,155 +39,6 @@ pub enum WindowAction {
     Close,
     Minimize,
     Fullscreen(bool),
-}
-
-enum Arg<'a> {
-    U(u32),
-    S(&'a str),
-}
-
-struct Conn {
-    s: UnixStream,
-    buf: Vec<u8>,
-    next_id: u32,
-}
-
-fn rd_u32(b: &[u8], at: usize) -> Option<u32> {
-    b.get(at..at + 4)
-        .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
-}
-
-/// A string argument at `*at`; advances `*at`.
-fn rd_str(b: &[u8], at: &mut usize) -> Option<String> {
-    let len = rd_u32(b, *at)? as usize;
-    *at += 4;
-    if len == 0 {
-        return Some(String::new());
-    }
-    let s = b.get(*at..*at + len - 1)?;
-    *at += len.div_ceil(4) * 4;
-    Some(String::from_utf8_lossy(s).into_owned())
-}
-
-/// An array of u32 at `*at`; advances `*at`.
-fn rd_u32_array(b: &[u8], at: &mut usize) -> Option<Vec<u32>> {
-    let len = rd_u32(b, *at)? as usize;
-    *at += 4;
-    let data = b.get(*at..*at + len)?;
-    *at += len.div_ceil(4) * 4;
-    Some(
-        data.as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| u32::from_le_bytes(c))
-            .collect(),
-    )
-}
-
-fn encode(obj: u32, op: u16, args: &[Arg]) -> Vec<u8> {
-    let mut body = Vec::new();
-    for a in args {
-        match a {
-            Arg::U(v) => body.extend_from_slice(&v.to_le_bytes()),
-            Arg::S(s) => {
-                let len = s.len() as u32 + 1;
-                body.extend_from_slice(&len.to_le_bytes());
-                body.extend_from_slice(s.as_bytes());
-                body.push(0);
-                while body.len() % 4 != 0 {
-                    body.push(0);
-                }
-            }
-        }
-    }
-    let size = (8 + body.len()) as u32;
-    let mut msg = Vec::with_capacity(size as usize);
-    msg.extend_from_slice(&obj.to_le_bytes());
-    msg.extend_from_slice(&((size << 16) | op as u32).to_le_bytes());
-    msg.extend_from_slice(&body);
-    msg
-}
-
-impl Conn {
-    fn new(s: UnixStream) -> Self {
-        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
-        let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
-        Self {
-            s,
-            buf: Vec::new(),
-            next_id: REGISTRY + 1,
-        }
-    }
-
-    fn send(&mut self, obj: u32, op: u16, args: &[Arg]) -> Result<()> {
-        self.s
-            .write_all(&encode(obj, op, args))
-            .map_err(|e| Error::msg(format!("compositor connection: {e}")))
-    }
-
-    fn new_id(&mut self) -> u32 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
-    }
-
-    /// Next message: (object, opcode, arguments).
-    fn read_msg(&mut self) -> Result<(u32, u16, Vec<u8>)> {
-        loop {
-            if self.buf.len() >= 8 {
-                let obj = rd_u32(&self.buf, 0).unwrap_or(0);
-                let word = rd_u32(&self.buf, 4).unwrap_or(0);
-                let size = (word >> 16) as usize;
-                if size < 8 {
-                    return Err(Error::msg("bad message from the compositor"));
-                }
-                if self.buf.len() >= size {
-                    let args = self.buf[8..size].to_vec();
-                    self.buf.drain(..size);
-                    return Ok((obj, (word & 0xffff) as u16, args));
-                }
-            }
-            let mut chunk = [0u8; 4096];
-            let n = self
-                .s
-                .read(&mut chunk)
-                .map_err(|e| Error::msg(format!("compositor connection: {e}")))?;
-            if n == 0 {
-                return Err(Error::msg("the compositor closed the connection"));
-            }
-            self.buf.extend_from_slice(&chunk[..n]);
-        }
-    }
-
-    /// `wl_display.sync`, then hand every message to `on` until the
-    /// callback fires.
-    fn roundtrip(&mut self, mut on: impl FnMut(u32, u16, &[u8])) -> Result<()> {
-        let cb = self.new_id();
-        self.send(DISPLAY, 0, &[Arg::U(cb)])?;
-        loop {
-            let (obj, op, args) = self.read_msg()?;
-            if obj == cb && op == 0 {
-                return Ok(());
-            }
-            if obj == DISPLAY && op == 0 {
-                let mut at = 8;
-                let msg = rd_str(&args, &mut at).unwrap_or_default();
-                return Err(Error::msg(format!("compositor error: {msg}")));
-            }
-            on(obj, op, &args);
-        }
-    }
-}
-
-/// The compositor socket of this session (`$WAYLAND_DISPLAY`, relative to
-/// `$XDG_RUNTIME_DIR`; default `wayland-0`).
-pub fn socket_path() -> Option<PathBuf> {
-    let name = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
-    let p = PathBuf::from(&name);
-    if p.is_absolute() {
-        return Some(p);
-    }
-    Some(PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join(name))
 }
 
 /// Windows plus the ids needed to act on them.
@@ -286,11 +127,6 @@ fn session(s: UnixStream) -> Result<Session> {
         seat,
         windows,
     })
-}
-
-fn connect() -> Result<UnixStream> {
-    let p = socket_path().ok_or_else(|| Error::msg("XDG_RUNTIME_DIR is not set"))?;
-    UnixStream::connect(&p).map_err(|e| Error::msg(format!("{}: {e}", p.display())))
 }
 
 /// Every app window, in the compositor's order.
@@ -512,45 +348,13 @@ pub fn is_fullscreen(want: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wayland::fake::{Fake, pair};
 
-    /// A scripted compositor on the other end of a socket pair.
-    struct Fake {
-        s: UnixStream,
-        buf: Vec<u8>,
+    trait Windows {
+        fn handshake(&mut self);
     }
 
-    impl Fake {
-        fn read(&mut self) -> (u32, u16, Vec<u8>) {
-            loop {
-                if self.buf.len() >= 8 {
-                    let size = (rd_u32(&self.buf, 4).unwrap() >> 16) as usize;
-                    if self.buf.len() >= size {
-                        let obj = rd_u32(&self.buf, 0).unwrap();
-                        let op = (rd_u32(&self.buf, 4).unwrap() & 0xffff) as u16;
-                        let args = self.buf[8..size].to_vec();
-                        self.buf.drain(..size);
-                        return (obj, op, args);
-                    }
-                }
-                let mut c = [0u8; 1024];
-                let n = self.s.read(&mut c).unwrap();
-                assert!(n > 0, "client hung up");
-                self.buf.extend_from_slice(&c[..n]);
-            }
-        }
-        fn send(&mut self, obj: u32, op: u16, args: &[Arg]) {
-            self.s.write_all(&encode(obj, op, args)).unwrap();
-        }
-        fn send_array(&mut self, obj: u32, op: u16, vals: &[u32]) {
-            let mut body = ((vals.len() * 4) as u32).to_le_bytes().to_vec();
-            for v in vals {
-                body.extend_from_slice(&v.to_le_bytes());
-            }
-            let mut m = obj.to_le_bytes().to_vec();
-            m.extend_from_slice(&((((8 + body.len()) as u32) << 16) | op as u32).to_le_bytes());
-            m.extend_from_slice(&body);
-            self.s.write_all(&m).unwrap();
-        }
+    impl Windows for Fake {
         /// Answer the registry handshake and list two windows.
         fn handshake(&mut self) {
             assert_eq!(self.read().0, DISPLAY); // get_registry
@@ -599,17 +403,6 @@ mod tests {
             }
             self.send(cb, 0, &[Arg::U(2)]);
         }
-    }
-
-    fn pair() -> (UnixStream, Fake) {
-        let (a, b) = UnixStream::pair().unwrap();
-        (
-            a,
-            Fake {
-                s: b,
-                buf: Vec::new(),
-            },
-        )
     }
 
     #[test]

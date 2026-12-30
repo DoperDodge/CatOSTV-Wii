@@ -5,6 +5,7 @@
 //! the shell from starting). Display preferences (mode, scale, picture fit)
 //! live separately in [`crate::display::DisplayPrefs`].
 
+use crate::providers::website::Added as Website;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -131,6 +132,8 @@ pub struct UiPrefs {
     /// Mouse mode chosen per app (app id, on) in the Control Center; apps
     /// not listed follow `cursor::starts_on`.
     pub mouse_apps: Vec<(String, bool)>,
+    /// Streaming services' websites added in the Store.
+    pub websites: Vec<Website>,
     /// Settings → Navigation & controllers → Key Mapper: remote key code → action.
     /// Includes evdev codes handled directly for Bluetooth remotes.
     pub key_map: BTreeMap<u16, crate::key_mapper::Action>,
@@ -215,6 +218,7 @@ impl Default for UiPrefs {
             hidden_pin_hash: None,
             home_background: DEFAULT_HOME_BACKGROUND.into(),
             mouse_apps: Vec::new(),
+            websites: Vec::new(),
             key_map: BTreeMap::new(),
         }
     }
@@ -297,6 +301,18 @@ impl UiPrefs {
         self.mouse_apps.push((id.to_string(), on));
     }
 
+    pub fn website(&self, service: &str) -> Option<&Website> {
+        self.websites.iter().find(|w| w.id == service)
+    }
+
+    /// Add a website, or change what was allowed for it.
+    pub fn add_website(&mut self, site: Website) {
+        match self.websites.iter_mut().find(|w| w.id == site.id) {
+            Some(w) => *w = site,
+            None => self.websites.push(site),
+        }
+    }
+
     pub fn set_nintendo_for(&mut self, name: &str, on: bool) {
         self.pad_nintendo_devices.retain(|d| d != name);
         if on {
@@ -342,6 +358,11 @@ impl UiPrefs {
                         && (on == "on" || on == "off")
                     {
                         p.set_mouse_choice(id.trim(), on == "on");
+                    }
+                }
+                "website" => {
+                    if let Some(site) = Website::parse(v) {
+                        p.add_website(site);
                     }
                 }
                 "home_background" if HOME_BACKGROUNDS.iter().any(|(k, _)| *k == v) => {
@@ -437,6 +458,9 @@ impl UiPrefs {
                 "mouse_app = {id} {}\n",
                 if *on { "on" } else { "off" }
             ));
+        }
+        for site in &self.websites {
+            s.push_str(&format!("website = {}\n", site.conf()));
         }
         for (code, action) in &self.key_map {
             let action: String = action
@@ -580,6 +604,16 @@ mod tests {
             hidden_pin_hash: Some("$argon2id$v=19$test".into()),
             home_background: "photos".into(),
             mouse_apps: vec![("io.freetubeapp.FreeTube".into(), true)],
+            websites: vec![
+                Website {
+                    id: "netflix".into(),
+                    widevine: true,
+                },
+                Website {
+                    id: "twitch".into(),
+                    widevine: false,
+                },
+            ],
             key_map: BTreeMap::new(),
         };
         assert_eq!(UiPrefs::from_conf(&p.to_conf()), p);
@@ -630,6 +664,23 @@ mod tests {
         assert!(!q.nintendo_for("Switch Pro"));
         let junk = UiPrefs::from_conf("accent = neon\n???\nkey_guide_seen=maybe\n");
         assert_eq!(junk, UiPrefs::default());
+    }
+
+    #[test]
+    fn a_website_is_kept_once_with_the_latest_consent() {
+        let text = "website = netflix\nwebsite = twitch\nwebsite = netflix widevine\n\
+                    website = ../youtube\nwebsite =\n";
+        let mut p = UiPrefs::from_conf(text);
+        let list: Vec<_> = p.websites.iter().map(Website::conf).collect();
+        assert_eq!(list, ["netflix widevine", "twitch"]);
+        assert!(p.website("netflix").is_some_and(|w| w.widevine));
+        assert!(p.website("youtube").is_none());
+        p.add_website(Website {
+            id: "netflix".into(),
+            widevine: false,
+        });
+        assert!(p.website("netflix").is_some_and(|w| !w.widevine));
+        assert_eq!(p.websites.len(), 2);
     }
 
     #[test]

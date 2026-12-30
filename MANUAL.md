@@ -176,8 +176,9 @@ that was used with a Wii in the meantime has forgotten the TV and needs SYNC onc
 more.
 
 Up to four remotes can be connected. The first light on the remote is player 1,
-and so on. Each has its own buttons; the hand follows the one that was pressed
-last. A on another one first brings its hand, then it presses.
+and so on. Each has its own buttons. The hand follows the one you take up. While
+somebody points with another one, press A on yours: the first press brings the hand,
+the next one is OK.
 
 ### The sensor bar
 
@@ -192,8 +193,9 @@ tell more than that: a bar without power looks like no bar at all.
 ### Calibrating
 
 **Pointer → Calibrate** asks where the bar is and shows four targets, one after
-the other. Sit where you usually do, point at each and press A; B goes back. Then
-try whether the hand is where you point. **Undo** brings the old setting back.
+the other. Sit where you usually do, point at each and press A; B goes back. Take
+your time: the hand will be as exact as you point now. Then try whether it is where
+you point. **Undo** brings the old setting back.
 
 If the hand trembles, raise **Smoothing** or the **Jitter filter** on the same
 page. **Reset the pointer** starts over. **Point without a sensor bar** moves the
@@ -239,8 +241,9 @@ In CatosTV the hand is always there when you point: A presses what it is on, and
 a tab or category also opens when the hand rests on it. In an app it only appears
 when you want it, so that it never lies on a film: switch **Mouse** on in Quick
 settings while the app is open (and off again there), or give the app the
-profile *Pointer and mouse*. Without a sensor bar the D-pad moves the pointer, as
-on every other remote: A shows it, and B switches *Mouse* off.
+profile *Pointer and mouse*. It comes when you move the remote, or press A. Without
+a sensor bar the D-pad moves the pointer, as on every other remote: A shows it, and
+B switches *Mouse* off.
 
 Android apps have no *Mouse* switch, so there it takes the profile, and you see
 Android's own arrow instead of the hand.

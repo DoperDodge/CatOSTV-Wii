@@ -22,9 +22,11 @@ What was tried, on what, and what wasn't is in the
   as a game controller, games. Nunchuk and Classic Controller too.
 - Every button can get another job, also two at once or held. Five profiles come
   with CatosTV, up to twelve of your own, and every app can have its own.
-- Up to four remotes, each with its own light, buttons and controller. The one
-  whose button was pressed last has the hand; A on another one first brings its
-  hand over.
+- Up to four remotes, each with its own light, buttons and controller. The hand goes
+  to the one that is taken up. While somebody points with another one, A brings it
+  over, and nothing else.
+- A remote on the table leaves the screen alone, whoever walks past the sensor bar
+  and whatever lamps go on.
 - A remote nobody uses is switched off after 15 minutes, and a note says when its
   batteries are almost empty. One that falls silent, out of reach or without
   batteries, holds no button for longer than two seconds.
@@ -45,11 +47,22 @@ What was tried, on what, and what wasn't is in the
   way than it used to, and CatosTV took them for its own.
 - A keyboard works on Home from the start. It did nothing there until the first app
   had been opened.
+- Home leaves a film that was opened in Files. It did nothing there, and the film went
+  black behind Quick settings.
+- *Sleep* can be chosen with a pointer. The screensaver ended again as soon as the
+  mouse moved on; now it waits until the mouse or the remote has been put down.
 - A click on a slider in Settings sets it.
 - Tabs and categories open when the pointer stays on them, not when it only passes.
   Places in Files and seasons in Catfyn load at once under the pointer.
 - While an app opens, Home and a controller's B take you back at once, and no key
   presses anything behind its picture.
+- A setting that is being changed shows its spinner beside its value, not on top of it.
+- With *Mouse* on, the note about the pointer no longer lies on the app after every
+  change of the volume.
+- A TV that went dark because the screensaver is off wakes with a game controller, and
+  with any key also while a film or music plays on behind Home. Neither worked. It shows
+  a film that a phone sends to it, which used to play unseen behind Home, and its Quick
+  settings no longer offer to close an app that isn't there.
 - With a second Bluetooth adapter, its devices are in the lists as well and can be
   disconnected and forgotten.
 - A new keyboard layout applies at once again when the desktop was restarted in the
@@ -61,6 +74,8 @@ What was tried, on what, and what wasn't is in the
 - `catostv-diag wiimote` and `catostv-diag providers` say what a report about
   either needs, without personal data.
 - A TV only installs releases of its own edition.
+- GitHub can build the ISO, for whoever has no Arch Linux
+  ([how](../README.md#build-from-source)).
 
 ## New settings
 

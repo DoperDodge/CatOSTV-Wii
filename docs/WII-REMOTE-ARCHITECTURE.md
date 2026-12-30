@@ -141,11 +141,19 @@ waits one second for the answer; if none comes, everything is let go of.
 goes there when the Home button is held for 1.5 seconds.
 
 **Several remotes** (`seat.rs`): up to four, one per player light. Each has its own
-buttons and its own game controller. There is one hand; the remote whose button was
-pressed last moves it. OK on another one that sees the bar only brings its hand: it
-would press what the first one has selected. The place of the system's pointer goes
-from one to the next (and stays with the seat when a remote is switched off), so that
-it is put out of sight when an app opens, whoever moved it last.
+buttons and its own game controller. There is one hand, and it belongs to the remote it
+was last asked for with. Moving a remote asks for it, unless it only drifts, so one that
+is taken up has it at once, and one that lies there never gets it, whatever happens in
+front of it. While somebody points with another remote it takes a press that may need
+the hand, such as OK; the volume, Back or Home leave it to them. If that one sees the
+bar and this one doesn't, the hand stays where it is, and the D-pad of this one puts it
+aside in CatosTV: it would take the selection back. OK on another one that sees the bar
+only brings its hand: it would press what the first one has selected.
+
+The place of the system's pointer goes from one remote to the next (and stays with the
+seat when a remote is switched off), so that it is put out of sight when an app opens,
+whoever moved it last. If a mouse has moved it since, it is left alone; the shell sees
+that and tells the service.
 
 **Batteries.** The camera runs only while a hand is wanted and sleeps after five
 minutes without use. The remote is disconnected after 15 minutes (a setting), which
@@ -163,23 +171,33 @@ switches it off. With one bar of four left, a note says so once per connection.
 3. **Aim → screen.** Calibration asks for four targets and keeps the screen's four
    corners as the camera sees them. Two would do for somebody right in front of the
    TV; from the side the bar looks tilted, more so the further away from it the
-   remote points, and only all four show that. In simulated rooms with a simulated
-   hand's error the hand was off by 1.6 % of the screen's height on average, and by
-   5.8 % at worst from up to 35° to the side (with two targets: 2.9 % and 17.8 %).
-   Without calibration a 50" TV at 2.5 m is assumed.
+   remote points, and only all four show that. In simulated rooms, with seats up to
+   35° to the side, the hand was off by 1.4 % of the screen's height on average and by
+   6.2 % at worst (with two targets: 2.6 % and 19.9 %). Aiming about 2 cm beside the
+   targets makes that 4.5 % on average. Working out a seat that fits the four aims,
+   instead of keeping them as they are, would make it 3.6 %, but it would go wrong with
+   a bar in an unusual place. Without calibration a 50" TV at 2.5 m is assumed.
 4. **Screen → hand.** Smoothing that follows quicker the further the hand is behind,
    then a small radius the aim can wander in without moving it. In a simulated
    hand's movements this lagged 10 to 20 ms where a One-Euro filter of the same
    steadiness lagged 20 to 50 ms. Pressing a button holds the hand still for a
    moment, so that a click lands where the hand was.
-5. **At rest.** The picture is never quite still, not even with the remote on the
-   table: a dot goes to and fro between neighbouring pixels. When the lights have on
-   average stayed within three pixels for three seconds, that is no movement any
-   more, until one of them leaves that place. Otherwise the hand would never leave
-   the home screen, the camera and the remote would never go to sleep, and a
-   website's player would keep its buttons on the picture. In simulated rooms every
-   remote on a table came to rest, and none in a calm hand. (How much a real camera
-   flickers is not known; the simulated ones did by up to two pixels.)
+5. **At rest** (`lights.rs`). The picture is never quite still, not even with the
+   remote on the table: a dot goes to and fro between neighbouring pixels. When the
+   lights of the bar have on average stayed within three pixels for three seconds, the
+   remote lies there. It does so until they are seen to move with it, or the bar is
+   seen somewhere else. Otherwise the hand would never leave the home screen, the
+   camera and the remote would never go to sleep, and a website's player would keep its
+   buttons on the picture.
+
+   What else can be seen is no movement. The bar goes off and on with the TV. Somebody
+   walks past and covers one LED after the other, so that what is left of a light is a
+   little beside its place, along the bar. A lamp goes on: those that were in view
+   together with the bar are known, and one on its own counts only when it moves. None
+   of that brings a hand onto a film. It comes back when the remote is moved or a
+   button is pressed that needs it, and that press does nothing else. In simulated
+   rooms every remote on a table came to rest, and none in a calm hand. (How much a
+   real camera flickers is not known; the simulated ones did by up to two pixels.)
 
 The kernel only reports what has changed. No report means the same picture again, so
 the hand still arrives where the remote points when nothing more comes.
@@ -187,7 +205,9 @@ the hand still arrives where the remote points when nothing more comes.
 The result goes to the compositor as an absolute position on the chosen display
 through `zwlr_virtual_pointer_v1` (`wlpointer.rs`). A uinput mouse moves by steps and
 goes through pointer acceleration, and an absolute uinput device would be a tablet to
-libinput.
+libinput. Its events carry the system's monotonic time, as those of real devices do.
+Firefox relies on that and tells websites, and those made with Vue 2 ignore a click
+that seems older than the button it hits.
 
 **Who draws it.** On CatosTV's own screens the shell draws the hand (`src/hand.rs`),
 so that it turns with the remote, presses, shows its player number and fades, and
@@ -198,6 +218,31 @@ else the compositor draws the same hand from the cursor theme `CatosTV-Wii`
 there. With HDR on, labwc goes by a copy of that file, which gets the line as well.
 The hand is about a tenth of the screen's height, as on the Wii, and follows the
 display's scale.
+
+**The screensaver** ends with any button and with a movement (`src/pointer.rs`).
+Whoever chooses *Sleep* with the hand still holds the remote, so movements only count
+once the pointer has rested for ten seconds. A pointer that the compositor merely
+reports again, in the same place, has not moved.
+
+With the screensaver off **the display goes off** instead. The least movement and every
+key light it again: swayidle sees to that, and so does the shell (`idle.rs`),
+because swayidle hears nothing while a player keeps the TV awake, not even from behind
+CatosTV. Buttons are no such input: on CatosTV's pages they come as messages
+(`ipc.rs`), and with nothing to draw the shell's own loop rests. So the thread that
+receives them lights the display. What is pressed in the first second after that does
+nothing, as after standby (`power.rs`). Neither does letting go of what lit it. A button
+that has nothing to say there, because it has no job or changes the profile, sends
+`wake`, and so does a remote that connects.
+
+While it is dark, CatosTV still counts as what is in front. Taken for an app, it made
+the service put the pointer aside, and that movement lit the display again. For the same
+reason nobody brings CatosTV to the front when a film, a song or an app ends meanwhile:
+the keys that do so are input like any other. Something else can light the display, too,
+swayidle for a film that starts to play behind Home for example. Nothing is drawn while
+it is off. If something is, more than 1.5 s after it went off, it must be on again, and
+Home is shown (`display.rs`). A film from a phone lights the display before its player
+opens: labwc has no size for a full-screen window while the display is off, and the
+picture would stay small in a corner.
 
 **Without a sensor bar** the D-pad moves the selection as with every remote. A stick
 can move the hand, and *Point without a sensor bar* moves it by turning the remote

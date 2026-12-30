@@ -212,7 +212,7 @@ struct Watch {
     mouse_live: bool,
     /// Last time the shell drew a frame; old = the shell is hidden.
     last_frame: Option<Instant>,
-    /// The shell has switched the display off (`ShellApp::blank_since`).
+    /// Or it has switched the display off (`ShellApp::blank_since`).
     dark: bool,
     appliance: bool,
     key_mapper_open: bool,
@@ -511,18 +511,18 @@ fn spawn_app_watcher(
                 eprintln!("catostv: Android came over Home; back to Home");
                 let _ = compositor::show_shell_workspace(&mut SystemRunner, true);
             }
-            // An app or a cast has taken the screen, and the UI loop doesn't
-            // run to notice it.
-            lock(&watch).dark &= all
-                .as_ref()
-                .is_none_or(|list| list.iter().any(|t| t.activated && t.app_id == SHELL_APP_ID));
             // What the remotes are talking to (catostv_core::uinput): Android
             // gets Android TV keys (Back = KEY_BACK).
-            let now_front = match (hidden, android_front) {
-                (false, _) => uinput::Front::Shell,
-                (true, true) => uinput::Front::Android,
-                (true, false) => uinput::Front::App,
+            let dark = {
+                let mut w = lock(&watch);
+                // An app or a cast has taken the screen, and the UI loop
+                // doesn't run to notice it.
+                w.dark &= all.as_ref().is_none_or(|list| {
+                    list.iter().any(|t| t.activated && t.app_id == SHELL_APP_ID)
+                });
+                w.dark
             };
+            let now_front = uinput::Front::now(hidden, dark, android_front);
             let app = fg.clone().filter(|_| now_front != uinput::Front::Shell);
             if appliance && profile_app.as_ref() != Some(&app) {
                 uinput::set_front_app(app.as_deref());

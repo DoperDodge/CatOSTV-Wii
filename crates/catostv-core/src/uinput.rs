@@ -178,6 +178,16 @@ impl Front {
             _ => Front::Shell,
         }
     }
+
+    /// CatosTV draws nothing (`hidden`): an app covers it, or it has switched
+    /// the display off itself (`dark`) and is still what the remotes talk to.
+    pub fn now(hidden: bool, dark: bool, android: bool) -> Front {
+        match (hidden && !dark, android) {
+            (false, _) => Front::Shell,
+            (true, true) => Front::Android,
+            (true, false) => Front::App,
+        }
+    }
 }
 
 pub fn front_path() -> PathBuf {
@@ -731,6 +741,18 @@ mod tests {
         assert_eq!(ascii_key(b'@'), Some((3, true)));
         assert_eq!(ascii_key(b'.'), Some((KEY_DOT, false)));
         assert_eq!(ascii_key(b'\n'), None);
+    }
+
+    #[test]
+    fn nothing_is_in_front_of_a_dark_home_screen() {
+        assert_eq!(Front::now(false, false, false), Front::Shell);
+        // An Android app that goes on behind it.
+        assert_eq!(Front::now(false, false, true), Front::Shell);
+        assert_eq!(Front::now(true, false, false), Front::App);
+        assert_eq!(Front::now(true, false, true), Front::Android);
+        for android in [false, true] {
+            assert_eq!(Front::now(true, true, android), Front::Shell);
+        }
     }
 
     #[test]

@@ -669,6 +669,26 @@ mod tests {
         }
     }
 
+    /// Nobody has touched it since one end of the bar was covered.
+    #[test]
+    fn ok_on_a_remote_that_saw_the_bar_late_brings_its_hand() {
+        for covered in [0, 1] {
+            for screen in [Screen::default(), in_app("firefox", true)] {
+                let (mut rig, sims) = two(screen);
+                rig.room.covered = Some(covered);
+                rig.run(&[(1, &sims[0]), (2, &sims[1])], 5.0);
+                rig.room.covered = None;
+                let outs = rig.run(&[(1, &sims[0]), (2, &sims[1])], 10.0);
+                assert_eq!(moves(&outs), 0, "by itself");
+                rig.button(2, Button::A, true);
+                rig.run(&[(1, &sims[0]), (2, &sims[1])], 0.3);
+                assert_eq!(rig.seat.owner(), Some(2));
+                let hand = rig.seat.engine(2).unwrap().hand().expect("a hand");
+                assert!((hand.x - 0.7).hypot(hand.y - 0.5) < 0.03, "{hand:?}");
+            }
+        }
+    }
+
     #[test]
     fn whoever_waits_has_the_hand_once_the_other_remote_is_put_down() {
         for screen in [Screen::default(), in_app("vlc", true)] {

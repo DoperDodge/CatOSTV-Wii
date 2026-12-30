@@ -263,15 +263,23 @@ impl Lights {
                 None => light.goes_out(now),
             }
         }
-        let bar: Vec<&Light> = (self.bar.iter().flatten())
-            .filter(|l| l.seen.is_some())
-            .collect();
         if new {
             lying.knows(others);
             others = Vec::new();
         }
         // (A lamp can be larger than the lights of the bar.)
         others.retain(|d| (lying.lamps.iter()).all(|l| len(sub(*d, *l)) >= 2.0 * near));
+        // One end was covered ever since the remote first saw the bar.
+        if width == 0.0
+            && let [Some(end), other @ None] = &mut self.bar
+            && end.seen.is_some()
+            && let Some(i) = others.iter().position(|b| pair(end.at, *b).is_some())
+        {
+            *other = Some(Light::new(others.swap_remove(i), now));
+        }
+        let bar: Vec<&Light> = (self.bar.iter().flatten())
+            .filter(|l| l.seen.is_some())
+            .collect();
 
         // Two lights like the bar, and one of them is new: it is somewhere
         // else. (The other can be where something was before.)
@@ -350,6 +358,27 @@ mod tests {
             assert_eq!(look(&mut lights, &candles, 9.0), lies(0));
             let first = [BAR[0], candles[0], candles[1]];
             assert_eq!(look(&mut lights, &first, 10.0), lies(1));
+        }
+    }
+
+    /// One end was covered when the remote first saw the bar.
+    #[test]
+    fn the_end_of_the_bar_that_shows_up_late_is_not_a_lamp() {
+        let see = |lights: &mut Lights, dots: &[P], now: f64| {
+            let pair = |a: P, b: P| ((b.1 - a.1).abs() < 30.0).then(|| len(sub(b, a)));
+            lights.look(dots, (0.0, 0.0), pair, now)
+        };
+        for (here, there) in [(BAR[0], BAR[1]), (BAR[1], BAR[0])] {
+            let mut lights = Lights::default();
+            lights.go_to([Some(here), None], 0.0);
+            assert_eq!(see(&mut lights, &[here], 4.0), lies(1));
+            // This is one: the bar is level.
+            let lamp = (30.0, 200.0);
+            assert_eq!(see(&mut lights, &[lamp, here], 5.0), lies(1));
+            for now in [6.0, 7.0] {
+                assert_eq!(see(&mut lights, &[lamp, there, here], now), lies(2));
+            }
+            assert_eq!(see(&mut lights, &[there], 8.0), lies(1));
         }
     }
 

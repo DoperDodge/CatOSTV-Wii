@@ -347,7 +347,7 @@ impl Mouse {
                 );
             }
         } else if !want && self.on {
-            self.leave(watcher, pads, false);
+            self.leave(watcher, pads, cursor::has_ended());
         }
         if self.on {
             self.hold_all(watcher);

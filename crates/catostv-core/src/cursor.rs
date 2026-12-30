@@ -28,22 +28,40 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// `$XDG_RUNTIME_DIR/catostv-pointer`: `on` or `off`.
+/// `$XDG_RUNTIME_DIR/catostv-pointer`: `on`, `off` or `ended`.
 pub fn state_path() -> PathBuf {
     crate::env::runtime_dir().join("catostv-pointer")
 }
 
-pub fn is_on() -> bool {
-    std::fs::read_to_string(state_path()).is_ok_and(|s| s.trim() == "on")
+fn is(state: &str) -> bool {
+    std::fs::read_to_string(state_path()).is_ok_and(|s| s.trim() == state)
 }
 
 /// Write the state (atomically: inputd may be reading it).
-pub fn set_on(on: bool) {
+fn set(state: &str) {
     let path = state_path();
     let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, if on { "on\n" } else { "off\n" }).is_ok() {
+    if std::fs::write(&tmp, format!("{state}\n")).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }
+}
+
+pub fn is_on() -> bool {
+    is("on")
+}
+
+pub fn set_on(on: bool) {
+    set(if on { "on" } else { "off" });
+}
+
+/// Off, with Back on a Wii Remote. `catostv-inputd` sees Back on every other
+/// remote itself, and has a note for whoever wants the pointer back.
+pub fn end() {
+    set("ended");
+}
+
+pub fn has_ended() -> bool {
+    is("ended")
 }
 
 /// Names of the devices mouse mode makes. `catostv-inputd` never reads

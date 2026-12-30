@@ -199,6 +199,7 @@ impl Sink for Tv {
             Out::Launch(app) => _ = self.acts.send(Act::Launch(app)),
             Out::Profile(name) => self.note("Wii Remote", &name),
             Out::MouseMode(on) => cursor::set_on(on),
+            Out::MouseEnds => cursor::end(),
             Out::Key { code, down } => {
                 if let Some(k) = &mut self.keys
                     && k.key(code, down).is_err()

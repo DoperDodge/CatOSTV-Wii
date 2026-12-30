@@ -181,6 +181,8 @@ pub enum Out {
     Hand(Option<HandState>),
     /// Mouse mode for the app in front.
     MouseMode(bool),
+    /// It is off, with Back.
+    MouseEnds,
     /// Open an app on Home.
     Launch(String),
     /// Another profile is used now (its name).
@@ -962,7 +964,7 @@ impl Engine {
             }
             // Like every remote in mouse mode.
             Action::Back if steering && self.profile.hand == Hand::Auto => {
-                out.push(Out::MouseMode(false));
+                out.push(Out::MouseEnds);
                 Holding::Nothing
             }
             // Options is the right button, as in mouse mode; without a
@@ -2709,7 +2711,7 @@ mod tests {
         rig.tap(Button::A);
         assert_eq!(rig.did(), click(MouseButton::Left));
         rig.tap(Button::B);
-        assert_eq!(rig.did(), vec![Out::MouseMode(false)]);
+        assert_eq!(rig.did(), vec![Out::MouseEnds]);
         // Home does not show a hand that nothing points with.
         rig.show(in_shell());
         rig.wait(0.1);
@@ -2773,7 +2775,7 @@ mod tests {
         assert!(steers(&mut rig), "it shows where the pointer is");
         assert!(steers(&mut rig));
         rig.tap(Button::B);
-        assert_eq!(rig.did(), vec![Out::MouseMode(false)]);
+        assert_eq!(rig.did(), vec![Out::MouseEnds]);
 
         // With the bar in view the D-pad changes nothing, and seeing it in
         // the app is enough.
@@ -2895,7 +2897,7 @@ mod tests {
         the_d_pad_moves_the_pointer(&mut rig, "off");
         rig.all();
         rig.tap(Button::B);
-        assert_eq!(rig.did(), vec![Out::MouseMode(false)]);
+        assert_eq!(rig.did(), vec![Out::MouseEnds]);
 
         // Nothing is in view for a moment, and then the lamp.
         let mut rig = Rig::new(Config::default(), in_shell());

@@ -392,6 +392,11 @@ impl Profile {
             .map(|b| &b.action)
     }
 
+    /// The button does something, alone or with others.
+    pub fn uses(&self, b: Button) -> bool {
+        self.bindings.iter().any(|x| x.trigger.buttons.contains(b))
+    }
+
     /// Everything on the same controller that does this.
     pub fn triggers_of(&self, a: &Action, like: Trigger) -> Vec<Trigger> {
         self.bindings

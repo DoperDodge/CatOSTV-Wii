@@ -191,6 +191,16 @@ pub enum Out {
     Rumble(u16),
 }
 
+impl Out {
+    /// CatosTV notices it at once.
+    fn is_heard(&self) -> bool {
+        matches!(
+            self,
+            Self::Shell(_) | Self::Raise(_) | Self::Home | Self::Launch(_)
+        )
+    }
+}
+
 /// What a held action is doing, and so what ends it.
 #[derive(Debug, Clone, PartialEq)]
 enum Holding {
@@ -728,8 +738,19 @@ impl Engine {
         }
         let edges = self.matcher.on_button(b, down, now);
         self.edges(edges, now, &mut out);
+        if down && !self.profile.uses(b) {
+            self.is_there(&mut out);
+        }
         self.look_for_bar(now);
         out
+    }
+
+    /// Nothing came of a press that CatosTV would notice, and the TV may be
+    /// dark: say that somebody is there.
+    fn is_there(&self, out: &mut Vec<Out>) {
+        if self.screen.front == Front::Shell {
+            out.push(Out::Shell(ShellCommand::Wake));
+        }
     }
 
     /// The kernel dropped events: these are down now.
@@ -759,6 +780,7 @@ impl Engine {
     }
 
     fn press(&mut self, action: Action, now: f64, out: &mut Vec<Out>) {
+        let before = out.len();
         let what = if self.screen.front == Front::Shell {
             self.press_in_shell(&action, now, out)
         } else {
@@ -766,6 +788,8 @@ impl Engine {
         };
         if what != Holding::Nothing {
             self.held.push(Held { action, what });
+        } else if !out[before..].iter().any(Out::is_heard) {
+            self.is_there(out);
         }
         // The hand shows that it presses.
         self.show_look(out);
@@ -2185,6 +2209,66 @@ mod tests {
         assert!(rig.e.show_again().is_empty());
     }
 
+    /// The TV may be dark, and nothing else would tell it.
+    #[test]
+    fn a_button_that_does_nothing_there_says_that_somebody_is_there() {
+        use Action::{MiddleClick, NextProfile, Pad, Pointer, Recenter};
+        let says_so = |rig: &mut Rig| rig.did().contains(&cmd(ShellCommand::Wake));
+        let z = |hold| match hold {
+            true => Trigger::hold(&[Button::Z]),
+            false => Trigger::press(&[Button::Z]),
+        };
+        let mut none = Config::default();
+        let bindings = &mut none.get_mut("standard").unwrap().bindings;
+        bindings.retain(|b| b.trigger != z(false));
+        let mut configs = vec![none.clone()];
+        for action in [
+            MiddleClick,
+            NextProfile,
+            Pad(PadButton::Lb),
+            Pointer,
+            Recenter,
+        ] {
+            for hold in [false, true] {
+                let mut c = none.clone();
+                c.get_mut("standard").unwrap().bindings.push(Binding {
+                    trigger: z(hold),
+                    action: action.clone(),
+                });
+                configs.push(c);
+            }
+        }
+        for c in configs {
+            for (screen, there) in [(in_shell(), true), (in_app("vlc", false), false)] {
+                let mut rig = Rig::new(c.clone(), screen);
+                rig.down(Button::Z);
+                rig.wait(1.0);
+                let does = c.get("standard").unwrap().bindings.last();
+                assert_eq!(says_so(&mut rig), there, "{does:?}");
+                rig.up(Button::Z);
+                assert!(!says_so(&mut rig));
+            }
+        }
+        // The rest speaks for itself. More than one word would do something
+        // on a TV that has only just been woken.
+        let bindings = &mut none.get_mut("standard").unwrap().bindings;
+        for (b, action) in [
+            (Button::C, Action::Power),
+            (Button::Z, Action::Launch("files".into())),
+        ] {
+            bindings.retain(|x| x.trigger != Trigger::press(&[b]));
+            bindings.push(Binding {
+                trigger: Trigger::press(&[b]),
+                action,
+            });
+        }
+        let mut rig = Rig::new(none, in_shell());
+        for b in Button::ALL {
+            rig.tap(b);
+            assert!(!says_so(&mut rig), "{b:?}");
+        }
+    }
+
     #[test]
     fn the_first_press_after_a_long_rest_only_wakes_the_hand() {
         let mut rig = Rig::new(Config::default(), in_shell());
@@ -3395,7 +3479,9 @@ mod tests {
             for _ in 0..5 {
                 rig.tap(Button::One);
                 rig.wait(1.0);
-                assert_eq!(rig.did().len(), 1, "it switches, nothing else");
+                let mut did = rig.did();
+                did.retain(|o| *o != cmd(ShellCommand::Wake));
+                assert_eq!(did.len(), 1, "it switches, nothing else");
                 seen.push(rig.e.profile().id.clone());
                 assert_eq!(rig.e.switched(), rig.e.profile().id != "standard");
             }

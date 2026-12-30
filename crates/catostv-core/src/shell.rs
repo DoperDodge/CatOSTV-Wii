@@ -1231,6 +1231,8 @@ pub enum Effect {
     SetWifi(bool),
     SetBluetooth(bool),
     VolumeStep(i8),
+    /// This level, and the sound on: a click on the bar.
+    SetVolume(u8),
     ToggleMute,
     Power(PowerAction),
     /// Exit the shell process; the session restarts it.
@@ -3209,8 +3211,9 @@ impl Shell {
         let percent = percent.min(100);
         match id {
             RowId::Volume => match ctx.sys.volume {
-                Some(v) if v.percent != percent => {
-                    vec![Effect::VolumeStep(percent as i8 - v.percent as i8)]
+                // Whoever sets it wants to hear something.
+                Some(v) if v.percent != percent || (v.muted && percent > 0) => {
+                    vec![Effect::SetVolume(percent)]
                 }
                 _ => vec![],
             },

@@ -2002,6 +2002,22 @@ impl ShellApp {
             )
     }
 
+    /// Show the new volume at once, and set it unless a newer one comes first.
+    fn set_volume(&mut self, percent: u8, unmute: bool) {
+        self.sys.volume = Some(audio::VolumeState {
+            percent,
+            muted: self.sys.volume.is_some_and(|v| v.muted) && !unmute,
+        });
+        let seq = VOLUME_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        self.jobs.spawn(move || {
+            let _guard = lock(&VOLUME_LOCK);
+            if VOLUME_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq {
+                return Msg::Nothing;
+            }
+            Msg::Volume(audio::set(&mut SystemRunner, percent, unmute).map_err(|e| e.to_string()))
+        });
+    }
+
     fn keep_volume_panel(&mut self) {
         if let Some(p) = &self.shell.volume {
             self.volume_until = Some(Instant::now() + Duration::from_secs_f32(p.secs()));
@@ -2968,27 +2984,13 @@ impl ShellApp {
                 }
                 Some(v) => {
                     let percent = (i16::from(v.percent) + i16::from(delta)).clamp(0, 100) as u8;
-                    let unmute = delta > 0;
-                    self.sys.volume = Some(audio::VolumeState {
-                        percent,
-                        muted: v.muted && !unmute,
-                    });
-                    let seq = VOLUME_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                    self.jobs.spawn(move || {
-                        let _guard = lock(&VOLUME_LOCK);
-                        if VOLUME_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq {
-                            return Msg::Nothing;
-                        }
-                        Msg::Volume(
-                            audio::set(&mut SystemRunner, percent, unmute)
-                                .map_err(|e| e.to_string()),
-                        )
-                    })
+                    self.set_volume(percent, delta > 0);
                 }
                 None => self.jobs.spawn(move || {
                     Msg::Volume(audio::step(&mut SystemRunner, delta).map_err(|e| e.to_string()))
                 }),
             },
+            Effect::SetVolume(percent) => self.set_volume(percent, percent > 0),
             Effect::ToggleMute => self.jobs.spawn(|| {
                 Msg::Volume(audio::toggle_mute(&mut SystemRunner).map_err(|e| e.to_string()))
             }),

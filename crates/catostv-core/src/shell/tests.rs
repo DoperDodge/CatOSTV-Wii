@@ -1563,10 +1563,16 @@ fn a_click_on_a_slider_sets_it() {
     let mut f = Fixture::new();
     // From 40 %.
     let volume = |f: &Fixture, percent| click(f, Category::Sound, RowId::Volume, percent);
-    assert_eq!(volume(&f, 65), [Effect::VolumeStep(25)]);
-    assert_eq!(volume(&f, 0), [Effect::VolumeStep(-40)]);
-    assert_eq!(volume(&f, 100), [Effect::VolumeStep(60)]);
+    for percent in [0, 35, 65, 100] {
+        assert_eq!(volume(&f, percent), [Effect::SetVolume(percent)]);
+    }
     assert_eq!(volume(&f, 40), []);
+    // While it is muted a click brings the sound back, where it was as well.
+    f.sys.volume.as_mut().unwrap().muted = true;
+    assert_eq!(volume(&f, 40), [Effect::SetVolume(40)]);
+    assert_eq!(volume(&f, 5), [Effect::SetVolume(5)]);
+    f.sys.volume.as_mut().unwrap().percent = 0;
+    assert_eq!(volume(&f, 0), []);
     f.sys.volume = None;
     assert_eq!(volume(&f, 65), []);
     // The picture shrinks by up to 10 %.
@@ -1616,9 +1622,8 @@ fn a_click_on_the_volume_in_quick_settings_sets_it() {
         };
         // From 40 %.
         for (percent, effects) in [
-            (65, vec![Effect::VolumeStep(25)]),
-            (0, vec![Effect::VolumeStep(-40)]),
-            (100, vec![Effect::VolumeStep(60)]),
+            (65, vec![Effect::SetVolume(65)]),
+            (0, vec![Effect::SetVolume(0)]),
             (40, vec![]),
         ] {
             let level = Target::QuickLevel(row, percent);

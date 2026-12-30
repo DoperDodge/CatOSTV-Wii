@@ -90,8 +90,9 @@ turn as well:
 Short versions of the first four are part of the tests.
 
 Two automated code reviews went through the whole difference, four more through what came
-after them. What changed after the last one was tested, but not reviewed again. What the
-reviews found is fixed and has a test, except for three rare cases:
+after them. What changed after the last one was tested and read through once more, but had
+no review of its own. What the reviews found is fixed and has a test, except for three rare
+cases:
 
 - Pressing 1 and 2 on a remote that is already paired, while the TV looks for a new one,
   makes the TV forget it. SYNC connects it again.

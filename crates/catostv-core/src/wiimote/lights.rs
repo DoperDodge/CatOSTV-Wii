@@ -23,7 +23,7 @@ const FLICKER_SECS: f64 = 0.25;
 const CREEP_SECS: f64 = 20.0;
 /// Each light is a row of LEDs, half of it so many bar widths long. When
 /// somebody stands in front of some of them, the middle of the others is up to
-/// so far beside it, along the bar.
+/// so far beside it: along the bar, never across it.
 const COVERED: f64 = 0.1;
 /// How wide a bar a few steps away looks (pixels).
 pub(super) const WIDTH: f64 = 130.0;
@@ -145,9 +145,9 @@ impl Light {
         (len(mean) > FLICKER).then_some(mean)
     }
 
-    /// It will have, when the average gets there.
-    fn is_leaving(&self, covered: P) -> bool {
-        len(self.off(covered).0) > FLICKER && len(sub(self.at, self.mean)) > 0.1
+    /// It may have, when the average gets there.
+    fn is_leaving(&self) -> bool {
+        len(sub(self.at, self.place)) > FLICKER && len(sub(self.at, self.mean)) > 0.1
     }
 }
 
@@ -284,27 +284,27 @@ impl Lights {
         if bar.len() < 2 && others.iter().any(elsewhere) {
             return Look::Moves;
         }
-        // Whoever takes the remote up moves both lights the same way. (What is
-        // narrow and stands in front of the bar hides the inner part of both.)
-        let covered = match bar.len() {
-            2 => (0.0, 0.0),
-            _ => level((covered, 0.0), -roll),
-        };
-        let ways: Option<Vec<P>> = bar.iter().map(|l| l.has_left(covered)).collect();
-        match ways.as_deref() {
-            Some([]) => {
-                if let Some(at) = lying.follows(&others, covered, near, now) {
-                    return Look::Follows(at);
-                }
+        let covered = level((covered, 0.0), -roll);
+        if bar.is_empty() {
+            if let Some(at) = lying.follows(&others, covered, near, now) {
+                return Look::Follows(at);
             }
-            Some([_]) => return Look::Moves,
-            Some([a, b, ..]) if dot(*a, *b) > 0.0 => return Look::Moves,
-            _ => lying.knows(others),
+        } else {
+            // What is narrow and stands in front of the bar hides the inner
+            // part of both lights. Whoever takes the remote up moves both the
+            // same way, or turns it: that is across the bar.
+            let ways = |part| -> Vec<P> { bar.iter().filter_map(|l| l.has_left(part)).collect() };
+            if ways(covered).len() == bar.len()
+                || matches!(ways((0.0, 0.0))[..], [a, b] if dot(a, b) > 0.0)
+            {
+                return Look::Moves;
+            }
+            lying.knows(others);
         }
         self.lying = Some(lying);
         Look::Lies {
             seen: bar.len(),
-            leaving: bar.iter().all(|l| l.is_leaving(covered)),
+            leaving: bar.iter().any(|l| l.is_leaving()),
         }
     }
 }

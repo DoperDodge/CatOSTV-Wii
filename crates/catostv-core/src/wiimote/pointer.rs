@@ -1429,6 +1429,34 @@ mod tests {
         assert!(rig.t.tick(rig.now + 60.0).is_some(), "no news is no loss");
     }
 
+    /// Pointing right at the bar, turning the remote moves its lights in
+    /// opposite directions. So does whoever stands in front of a part of both.
+    #[test]
+    fn a_hand_that_rests_on_the_bar_turns_with_the_remote() {
+        for (up, right) in [(0.0, 0.0), (0.02, 0.0), (-0.02, 0.01), (0.0, 0.03)] {
+            for roll in [0.0, -0.3, 0.8] {
+                for turn in [0.5, -0.5] {
+                    let mut rig = Rig::new(PointerSettings::default());
+                    rig.r.at = [0.0, 0.0, 2.5];
+                    rig.r.roll = roll;
+                    rig.r.yaw = right;
+                    rig.r.pitch = (rig.room.bar_y() / 2.5).atan() + up;
+                    rig.r.flicker = 40;
+                    rig.hold(LIES_AFTER + 1.0);
+                    assert!(rig.t.lies(rig.now));
+                    for i in 1..=30 {
+                        rig.r.roll = roll + turn * f64::from(i) / 30.0;
+                        rig.report();
+                    }
+                    rig.hold(0.5);
+                    let p = rig.report().unwrap();
+                    let off = (p.roll - roll - turn).abs();
+                    assert!(off < 0.05, "{up} {right} {roll} {turn}: {off}");
+                }
+            }
+        }
+    }
+
     /// The picture of a real camera never is: the dots sit between pixels.
     #[test]
     fn a_flickering_picture_lets_the_hand_rest() {

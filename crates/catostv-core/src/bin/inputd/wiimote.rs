@@ -394,10 +394,18 @@ fn settled(s: &Status) -> Status {
 struct Refused(HashMap<PathBuf, (f64, bool)>);
 
 impl Refused {
+    fn this(&mut self, path: &Path, now: f64) -> &mut (f64, bool) {
+        self.0.entry(path.into()).or_insert((now, false))
+    }
+
+    /// Longer than the system needs to set a new device up.
+    fn lasts(&mut self, path: &Path, now: f64) -> bool {
+        now - self.this(path, now).0 >= PATIENCE
+    }
+
     /// Whether to say it now: when it lasts, and once.
     fn worth_saying(&mut self, path: &Path, now: f64) -> bool {
-        let (since, said) = self.0.entry(path.into()).or_insert((now, false));
-        now - *since >= PATIENCE && !std::mem::replace(said, true)
+        self.lasts(path, now) && !std::mem::replace(&mut self.this(path, now).1, true)
     }
 
     fn keep(&mut self, there: impl Fn(&Path) -> bool) {
@@ -509,6 +517,10 @@ impl<S: Sink> Service<S> {
                 Some(p) => self.close(i, p, now),
                 None => i += 1,
             }
+        }
+        // The system has changed a device, maybe one that was still shut.
+        for r in &mut self.remotes {
+            (r.retry, r.camera_retry) = (0.0, 0.0);
         }
         for f in found {
             if self.ignored.contains(&f.hid) {
@@ -872,6 +884,12 @@ impl<S: Sink> Service<S> {
                         self.add(i, Node::Ir, path, file, now);
                     }
                     Err(e) => {
+                        let path = r.node(Node::Ir).cloned().unwrap_or_default();
+                        let shut = [ErrorKind::PermissionDenied, ErrorKind::NotFound];
+                        if shut.contains(&e.kind()) && !self.refused.lasts(&path, now) {
+                            r.camera_retry = now + RETRY;
+                            return;
+                        }
                         r.camera_retry = now + CAMERA_RETRY;
                         if r.camera != CameraState::Failed {
                             r.camera = CameraState::Failed;
@@ -2405,6 +2423,49 @@ mod tests {
         // The remote lies on the table: only the look at the screen.
         let turns = rig.turns();
         assert!(turns < 10, "{turns} turns in a second");
+    }
+
+    /// The buttons work already, and the system is still busy with the rest.
+    #[test]
+    fn a_camera_that_is_ready_a_moment_later_has_not_failed() {
+        let mut rig = Rig::new("camera-later");
+        rig.remote(1, "a");
+        let dir = rig.dir.clone();
+        for n in [2, 3] {
+            let device = dir.join(format!("dev/event{n}"));
+            std::fs::rename(&device, dir.join(format!("aside{n}"))).unwrap();
+            std::os::unix::fs::symlink(dir.join(format!("later{n}")), device).unwrap();
+        }
+        rig.until("tried in vain", |r| {
+            r.s.remotes
+                .first()
+                .is_some_and(|r| r.retry > 0.0 && r.camera_retry > 0.0)
+        });
+        assert_eq!(rig.s.remotes[0].camera, CameraState::Off);
+        for n in [2, 3] {
+            std::fs::rename(dir.join(format!("aside{n}")), dir.join(format!("later{n}"))).unwrap();
+        }
+        // It says so when it changes a device.
+        let other = dir.join("dev/event1");
+        let as_before = std::fs::metadata(&other).unwrap().permissions();
+        std::fs::set_permissions(&other, as_before).unwrap();
+        let start = Instant::now();
+        rig.until("all of it", |r| {
+            r.open(0, Node::Ir) && r.open(0, Node::Accel)
+        });
+        assert!(start.elapsed().as_secs_f64() < RETRY / 2.0);
+
+        // One that nobody may use is worth a word after a while.
+        let mut rig = Rig::new("no-access");
+        rig.remote(1, "a");
+        let device = rig.dir.join("dev/event3");
+        std::fs::remove_file(&device).unwrap();
+        std::os::unix::fs::symlink("nowhere", &device).unwrap();
+        rig.until("tried in vain", |r| {
+            r.s.remotes.first().is_some_and(|r| r.camera_retry > 0.0)
+        });
+        rig.s.refused.0.get_mut(&device).unwrap().0 -= PATIENCE;
+        rig.until("failed", |r| r.s.remotes[0].camera == CameraState::Failed);
     }
 
     #[test]

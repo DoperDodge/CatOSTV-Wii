@@ -1453,7 +1453,18 @@ pub fn install_apk_as_root(
     Ok(now.into_iter().find(|a| !before.contains(&a.package)))
 }
 
-fn apk_install_lock(home: &Path) -> Result<std::fs::File> {
+/// Nobody else installs an APK as long as this is there.
+struct ApkInstallLock(std::fs::File);
+
+impl Drop for ApkInstallLock {
+    /// Closing the file is not enough: a program that another thread starts at
+    /// this moment holds a copy of it until it runs, and the lock with it.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn apk_install_lock(home: &Path) -> Result<ApkInstallLock> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     unsafe extern "C" {
@@ -1472,7 +1483,7 @@ fn apk_install_lock(home: &Path) -> Result<std::fs::File> {
     if unsafe { flock(file.as_raw_fd(), 2 | 4) } != 0 {
         return Err(Error::msg("Another APK installation is in progress"));
     }
-    Ok(file)
+    Ok(ApkInstallLock(file))
 }
 
 /// Install `path` and wait until Android lists a new app
@@ -1831,8 +1842,11 @@ mod tests {
         let home = std::env::temp_dir().join(format!("catostv-apk-lock-{}", std::process::id()));
         let first = apk_install_lock(&home).unwrap();
         assert!(apk_install_lock(&home).is_err());
+        // As a program has it that is being started.
+        let copy = first.0.try_clone().unwrap();
         drop(first);
         assert!(apk_install_lock(&home).is_ok());
+        drop(copy);
         std::fs::remove_dir_all(home).unwrap();
     }
 

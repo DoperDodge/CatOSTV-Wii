@@ -7,7 +7,7 @@
 
 use super::action::PadButton;
 use super::config::Config;
-use super::engine::{Capture, Engine, MouseButton, Out, Screen};
+use super::engine::{Capture, Engine, MouseButton, Out, Request, Screen};
 use crate::uinput::Front;
 use std::collections::HashMap;
 
@@ -16,9 +16,6 @@ pub type Id = u8;
 
 /// The remote has four player lights.
 pub const MAX: Id = 4;
-
-/// The remote that shows the hand keeps it this long after it lost the bar.
-const KEEP_SECS: f64 = 1.0;
 
 /// Something that is down for as long as anyone holds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,8 +29,6 @@ enum Shared {
 struct Remote {
     id: Id,
     engine: Engine,
-    /// When it last saw the bar.
-    saw_bar: f64,
 }
 
 pub struct Seat {
@@ -41,6 +36,7 @@ pub struct Seat {
     screen: Screen,
     capture: Capture,
     remotes: Vec<Remote>,
+    /// Whose hand is on the screen ([`Self::choose`]).
     owner: Option<Id>,
     /// Where a hand that is gone left the pointer. CatosTV hides it there; an
     /// app would show it.
@@ -97,11 +93,7 @@ impl Seat {
         } else {
             engine.give_the_hand(now);
         }
-        self.remotes.push(Remote {
-            id,
-            engine,
-            saw_bar: f64::NEG_INFINITY,
-        });
+        self.remotes.push(Remote { id, engine });
         Some(id)
     }
 
@@ -116,7 +108,14 @@ impl Seat {
         if self.owner == Some(id) {
             self.owner = None;
             self.left = gone.engine.leave_pointer();
-            outs.extend(self.choose(now));
+            let next = self.remotes.iter().max_by(|a, b| {
+                let sees = |r: &Remote| r.engine.sees_bar();
+                let used = |r: &Remote| r.engine.used_at();
+                (sees(a).cmp(&sees(b))).then(used(a).total_cmp(&used(b)))
+            });
+            if let Some(id) = next.map(|r| r.id) {
+                outs.extend(self.hand_to(id, now));
+            }
         }
         outs
     }
@@ -127,9 +126,6 @@ impl Seat {
             return Vec::new();
         };
         let outs = input(&mut r.engine);
-        if r.engine.sees_bar() {
-            r.saw_bar = now;
-        }
         let mut outs = self.shared(id, outs);
         outs.extend(self.choose(now));
         outs
@@ -204,11 +200,6 @@ impl Seat {
     }
 
     pub fn tick(&mut self, now: f64) -> Outs {
-        for r in &mut self.remotes {
-            if r.engine.sees_bar() {
-                r.saw_bar = now;
-            }
-        }
         let mut outs = self.all(|e| e.tick(now));
         outs.extend(self.choose(now));
         outs
@@ -221,29 +212,33 @@ impl Seat {
             .min_by(f64::total_cmp)
     }
 
-    /// Whose hand is on the screen: the remote whose button was pressed
-    /// last, of those that see the bar. Pointing with a second remote takes
-    /// over only when the first one points elsewhere.
+    /// Whose hand is on the screen: that of the remote it was last asked for
+    /// with. One that lies there asks for nothing, whatever it sees. From
+    /// somebody who points with another remote it takes a press to get the
+    /// hand, and one that sees the bar if theirs does.
     fn choose(&mut self, now: f64) -> Outs {
-        let sees = |r: &Remote| now - r.saw_bar < KEEP_SECS;
-        let owner = self.remotes.iter().find(|r| Some(r.id) == self.owner);
-        let best = self.remotes.iter().max_by(|a, b| {
-            let key = |r: &Remote| (sees(r), r.engine.pressed_at(), Some(r.id) == self.owner);
-            let (a, b) = (key(a), key(b));
-            a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2))
-        });
-        let Some(best) = best else {
-            self.owner = None;
-            return Vec::new();
-        };
-        let keep = owner.is_some_and(|o| {
-            o.id == best.id
-                || sees(o) == sees(best) && o.engine.pressed_at() >= best.engine.pressed_at()
-        });
-        if keep {
-            return Vec::new();
+        let mut outs = Vec::new();
+        for i in 0..self.remotes.len() {
+            let r = &mut self.remotes[i];
+            let (id, request, sees) = (r.id, r.engine.request(), r.engine.sees_bar());
+            let Some(request) = request.filter(|_| self.owner != Some(id)) else {
+                continue;
+            };
+            let owner = self.remotes.iter_mut().find(|r| Some(r.id) == self.owner);
+            match owner.filter(|o| o.engine.is_pointing(now)) {
+                Some(o) if request == Request::Aim || !sees && o.engine.sees_bar() => {
+                    if request == Request::Arrows {
+                        let aside = o.engine.step_aside();
+                        outs.extend(aside.into_iter().map(|out| (o.id, out)));
+                    }
+                }
+                _ => outs.extend(self.hand_to(id, now)),
+            }
         }
-        let id = best.id;
+        outs
+    }
+
+    fn hand_to(&mut self, id: Id, now: f64) -> Outs {
         let old = self.owner.replace(id);
         // The old hand goes before the new one comes.
         let mut outs = Vec::new();
@@ -293,7 +288,7 @@ mod tests {
     use super::super::device::Node;
     use super::super::engine::WAY_HOME_SECS;
     use super::super::profile::Builtin;
-    use super::super::sim::{Remote as Sim, Room};
+    use super::super::sim::{Remote as Sim, Room, Somebody};
     use super::*;
     use crate::cursor::KEY_ENTER;
     use crate::ipc::ShellCommand;
@@ -329,7 +324,7 @@ mod tests {
                     let dots = sim.dots(&self.room);
                     let now = self.now;
                     outs.extend(self.seat.with(*id, now, |e| {
-                        e.accel(sim.accel(), 0.0);
+                        e.accel(sim.accel(), now);
                         let before = *e.tracker().camera();
                         for (i, (x, y)) in dots.into_iter().enumerate() {
                             e.camera_axis(0x10 + 2 * i as u16, x);
@@ -465,8 +460,9 @@ mod tests {
         assert!(rig.seat.engine(1).unwrap().camera_wanted(rig.now));
         // The second is put down facing the sofa: the first one goes on.
         b.yaw = 3.0;
+        rig.run(&[(1, &a), (2, &b)], 1.5);
         a.aim_at(&rig.room, 0.4, 0.5);
-        rig.run(&[(1, &a), (2, &b)], 2.0);
+        rig.run(&[(1, &a), (2, &b)], 0.5);
         assert_eq!(rig.seat.owner(), Some(1));
         assert!(rig.seat.engine(1).unwrap().hand().is_some());
         // And when that one is switched off, nobody has it.
@@ -505,6 +501,253 @@ mod tests {
         rig.button(2, Button::Minus, false);
         rig.button(1, Button::A, true);
         assert!(rig.seat.engine(1).unwrap().hand().is_some());
+    }
+
+    /// Two remotes, side by side.
+    fn two(screen: Screen) -> (Rig, [Sim; 2]) {
+        let mut rig = Rig::new(screen);
+        rig.seat.connect(1.0);
+        rig.seat.connect(1.0);
+        let mut sims = [Sim::default(), Sim::default()];
+        for (i, s) in sims.iter_mut().enumerate() {
+            s.seed.set(i as u32);
+            s.at[0] = [-0.7, 0.7][i];
+            s.aim_at(&rig.room, [0.3, 0.7][i], 0.5);
+        }
+        (rig, sims)
+    }
+
+    /// Somebody this broad walks past, so far away from the TV.
+    fn walks_past(rig: &mut Rig, sims: &[Sim; 2], broad: f64, speed: f64, away: f64) -> Outs {
+        let both = [(1, &sims[0]), (2, &sims[1])];
+        let mut outs = Vec::new();
+        for s in Somebody::walks_past(broad, speed, away) {
+            rig.room.somebody = Some(s);
+            outs.extend(rig.run(&both, 0.01));
+        }
+        rig.room.somebody = None;
+        outs.extend(rig.run(&both, 0.5));
+        outs
+    }
+
+    fn moves(outs: &Outs) -> usize {
+        (outs.iter())
+            .filter(|(_, o)| matches!(o, Out::Move { .. }))
+            .count()
+    }
+
+    #[test]
+    fn nobody_walks_a_hand_onto_the_screen_with_two_remotes_on_the_table() {
+        for screen in [Screen::default(), in_app("vlc", true)] {
+            for flicker in [0, 40] {
+                let (mut rig, mut sims) = two(screen.clone());
+                sims.iter_mut().for_each(|s| s.flicker = flicker);
+                rig.run(&[(1, &sims[0]), (2, &sims[1])], 10.0);
+                let outs = rig.run(&[(1, &sims[0]), (2, &sims[1])], 60.0);
+                assert_eq!(moves(&outs), 0, "{flicker}");
+                // The one with the hand loses sight of the bar first, or last,
+                // for a moment or for a while.
+                for away in [0.0, 1.0, 2.0] {
+                    for speed in [0.15, 0.5, 1.5] {
+                        for (broad, speed) in [(0.5, speed), (0.5, -speed), (0.1, speed)] {
+                            let outs = walks_past(&mut rig, &sims, broad, speed, away);
+                            assert_eq!(moves(&outs), 0, "{broad} {speed} {away} {flicker}");
+                            assert_eq!(rig.seat.owner(), Some(1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Its hand trembles, as everybody's does.
+    fn trembles(rig: &mut Rig, sims: &mut [Sim; 2], who: &[usize], secs: f64) -> Outs {
+        let was = [0, 1].map(|r| (sims[r].yaw, sims[r].pitch));
+        let mut outs = Vec::new();
+        for i in 0..(secs / 0.01).round() as usize {
+            let t = i as f64 * 0.01;
+            for &r in who {
+                // They breathe, too.
+                sims[r].yaw = was[r].0 + 0.002 * (47.0 * t).sin();
+                sims[r].pitch = was[r].1 + 0.008 * (1.6 * t + r as f64).sin();
+            }
+            outs.extend(rig.run(&[(1, &sims[0]), (2, &sims[1])], 0.01));
+        }
+        for (s, was) in sims.iter_mut().zip(was) {
+            (s.yaw, s.pitch) = was;
+        }
+        outs
+    }
+
+    /// From where it points now to there, in a third of a second.
+    fn points_to(rig: &mut Rig, sims: &mut [Sim; 2], r: usize, x: f64, y: f64) -> Outs {
+        let (yaw, pitch) = (sims[r].yaw, sims[r].pitch);
+        sims[r].aim_at(&rig.room, x, y);
+        let to = (sims[r].yaw - yaw, sims[r].pitch - pitch);
+        let mut outs = Vec::new();
+        for i in 1..=33 {
+            let k = f64::from(i) / 33.0;
+            (sims[r].yaw, sims[r].pitch) = (yaw + k * to.0, pitch + k * to.1);
+            outs.extend(rig.run(&[(1, &sims[0]), (2, &sims[1])], 0.01));
+        }
+        outs
+    }
+
+    #[test]
+    fn a_remote_that_is_taken_up_has_the_hand_at_once() {
+        for screen in [Screen::default(), in_app("vlc", true)] {
+            let (mut rig, mut sims) = two(screen);
+            points_to(&mut rig, &mut sims, 0, 0.4, 0.4);
+            for (r, x) in [(1, 0.5), (0, 0.3), (1, 0.7)] {
+                rig.run(&[(1, &sims[0]), (2, &sims[1])], 4.0);
+                assert_ne!(rig.seat.owner(), Some(r as Id + 1));
+                points_to(&mut rig, &mut sims, r, x, 0.6);
+                points_to(&mut rig, &mut sims, r, x, 0.5);
+                assert_eq!(rig.seat.owner(), Some(r as Id + 1), "without a press");
+                let hand = rig.seat.engine(r as Id + 1).unwrap().hand().unwrap();
+                assert!((hand.x - x).hypot(hand.y - 0.5) < 0.08, "{hand:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn whoever_points_keeps_the_hand_until_another_button_is_pressed() {
+        let (mut rig, mut sims) = two(Screen::default());
+        points_to(&mut rig, &mut sims, 0, 0.4, 0.4);
+        for i in 0..20 {
+            let at = f64::from(i % 5) / 10.0;
+            points_to(&mut rig, &mut sims, 1, 0.3 + at, 0.7 - at);
+            trembles(&mut rig, &mut sims, &[0, 1], 0.5);
+            assert_eq!(rig.seat.owner(), Some(1), "{i}");
+        }
+        assert!(rig.seat.engine(1).unwrap().hand().is_some());
+        rig.button(2, Button::Minus, true);
+        rig.button(2, Button::Minus, false);
+        assert_eq!(rig.seat.owner(), Some(2));
+        assert!(rig.seat.engine(2).unwrap().hand().is_some());
+        // The second one is put down, and the first is on somebody's knee.
+        for _ in 0..10 {
+            trembles(&mut rig, &mut sims, &[0], 5.0);
+            assert_eq!(rig.seat.owner(), Some(2));
+        }
+    }
+
+    #[test]
+    fn the_d_pad_of_a_remote_that_sees_no_bar_works_next_to_a_hand() {
+        let (mut rig, mut sims) = two(Screen::default());
+        sims[1].yaw = 1.2;
+        points_to(&mut rig, &mut sims, 0, 0.4, 0.4);
+        trembles(&mut rig, &mut sims, &[0], 1.0);
+        assert!(rig.seat.engine(1).unwrap().hand().is_some());
+        // Whoever holds the first one would take the selection back with the
+        // next tremor.
+        let mut outs = rig.button(2, Button::Down, true);
+        outs.extend(rig.button(2, Button::Down, false));
+        outs.extend(trembles(&mut rig, &mut sims, &[0], 2.0));
+        assert_eq!(moves(&outs), 0);
+        assert!(rig.seat.engine(1).unwrap().hand().is_none());
+        let mut outs = rig.button(2, Button::A, true);
+        outs.extend(rig.button(2, Button::A, false));
+        assert_eq!(outs, [(2, Out::Shell(ShellCommand::NavOk))]);
+        points_to(&mut rig, &mut sims, 0, 0.6, 0.6);
+        assert!(rig.seat.engine(1).unwrap().hand().is_some());
+
+        // In an app they are arrow keys next to a pointer in use, and move
+        // the pointer when nobody uses it.
+        let now = rig.now;
+        rig.seat.screen(in_app("firefox", true), now);
+        points_to(&mut rig, &mut sims, 0, 0.4, 0.4);
+        let mut outs = rig.button(2, Button::Down, true);
+        outs.extend(rig.button(2, Button::Down, false));
+        assert!(matches!(outs[..], [(2, Out::Key { .. }), _]), "{outs:?}");
+        assert_eq!(rig.seat.owner(), Some(1));
+        rig.run(&[(1, &sims[0]), (2, &sims[1])], 5.0);
+        for _ in 0..2 {
+            rig.button(2, Button::Down, true);
+            rig.run(&[(1, &sims[0]), (2, &sims[1])], 0.3);
+            rig.button(2, Button::Down, false);
+        }
+        assert_eq!(rig.seat.owner(), Some(2));
+        assert!(rig.seat.engine(2).unwrap().hand().is_some());
+    }
+
+    /// Whatever goes on in front of them; then somebody takes one of them.
+    #[test]
+    fn whatever_happens_in_front_of_two_remotes_that_lie_there() {
+        for evening in 1..=60u32 {
+            let mut seed = evening.wrapping_mul(2_654_435_769);
+            let mut any = move |n: usize| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as usize % n
+            };
+            let screen = [Screen::default(), in_app("vlc", true)][any(2)].clone();
+            let (mut rig, mut sims) = two(screen);
+            rig.room.wide = [0.0, 0.02, 0.035][any(3)];
+            for s in &mut sims {
+                (s.noise, s.flicker) = [(0, 0), (0, 40), (1, 40), (0, 200)][any(4)];
+                s.roll = [0.0, 0.2, -0.3, 1.4][any(4)];
+                let at = |n: usize| 0.2 + 0.1 * n as f64;
+                s.aim_at(&rig.room, at(any(7)), at(any(7)));
+            }
+            let owner = any(2) as Id + 1;
+            let mut story = vec![format!("{:?}, {owner}", rig.seat.current_screen().front)];
+            rig.run(&[(1, &sims[0]), (2, &sims[1])], 0.5);
+            rig.button(owner, Button::Minus, true);
+            rig.button(owner, Button::Minus, false);
+            rig.run(&[(1, &sims[0]), (2, &sims[1])], 10.0);
+            assert_eq!(rig.seat.owner(), Some(owner), "{evening}");
+            for _ in 0..10 {
+                let mut outs = match any(8) {
+                    0 => {
+                        rig.room.off = !rig.room.off;
+                        Vec::new()
+                    }
+                    1 | 2 => {
+                        rig.room.off = false;
+                        rig.room.covered = any(3).checked_sub(1);
+                        Vec::new()
+                    }
+                    3 if rig.room.others.is_empty() => {
+                        let x = [-0.5, -0.2, 0.3, 0.5][any(4)];
+                        rig.room.others.push([x, [-0.1, 0.2, 0.4][any(3)], 0.0]);
+                        Vec::new()
+                    }
+                    3 => {
+                        rig.room.others.clear();
+                        Vec::new()
+                    }
+                    _ => {
+                        let broad = [0.1, 0.19, 0.5, 2.0][any(4)];
+                        let speed = [0.15, 0.5, 1.0, 2.0][any(4)] * [1.0, -1.0][any(2)];
+                        let away = [0.0, 0.5, 1.0, 2.0][any(4)];
+                        story.push(format!("{broad} m at {speed} m/s, {away} m away"));
+                        walks_past(&mut rig, &sims, broad, speed, away)
+                    }
+                };
+                let secs = [0.02, 0.1, 0.3, 1.0, 2.0, 6.0][any(6)];
+                outs.extend(rig.run(&[(1, &sims[0]), (2, &sims[1])], secs));
+                let (off, covered) = (rig.room.off, rig.room.covered);
+                let lamps = &rig.room.others;
+                story.push(format!("off {off}, covered {covered:?}, {lamps:?}"));
+                assert_eq!(moves(&outs), 0, "{evening}: {story:#?}");
+                assert_eq!(rig.seat.owner(), Some(owner), "{evening}: {story:#?}");
+            }
+            // It gets the hand, whichever it is.
+            (rig.room.off, rig.room.covered) = (false, None);
+            rig.room.others.clear();
+            rig.run(&[(1, &sims[0]), (2, &sims[1])], [0.02, 0.5, 5.0][any(3)]);
+            let (r, x, y) = (any(2), 0.2 + 0.1 * any(7) as f64, 0.2 + 0.1 * any(7) as f64);
+            for i in 0..=30 {
+                let k = 0.2 * (1.0 - f64::from(i) / 30.0);
+                sims[r].aim_at(&rig.room, x + k, y + k);
+                rig.run(&[(1, &sims[0]), (2, &sims[1])], 0.01);
+            }
+            rig.run(&[(1, &sims[0]), (2, &sims[1])], 0.5);
+            assert_eq!(rig.seat.owner(), Some(r as Id + 1), "{evening}: {story:#?}");
+            let hand = rig.seat.engine(r as Id + 1).unwrap().hand();
+            let there = hand.is_some_and(|p| (p.x - x).hypot(p.y - y) < 0.08);
+            assert!(there, "{evening}: {x} {y} {hand:?} {story:#?}");
+        }
     }
 
     #[test]

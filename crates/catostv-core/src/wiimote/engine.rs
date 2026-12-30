@@ -32,9 +32,13 @@ pub const WAY_HOME_SECS: f64 = 1.5;
 /// The hand is taken off CatosTV's own screens when it rests this long.
 const IDLE_SECS: f64 = 6.0;
 /// It comes back when it moves this far: after resting, and after the D-pad
-/// was used (screen widths).
+/// or another remote was used (screen widths).
 const IDLE: f64 = 0.006;
 const ASIDE: f64 = 0.06;
+/// Whoever points holds the remote still now and then, and may lose sight of
+/// the bar for a moment.
+const STILL_SECS: f64 = 3.0;
+const KEEP_SECS: f64 = 1.0;
 /// After this long without use the camera is switched off (it costs the
 /// batteries as much as everything else together).
 pub const REST_SECS: f64 = 300.0;
@@ -222,8 +226,37 @@ struct Waiting {
     /// Drifts after the hand, so that only a quick movement counts. `None`
     /// = wherever it is seen next.
     anchor: Option<(f64, f64)>,
-    /// How far that movement has to be (screen widths).
-    far: f64,
+    why: Why,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// It was not moved for a while.
+    Rests,
+    /// The D-pad was used last.
+    Arrows,
+    /// Another remote has the hand.
+    Others,
+}
+
+impl Why {
+    /// How far "on purpose" is.
+    fn far(self) -> f64 {
+        match self {
+            Self::Rests => IDLE,
+            Self::Arrows | Self::Others => ASIDE,
+        }
+    }
+}
+
+/// What was done with a remote, in case another one has the hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request {
+    /// It was moved on purpose, in view of the bar.
+    Aim,
+    Press,
+    /// A press of the D-pad that moved the selection.
+    Arrows,
 }
 
 /// A profile picked with the remote.
@@ -283,14 +316,14 @@ pub struct Engine {
     hand_off: bool,
     steer: Motion,
     waiting: Option<Waiting>,
+    request: Option<Request>,
     /// Where this remote put the pointer, unless it is out of sight.
     placed: Option<(f64, f64)>,
     look: Option<HandState>,
     pose: Option<Pose>,
     moved_at: f64,
-    /// Last use of any kind, and last button.
+    /// Last use of any kind.
     used_at: f64,
-    pressed_at: f64,
     last_tick: f64,
 }
 
@@ -325,12 +358,12 @@ impl Engine {
             hand_off: false,
             steer: Motion::default(),
             waiting: None,
+            request: None,
             placed: None,
             look: None,
             pose: None,
             moved_at: now,
             used_at: now,
-            pressed_at: now,
             last_tick: now,
         };
         e.pick_profile();
@@ -645,8 +678,10 @@ impl Engine {
         }
         let rested = now - self.used_at >= REST_SECS;
         self.used_at = now;
-        self.pressed_at = now;
         self.moved_at = now;
+        if down {
+            self.request = Some(Request::Press);
+        }
         if self.capture != Capture::Off {
             out.push(Out::Shell(ShellCommand::WiiButton(b, down)));
             self.show_look(&mut out);
@@ -857,7 +892,8 @@ impl Engine {
             Action::Up | Action::Down | Action::Left | Action::Right => {
                 // The D-pad has it now: the hand would take the selection
                 // back with the next tremor.
-                self.put_aside(ASIDE, out);
+                self.put_aside(Why::Arrows, out);
+                self.request = Some(Request::Arrows);
                 direction(
                     match nav {
                         Action::Up => ShellCommand::NavUp,
@@ -1283,13 +1319,13 @@ impl Engine {
 
     /// The D-pad was used last, not the hand.
     fn by_d_pad(&self) -> bool {
-        self.waiting.is_some_and(|w| w.far >= ASIDE)
+        self.waiting.is_some_and(|w| w.why == Why::Arrows)
     }
 
-    /// Take the hand away until it moves by more than `far`.
-    fn put_aside(&mut self, far: f64, out: &mut Vec<Out>) {
+    /// Take the hand away until it is moved on purpose.
+    fn put_aside(&mut self, why: Why, out: &mut Vec<Out>) {
         let anchor = self.tracker.shown().then(|| self.tracker.at());
-        self.waiting = Some(Waiting { anchor, far });
+        self.waiting = Some(Waiting { anchor, why });
         self.hide(out);
     }
 
@@ -1361,7 +1397,7 @@ impl Engine {
             if self.pose.is_some() {
                 self.hide(out);
             }
-            if let Some(w) = self.waiting.as_mut().filter(|w| w.far >= ASIDE) {
+            if let Some(w) = self.waiting.as_mut().filter(|w| w.why != Why::Rests) {
                 w.anchor = None;
             }
             return;
@@ -1377,16 +1413,23 @@ impl Engine {
         let at = (p.x, p.y);
         if let Some(w) = &mut self.waiting {
             let anchor = w.anchor.get_or_insert(at);
-            if across(at, *anchor) <= w.far {
+            if across(at, *anchor) <= w.why.far() {
                 let k = 1.0 - (-(now - self.last_tick).clamp(0.0, 0.1) / 0.8).exp();
                 anchor.0 += (at.0 - anchor.0) * k;
                 anchor.1 += (at.1 - anchor.1) * k;
                 return;
             }
             self.waiting = None;
+            if !self.owner {
+                self.used_at = now;
+                self.request.get_or_insert(Request::Aim);
+            }
         }
         if !self.owner {
-            // Ready for when it takes over.
+            self.waiting = Some(Waiting {
+                anchor: Some(at),
+                why: Why::Others,
+            });
             return;
         }
         let moved = self.placed.is_none_or(|q| q != at);
@@ -1420,7 +1463,7 @@ impl Engine {
             && now - self.moved_at > IDLE_SECS
             && !self.pressing()
         {
-            self.put_aside(IDLE, out);
+            self.put_aside(Why::Rests, out);
             return;
         }
         self.pose = Some(p);
@@ -1574,9 +1617,19 @@ impl Engine {
         self.extension
     }
 
-    /// When a button was last pressed, for choosing between two remotes.
-    pub fn pressed_at(&self) -> f64 {
-        self.pressed_at
+    pub fn used_at(&self) -> f64 {
+        self.used_at
+    }
+
+    /// Somebody points with it.
+    pub fn is_pointing(&self, now: f64) -> bool {
+        let there = self.pose.is_some() || self.sees_bar() || now - self.bar_at < KEEP_SECS;
+        there && (!self.buttons.is_empty() || now - self.used_at < STILL_SECS)
+    }
+
+    /// What was done with it since the last time.
+    pub fn request(&mut self) -> Option<Request> {
+        self.request.take()
     }
 
     /// This remote moves the hand from now on. The last one left the pointer
@@ -1585,6 +1638,9 @@ impl Engine {
         let mut out = Vec::new();
         self.owner = true;
         self.placed = left;
+        if !self.by_d_pad() {
+            self.waiting = None;
+        }
         self.show(now, &mut out);
         out
     }
@@ -1593,8 +1649,20 @@ impl Engine {
     pub fn give_the_hand(&mut self, now: f64) -> Vec<Out> {
         let mut out = Vec::new();
         self.owner = false;
-        self.hide(&mut out);
+        if self.by_d_pad() {
+            self.hide(&mut out);
+        } else {
+            self.put_aside(Why::Others, &mut out);
+        }
         self.show(now, &mut out);
+        out
+    }
+
+    /// Somebody chooses with the D-pad of another one: the hand would take the
+    /// selection back.
+    pub fn step_aside(&mut self) -> Vec<Out> {
+        let mut out = Vec::new();
+        self.put_aside(Why::Arrows, &mut out);
         out
     }
 

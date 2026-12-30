@@ -214,7 +214,7 @@ struct Watch {
     /// Last time the shell drew a frame; old = the shell is hidden.
     last_frame: Option<Instant>,
     /// Or it has switched the display off (`ShellApp::blank_since`).
-    dark: bool,
+    dark: Dark,
     appliance: bool,
     key_mapper_open: bool,
     key_map: BTreeMap<u16, key_mapper::Action>,
@@ -230,11 +230,39 @@ struct Watch {
     blank_drawn: Option<Instant>,
 }
 
+/// An idle TV whose screensaver is off: its picture is black, and a moment
+/// later its display off. CatosTV is in front.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Dark {
+    #[default]
+    No,
+    Yes,
+    /// Somebody is back. CatosTV has not drawn anything since.
+    Ending,
+}
+
 impl Watch {
     /// CatosTV is behind an app: it draws no frames. It draws none with the
     /// display off either, but then it is in front.
     fn is_behind(&self) -> bool {
-        !self.dark && self.last_frame.is_none_or(|t| t.elapsed() > HIDDEN_AFTER)
+        self.dark == Dark::No && self.last_frame.is_none_or(|t| t.elapsed() > HIDDEN_AFTER)
+    }
+
+    /// Somebody presses something, and the display comes on.
+    fn stirs(&mut self) {
+        if self.dark == Dark::Yes {
+            self.dark = Dark::Ending;
+        }
+    }
+
+    /// CatosTV draws again. Was it dark?
+    fn is_back(&mut self) -> bool {
+        let dark = std::mem::take(&mut self.dark) != Dark::No;
+        if dark {
+            // Its last frame is an old one, but no app was in front.
+            self.last_frame = Some(Instant::now());
+        }
+        dark
     }
 }
 
@@ -521,9 +549,12 @@ fn spawn_app_watcher(
             }
             // An app or a cast has taken the screen while the display was off,
             // and the UI loop doesn't run to notice it.
-            lock(&watch).dark &= all
+            if all
                 .as_ref()
-                .is_none_or(|list| list.iter().any(|t| t.activated && t.app_id == SHELL_APP_ID));
+                .is_some_and(|list| !list.iter().any(|t| t.activated && t.app_id == SHELL_APP_ID))
+            {
+                lock(&watch).dark = Dark::No;
+            }
             // What the remotes are talking to (catostv_core::uinput): Android
             // gets Android TV keys (Back = KEY_BACK).
             let now_front = match (hidden, android_front) {
@@ -864,9 +895,8 @@ fn light_when_somebody_is_back(watch: Arc<Mutex<Watch>>, light_up: impl Fn() + S
         let mut input = idle::Input::connect()?;
         loop {
             input.wait()?;
-            if lock(&watch).dark {
-                light_up();
-            }
+            lock(&watch).stirs();
+            light_up();
         }
     };
     let started = std::thread::Builder::new()
@@ -1408,7 +1438,8 @@ impl ShellApp {
         if let Err(e) = ipc::spawn_listener(ipc::socket_path(), move |cmd| {
             // With the display off nothing is drawn and the UI loop rests: it
             // would hear of this only once something else had lit the display.
-            if cmd.wakes() && lock(&watch).dark {
+            if cmd.wakes() {
+                lock(&watch).stirs();
                 light_up();
             }
             // A button of the Wii Remote opens an app, as a mapped key does.
@@ -1885,14 +1916,16 @@ impl ShellApp {
         eprintln!("catostv: idle, screen off");
         self.saver = Some(catostv::saver::Slideshow::new(Vec::new()));
         self.blank_since = Some(Instant::now());
-        lock(&self.watch).dark = true;
+        lock(&self.watch).dark = Dark::Yes;
     }
 
     /// The screen comes back: forget the black phase, switch the display on.
     fn wake_display(&mut self) {
         self.blank_since = None;
-        let dark = std::mem::take(&mut lock(&self.watch).dark);
-        if dark && self.power.is_off() {
+        if lock(&self.watch).is_back() {
+            // Nobody has seen yet what they press, nor what they still hold.
+            self.mapper.reset();
+            self.pointer.let_go();
             self.wake.lit(self.started.elapsed().as_secs_f64());
         }
         self.power.on();
@@ -5729,10 +5762,12 @@ impl eframe::App for ShellApp {
             p = Default::default();
             self.shell.go_home();
         }
-        // Frames come again, so somebody else has lit the display: swayidle
-        // does when a film starts to play behind CatosTV, and a TV that is
-        // plugged in again is on. Or an app has had the screen.
-        if self.blank_since.is_some() && (paused || !lock(&self.watch).dark) {
+        // Something else has lit the display: swayidle does when a film starts
+        // to play behind CatosTV, and a TV that is plugged in again is on. Or
+        // an app has had the screen.
+        if self.blank_since.is_some()
+            && (paused || self.power.lit_by_others() || lock(&self.watch).dark != Dark::Yes)
+        {
             self.saver = None;
             self.wake_display();
             self.last_input = Instant::now();
@@ -6307,7 +6342,201 @@ mod tests {
         assert!(!w.is_behind());
         w.last_frame = Instant::now().checked_sub(2 * HIDDEN_AFTER);
         assert!(w.is_behind());
-        w.dark = true;
+        w.dark = Dark::Yes;
         assert!(!w.is_behind());
+        // Nor while the display comes on, nor before the next frame.
+        w.stirs();
+        assert!(w.dark == Dark::Ending && !w.is_behind());
+        assert!(w.is_back() && !w.is_behind());
+        // Behind an app everything is pressed in the app.
+        w.last_frame = Instant::now().checked_sub(2 * HIDDEN_AFTER);
+        w.stirs();
+        assert!(w.is_behind() && !w.is_back() && w.is_behind());
+    }
+
+    /// The shell as it runs, without a screen: frame after frame, with what is
+    /// pressed in each.
+    struct Tv {
+        app: ShellApp,
+        ctx: egui::Context,
+    }
+
+    impl Tv {
+        fn new() -> Self {
+            a_home_of_its_own();
+            let ctx = egui::Context::default();
+            let mut app = ShellApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+            // This computer isn't the TV: it is not asked for anything.
+            app.refreshing = true;
+            app.playback_reading = true;
+            app.power = display::PowerSwitch::with_worker(|_| {});
+            let mut tv = Self { app, ctx };
+            tv.runs_for(0.1);
+            tv
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let size = egui::vec2(1280.0, 720.0);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            };
+            let mut out = self.ctx.clone().run_ui(input, |ui| {
+                use eframe::App;
+                let mut frame = eframe::Frame::_new_kittest();
+                self.app.logic(&ui.ctx().clone(), &mut frame);
+                self.app.ui(ui, &mut frame);
+            });
+            out.textures_delta.clear();
+        }
+
+        fn runs_for(&mut self, secs: f64) {
+            let t0 = Instant::now();
+            while t0.elapsed().as_secs_f64() < secs {
+                self.frame(vec![]);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// Nobody has pressed anything for a minute.
+        fn goes_black(&mut self) {
+            self.app.last_input = ago(61);
+            self.frame(vec![]);
+            assert!(self.app.blank_since.is_some());
+        }
+
+        /// Two seconds later its display is off, and nothing is drawn.
+        fn goes_off(&mut self) {
+            self.goes_black();
+            self.app.blank_since = Some(ago(2));
+            self.frame(vec![]);
+            assert!(self.app.power.is_off());
+            lock(&self.app.watch).last_frame = Some(ago(60));
+        }
+
+        fn opened_or_moved(&self) -> bool {
+            self.app.shell.files.is_some() || self.app.shell.moving
+        }
+    }
+
+    fn ago(secs: u64) -> Instant {
+        let long = Duration::from_secs(secs);
+        Instant::now().checked_sub(long).expect("up for a minute")
+    }
+
+    /// Not that of whoever runs these tests. It is thrown away with the
+    /// programs that are built for them.
+    fn a_home_of_its_own() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let built = std::env::current_exe().unwrap();
+            let home = built.with_file_name("catostv-shell-test");
+            let _ = std::fs::remove_dir_all(&home);
+            let config = home.join(".config/catostv");
+            std::fs::create_dir_all(&config).unwrap();
+            std::fs::create_dir_all(home.join("run")).unwrap();
+            let apps = "[[app]]\nname = \"Files\"\ncommand = \"catostv:files\"\n\
+                        [[app]]\nname = \"Catfyn\"\ncommand = \"catostv:fin\"\n";
+            std::fs::write(config.join("apps.toml"), apps).unwrap();
+            // The other theme fetches a picture.
+            let prefs = "theme = flat\nscreensaver = false\nscreensaver_minutes = 1\n";
+            std::fs::write(config.join("ui.conf"), prefs).unwrap();
+            // SAFETY: nothing else reads the environment meanwhile: every
+            // shell here is made after this.
+            unsafe {
+                std::env::set_var("HOME", &home);
+                std::env::set_var("XDG_RUNTIME_DIR", home.join("run"));
+                std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+                std::env::set_var("XDG_STATE_HOME", home.join("state"));
+                std::env::set_var("XDG_CACHE_HOME", home.join("cache"));
+                std::env::set_var("XDG_DATA_HOME", home.join("data"));
+                std::env::remove_var("CATOSTV_APPLIANCE");
+                std::env::remove_var("WAYLAND_DISPLAY");
+            }
+        });
+    }
+
+    /// OK, and a click on the first app.
+    fn presses(tv: &Tv) -> [[egui::Event; 2]; 2] {
+        let on_files = |(_, t): &&(Rect, Target)| matches!(t, Target::Rail(0));
+        let files = tv.app.hits.iter().find(on_files).unwrap().0.center();
+        let key = |pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: files,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        [[true, false].map(key), [true, false].map(button)]
+    }
+
+    #[test]
+    fn what_lights_a_dark_tv_does_nothing_else() {
+        let lights = |off: bool, held: f64, which: usize| {
+            let mut tv = Tv::new();
+            let [down, up] = presses(&tv)[which].clone();
+            let what = format!("{down:?}, off: {off}, held: {held}");
+            if off {
+                tv.goes_off()
+            } else {
+                tv.goes_black()
+            }
+            tv.frame(vec![down.clone()]);
+            tv.runs_for(held);
+            tv.frame(vec![up.clone()]);
+            tv.runs_for(0.05);
+            assert!(tv.app.blank_since.is_none(), "lights it: {what}");
+            assert!(!tv.opened_or_moved(), "{what}");
+            // Then it works.
+            tv.runs_for(1.1 - held);
+            tv.frame(vec![down]);
+            tv.frame(vec![up]);
+            tv.frame(vec![]);
+            assert!(tv.app.shell.files.is_some(), "{what}");
+        };
+        std::thread::scope(|s| {
+            for off in [false, true] {
+                // Tapped, or held until the picture is there.
+                for held in [0.05, 1.2] {
+                    for which in 0..2 {
+                        s.spawn(move || lights(off, held, which));
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_dark_tv_that_something_else_has_lit_shows_home() {
+        // The TV was plugged in again a moment after it went off.
+        let mut tv = Tv::new();
+        tv.goes_off();
+        lock(&tv.app.watch).last_frame = Some(Instant::now());
+        tv.runs_for(1.7);
+        assert!(tv.app.blank_since.is_none() && !tv.app.power.is_off());
+        // Shift, which only the compositor tells of. The picture is black, and
+        // then the display is off.
+        for off in [false, true] {
+            let mut tv = Tv::new();
+            if off {
+                tv.goes_off()
+            } else {
+                tv.goes_black()
+            }
+            lock(&tv.app.watch).last_frame = Some(Instant::now());
+            tv.frame(vec![]);
+            assert!(tv.app.blank_since.is_some(), "nobody there, off: {off}");
+            lock(&tv.app.watch).stirs();
+            tv.app.power.waker()();
+            tv.frame(vec![]);
+            assert!(tv.app.blank_since.is_none(), "off: {off}");
+        }
     }
 }

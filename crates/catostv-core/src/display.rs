@@ -45,8 +45,8 @@
 use crate::error::{Error, Result};
 use crate::process::{Cmd, Runner};
 use std::path::PathBuf;
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::time::{Duration, Instant};
 
 /// One display mode as advertised by the compositor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -681,15 +681,27 @@ pub fn power_tools_present() -> bool {
 /// machine) it does nothing.
 pub struct PowerSwitch {
     tx: Option<mpsc::Sender<bool>>,
-    off: bool,
+    screen: Arc<Mutex<Screen>>,
 }
+
+#[derive(Default)]
+struct Screen {
+    /// Switched off here, and not on again.
+    off: bool,
+    /// What the tool has done since then, and when.
+    done: Option<(bool, Instant)>,
+}
+
+/// The shell draws once a second at least, and nothing while the screen is off:
+/// one frame can still come after it went off, but none this much later.
+const UNDER_WAY: Duration = Duration::from_millis(1500);
 
 impl PowerSwitch {
     /// A switch that does nothing.
     pub fn disabled() -> Self {
         Self {
             tx: None,
-            off: false,
+            screen: Arc::default(),
         }
     }
 
@@ -699,30 +711,39 @@ impl PowerSwitch {
         if !appliance || !power_tools_present() {
             return Self::disabled();
         }
-        let mut s = Self::with_worker(|on| {
-            let _ = set_power(&mut crate::process::SystemRunner, on);
-        });
+        let mut s = Self::with(|on| set_power(&mut crate::process::SystemRunner, on).is_ok());
         s.force_on();
         s
     }
 
     /// A switch handing every change to `f` on its own thread (tests).
     pub fn with_worker(mut f: impl FnMut(bool) + Send + 'static) -> Self {
+        Self::with(move |on| {
+            f(on);
+            true
+        })
+    }
+
+    /// `f` says whether it has worked.
+    fn with(mut f: impl FnMut(bool) -> bool + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel::<bool>();
+        let mut s = Self::disabled();
+        let screen = s.screen.clone();
         let spawned = std::thread::Builder::new()
             .name("catostv-power".into())
             .spawn(move || {
                 for on in rx {
-                    f(on);
+                    if f(on) {
+                        lock(&screen).done = Some((on, Instant::now()));
+                    }
                 }
             });
-        match spawned {
-            Ok(_) => Self {
-                tx: Some(tx),
-                off: false,
-            },
-            Err(_) => Self::disabled(),
-        }
+        s.tx = spawned.is_ok().then_some(tx);
+        s
+    }
+
+    fn screen(&self) -> MutexGuard<'_, Screen> {
+        lock(&self.screen)
     }
 
     fn send(&self, on: bool) {
@@ -733,39 +754,64 @@ impl PowerSwitch {
 
     /// Switch the screen off (once).
     pub fn off(&mut self) {
-        if self.tx.is_some() && !self.off {
-            self.off = true;
+        let mut screen = self.screen();
+        if self.tx.is_some() && !screen.off {
+            *screen = Screen {
+                off: true,
+                done: None,
+            };
             self.send(false);
         }
     }
 
     /// Switch the screen on, if this switch turned it off.
     pub fn on(&mut self) {
-        if self.off {
-            self.off = false;
+        if std::mem::take(&mut self.screen().off) {
             self.send(true);
         }
     }
 
     /// Switch the screen on whatever this switch believes.
     pub fn force_on(&mut self) {
-        self.off = false;
+        self.screen().off = false;
         self.send(true);
     }
 
-    /// Switches the screen on from another thread, in order with the rest.
+    /// Switches the screen on from another thread, in order with the rest, if
+    /// this switch turned it off. The switch hears of it with
+    /// [`Self::lit_by_others`].
     pub fn waker(&self) -> impl Fn() + Send + 'static {
-        let tx = self.tx.clone();
+        let (tx, screen) = (self.tx.clone(), self.screen.clone());
         move || {
-            if let Some(tx) = &tx {
+            let screen = lock(&screen);
+            if screen.off
+                && let Some(tx) = &tx
+            {
                 let _ = tx.send(true);
             }
         }
     }
 
     pub fn is_off(&self) -> bool {
-        self.off
+        self.screen().off
     }
+
+    /// Asked while something is drawn: is the screen on although this switch
+    /// turned it off? [`Self::waker`] has lit it then, or swayidle when a film
+    /// started, or the TV was plugged in again.
+    ///
+    /// Not when `wlopm` has failed: then it was never off.
+    pub fn lit_by_others(&self) -> bool {
+        let screen = self.screen();
+        screen.off
+            && screen
+                .done
+                .is_some_and(|(on, at)| on || at.elapsed() >= UNDER_WAY)
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -1170,6 +1216,62 @@ DP-1 \"SAC DP 0000000100000 (DP-1)\"
         let got = || rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!([got(), got()], [false, true]);
         PowerSwitch::disabled().waker()();
+    }
+
+    #[test]
+    fn a_screen_that_something_else_has_lit_is_noticed() {
+        let mut s = PowerSwitch::with_worker(|_| {});
+        let wait_for = |s: &PowerSwitch, on: bool| {
+            let done = || s.screen().done.is_some_and(|(what, _)| what == on);
+            let t0 = Instant::now();
+            while !done() {
+                assert!(t0.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        assert!(!s.lit_by_others(), "it was never off");
+        s.off();
+        wait_for(&s, false);
+        assert!(!s.lit_by_others(), "a last frame");
+        // Another one, a while later: swayidle, or the TV was plugged in again.
+        s.screen().done = Instant::now().checked_sub(UNDER_WAY).map(|t| (false, t));
+        assert!(s.lit_by_others());
+        s.on();
+        assert!(!s.lit_by_others());
+        // Our own threads need no while.
+        s.off();
+        s.waker()();
+        wait_for(&s, true);
+        assert!(s.lit_by_others());
+    }
+
+    #[test]
+    fn a_screen_that_does_not_go_off_is_not_taken_for_lit() {
+        let (tx, rx) = mpsc::channel();
+        let mut s = PowerSwitch::with(move |on| {
+            let _ = tx.send(on);
+            false
+        });
+        s.off();
+        s.waker()();
+        let got = || rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!([got(), got()], [false, true]);
+        // Black it stays, or Home would come back every time.
+        assert!(s.is_off() && !s.lit_by_others());
+    }
+
+    #[test]
+    fn a_screen_that_is_on_is_left_alone_by_other_threads() {
+        let (tx, rx) = mpsc::channel();
+        let mut s = PowerSwitch::with_worker(move |on| {
+            let _ = tx.send(on);
+        });
+        s.waker()();
+        s.off();
+        s.on();
+        s.waker()();
+        drop(s);
+        assert_eq!(rx.iter().collect::<Vec<_>>(), [false, true]);
     }
 
     #[test]

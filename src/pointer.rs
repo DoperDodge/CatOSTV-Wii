@@ -172,6 +172,8 @@ pub struct Pointer {
     here: bool,
     last_move: Option<Instant>,
     wheel_acc: f32,
+    /// The buttons that are down.
+    down: Vec<PointerButton>,
 }
 
 impl Default for Pointer {
@@ -188,7 +190,13 @@ impl Pointer {
             here: false,
             last_move: None,
             wheel_acc: 0.0,
+            down: Vec::new(),
         }
+    }
+
+    /// Whatever is held now counts for nothing when it is let go of.
+    pub fn let_go(&mut self) {
+        self.down.clear();
     }
 
     /// Read this frame's pointer events and update cursor visibility.
@@ -210,15 +218,20 @@ impl Pointer {
                     }
                     Event::PointerGone => self.here = false,
                     Event::PointerButton {
-                        pos,
                         button,
-                        pressed: false,
+                        pressed: true,
                         ..
-                    } => match button {
-                        PointerButton::Primary => f.click = Some(*pos),
-                        PointerButton::Secondary => f.back = true,
-                        _ => {}
-                    },
+                    } => self.down.push(*button),
+                    Event::PointerButton { pos, button, .. } => {
+                        let held = self.down.len();
+                        self.down.retain(|b| b != button);
+                        match button {
+                            _ if self.down.len() == held => {}
+                            PointerButton::Primary => f.click = Some(*pos),
+                            PointerButton::Secondary => f.back = true,
+                            _ => {}
+                        }
+                    }
                     Event::MouseWheel { unit, delta, .. } => {
                         self.wheel_acc += match unit {
                             MouseWheelUnit::Point => delta.y / POINTS_PER_STEP,

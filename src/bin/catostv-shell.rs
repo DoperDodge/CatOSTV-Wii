@@ -230,6 +230,14 @@ struct Watch {
     blank_drawn: Option<Instant>,
 }
 
+impl Watch {
+    /// CatosTV is behind an app: it draws no frames. It draws none with the
+    /// display off either, but then it is in front.
+    fn is_behind(&self) -> bool {
+        !self.dark && self.last_frame.is_none_or(|t| t.elapsed() > HIDDEN_AFTER)
+    }
+}
+
 /// The shell repaints at least once a second while visible.
 const HIDDEN_AFTER: Duration = Duration::from_millis(1500);
 /// Hidden sooner right after opening an app: the switch to it comes
@@ -361,8 +369,7 @@ fn spawn_app_watcher(
                     w.foreground.clone(),
                     w.android_front,
                     w.appliance,
-                    w.last_frame.is_none_or(|t| t.elapsed() > HIDDEN_AFTER)
-                        || w.blank.is_some_and(|t| t.elapsed() > BEHIND_APP_AFTER),
+                    w.is_behind() || w.blank.is_some_and(|t| t.elapsed() > BEHIND_APP_AFTER),
                     w.foreground_window.clone(),
                     w.mouse,
                 )
@@ -512,18 +519,18 @@ fn spawn_app_watcher(
                 eprintln!("catostv: Android came over Home; back to Home");
                 let _ = compositor::show_shell_workspace(&mut SystemRunner, true);
             }
+            // An app or a cast has taken the screen while the display was off,
+            // and the UI loop doesn't run to notice it.
+            lock(&watch).dark &= all
+                .as_ref()
+                .is_none_or(|list| list.iter().any(|t| t.activated && t.app_id == SHELL_APP_ID));
             // What the remotes are talking to (catostv_core::uinput): Android
             // gets Android TV keys (Back = KEY_BACK).
-            let dark = {
-                let mut w = lock(&watch);
-                // An app or a cast has taken the screen, and the UI loop
-                // doesn't run to notice it.
-                w.dark &= all.as_ref().is_none_or(|list| {
-                    list.iter().any(|t| t.activated && t.app_id == SHELL_APP_ID)
-                });
-                w.dark
+            let now_front = match (hidden, android_front) {
+                (false, _) => uinput::Front::Shell,
+                (true, true) => uinput::Front::Android,
+                (true, false) => uinput::Front::App,
             };
-            let now_front = uinput::Front::now(hidden, dark, android_front);
             let app = fg.clone().filter(|_| now_front != uinput::Front::Shell);
             if appliance && profile_app.as_ref() != Some(&app) {
                 uinput::set_front_app(app.as_deref());
@@ -1413,8 +1420,7 @@ impl ShellApp {
                     let w = lock(&watch);
                     (
                         w.appliance,
-                        w.last_frame.is_none_or(|t| t.elapsed() > HIDDEN_AFTER)
-                            || w.blank.is_some_and(|t| t.elapsed() > BEHIND_APP_AFTER),
+                        w.is_behind() || w.blank.is_some_and(|t| t.elapsed() > BEHIND_APP_AFTER),
                     )
                 };
                 let _ = tx.send(Msg::MappedApp(id));
@@ -1433,8 +1439,7 @@ impl ShellApp {
                     (
                         w.key_map.get(&code).cloned(),
                         w.appliance,
-                        w.last_frame.is_none_or(|t| t.elapsed() > HIDDEN_AFTER)
-                            || w.blank.is_some_and(|t| t.elapsed() > BEHIND_APP_AFTER),
+                        w.is_behind() || w.blank.is_some_and(|t| t.elapsed() > BEHIND_APP_AFTER),
                     )
                 };
                 match action {
@@ -1503,11 +1508,7 @@ impl ShellApp {
             if matches!(cmd, ShellCommand::Escape) {
                 let (appliance, hidden) = {
                     let w = lock(&watch);
-                    (
-                        w.appliance,
-                        w.last_frame
-                            .is_none_or(|t| t.elapsed() > Duration::from_millis(1500)),
-                    )
+                    (w.appliance, w.is_behind())
                 };
                 if appliance && hidden {
                     // The message goes first, so the very first frame after
@@ -1532,11 +1533,7 @@ impl ShellApp {
             ) {
                 let (appliance, hidden) = {
                     let w = lock(&watch);
-                    (
-                        w.appliance,
-                        w.last_frame
-                            .is_none_or(|t| t.elapsed() > Duration::from_millis(1500)),
-                    )
+                    (w.appliance, w.is_behind())
                 };
                 // A film plays: its control bar draws the volume panel, so
                 // the window never comes over the film (two 4K layers to
@@ -1894,8 +1891,8 @@ impl ShellApp {
     /// The screen comes back: forget the black phase, switch the display on.
     fn wake_display(&mut self) {
         self.blank_since = None;
-        lock(&self.watch).dark = false;
-        if self.power.is_off() {
+        let dark = std::mem::take(&mut lock(&self.watch).dark);
+        if dark && self.power.is_off() {
             self.wake.lit(self.started.elapsed().as_secs_f64());
         }
         self.power.on();
@@ -5626,11 +5623,10 @@ impl eframe::App for ShellApp {
         }
         // Back from an app (no frames while it was in front): the idle
         // time starts now.
-        if focused && !self.was_focused
-            || lock(&self.watch)
-                .last_frame
-                .is_some_and(|t| t.elapsed() > Duration::from_secs(2))
-        {
+        let paused = lock(&self.watch)
+            .last_frame
+            .is_some_and(|t| t.elapsed() > Duration::from_secs(2));
+        if focused && !self.was_focused || paused {
             self.last_input = Instant::now();
         }
         // The window has the keys again (Home, or over the app): show
@@ -5732,6 +5728,14 @@ impl eframe::App for ShellApp {
             self.pending_nav.clear();
             p = Default::default();
             self.shell.go_home();
+        }
+        // Frames come again, so somebody else has lit the display: swayidle
+        // does when a film starts to play behind CatosTV, and a TV that is
+        // plugged in again is on. Or an app has had the screen.
+        if self.blank_since.is_some() && (paused || !lock(&self.watch).dark) {
+            self.saver = None;
+            self.wake_display();
+            self.last_input = Instant::now();
         }
         if self.launching.is_some() {
             actions.append(&mut self.pending_nav);
@@ -6287,5 +6291,23 @@ fn wait_for_window(want: &str, budget: Duration) -> bool {
             return false;
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_in_front_of_a_dark_home_screen() {
+        let mut w = Watch {
+            last_frame: Some(Instant::now()),
+            ..Watch::default()
+        };
+        assert!(!w.is_behind());
+        w.last_frame = Instant::now().checked_sub(2 * HIDDEN_AFTER);
+        assert!(w.is_behind());
+        w.dark = true;
+        assert!(!w.is_behind());
     }
 }

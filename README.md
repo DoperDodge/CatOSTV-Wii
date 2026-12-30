@@ -8,7 +8,8 @@
 This edition adds the Wii Remote and an honest list of streaming services.</p>
 
 <p align="center">
-  <a href="#install"><strong>Install</strong></a>
+  <a href="https://github.com/DoperDodge/CatOSTV-Wii/releases"><strong>Download ISO</strong></a>
+  &nbsp;·&nbsp; <a href="#install">Install</a>
   &nbsp;·&nbsp; <a href="MANUAL.md">Manual</a>
   &nbsp;·&nbsp; <a href="MANUAL.md#wii-remote">Wii Remote</a>
   &nbsp;·&nbsp; <a href="docs/STREAMING-SERVICES.md">Streaming services</a>
@@ -87,8 +88,9 @@ You need a **UEFI x86-64 PC**, a disk of **20 GB or more**, an internet
 connection and a USB stick of **8 GB or more**. A 64 GB disk gives Android
 apps and games more room.
 
-1. Get the ISO from the [releases](https://github.com/DoperDodge/CatOSTV-Wii/releases).
-   If there is none yet, [build it](#build-from-source), or let GitHub do it. The
+1. Get the ISO from this edition's
+   [releases](https://github.com/DoperDodge/CatOSTV-Wii/releases), or
+   [build it](#build-from-source). The
    [original's ISO](https://github.com/CatosTV/CatOSTV/releases/latest)
    installs CatosTV without Wii Remotes and the list of services.
 2. Write the ISO to USB, then boot the PC from it.

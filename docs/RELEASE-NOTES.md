@@ -75,8 +75,8 @@ What was tried, on what, and what wasn't is in the
 - `catostv-diag wiimote` and `catostv-diag providers` say what a report about
   either needs, without personal data.
 - A TV only installs releases of its own edition.
-- GitHub can build the ISO, for whoever has no Arch Linux
-  ([how](../README.md#build-from-source)).
+- GitHub can build the ISO, for whoever has no Arch Linux, and attaches it to a
+  release ([how](../README.md#build-from-source)).
 
 ## New settings
 

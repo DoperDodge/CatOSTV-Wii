@@ -21,6 +21,11 @@ doesn't match your TV, please open an issue.
 
 ## Installing
 
+First write the ISO to a USB stick **as an image**. Copying the file onto the
+stick isn't enough. On Windows use [Rufus](https://rufus.ie/en/) and pick
+*DD Image mode* when it asks. On a Mac or Linux use
+[balenaEtcher](https://etcher.balena.io). Everything on the stick is erased.
+
 Boot the PC from the CatosTV USB stick in **UEFI mode**. The menu starts the
 first entry after ten seconds.
 

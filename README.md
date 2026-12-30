@@ -87,8 +87,8 @@ You need a **UEFI x86-64 PC**, a disk of **20 GB or more**, an internet
 connection and a USB stick of **8 GB or more**. A 64 GB disk gives Android
 apps and games more room.
 
-1. Get the ISO. This edition has no release to download yet, so
-   [build it](#build-from-source), or let GitHub do it. The
+1. Get the ISO from the [releases](https://github.com/DoperDodge/CatOSTV-Wii/releases).
+   If there is none yet, [build it](#build-from-source), or let GitHub do it. The
    [original's ISO](https://github.com/CatosTV/CatOSTV/releases/latest)
    installs CatosTV without Wii Remotes and the list of services.
 2. Write the ISO to USB, then boot the PC from it.

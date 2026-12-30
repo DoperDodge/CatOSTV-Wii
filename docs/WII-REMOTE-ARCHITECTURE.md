@@ -59,6 +59,17 @@ Checked against the sources on 2026-12-29:
   named last, so CatosTV names it after the axis.
 * labwc reloads the cursor theme on `--reconfigure` (0.8.0 and later).
 
+To check them again: Arch's packages of
+[Linux](https://gitlab.archlinux.org/archlinux/packaging/packages/linux)
+(`config.x86_64`) and
+[BlueZ](https://gitlab.archlinux.org/archlinux/packaging/packages/bluez), the
+[`autopair` plugin](https://kernel.googlesource.com/pub/scm/bluetooth/bluez/+/refs/tags/5.88/plugins/autopair.c)
+of BlueZ 5.88, which also explains SYNC and 1+2,
+[WiiBrew](https://wiibrew.org/wiki/Wiimote) and
+[Dolphin](https://github.com/dolphin-emu/dolphin) for the remote itself,
+[wlroots](https://gitlab.freedesktop.org/wlroots/wlroots) and
+[labwc](https://github.com/labwc/labwc).
+
 ## 3. Where the plan and the fork disagree
 
 1. **There is no "existing CatosTV hand".** The session uses the stock Adwaita

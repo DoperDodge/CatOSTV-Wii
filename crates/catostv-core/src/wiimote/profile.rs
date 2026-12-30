@@ -623,6 +623,20 @@ mod tests {
     }
 
     #[test]
+    fn a_button_needs_the_hand_if_anything_it_does_needs_it() {
+        let mut p = Builtin::Standard.profile();
+        assert!(p.needs_no_hand(B) && p.needs_no_hand(Button::Plus));
+        assert!(!p.needs_no_hand(A) && !p.needs_no_hand(One));
+        p.assign(Trigger::hold(&[B]), Action::RightClick, true);
+        assert!(!p.needs_no_hand(B));
+        p.assign(Trigger::press(&[A, Button::Plus]), Action::Grab, true);
+        assert!(!p.needs_no_hand(Button::Plus));
+        // This one does nothing any more.
+        p.clear(Trigger::press(&[One]));
+        assert!(p.needs_no_hand(One));
+    }
+
+    #[test]
     fn reset_keeps_the_users_name() {
         let mut p = Profile {
             id: "user-1".into(),

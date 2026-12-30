@@ -1206,8 +1206,11 @@ DP-1 \"SAC DP 0000000100000 (DP-1)\"
             assert_eq!(r.seen[0].display(), "wlopm");
         }
         let mut r = FakeRunner::new();
-        r.push(CmdOutput::failed(1, "no compositor"));
-        assert!(!is_off(&mut r));
+        r.push(CmdOutput {
+            code: Some(1),
+            ..CmdOutput::ok("HDMI-A-1 off\n")
+        });
+        assert!(!is_off(&mut r), "wlopm has failed");
     }
 
     #[test]
@@ -1225,10 +1228,9 @@ DP-1 \"SAC DP 0000000100000 (DP-1)\"
         s.on(); // already on
         s.force_on(); // always sent
         s.off();
-        assert_eq!(
-            [got(&rx), got(&rx), got(&rx), got(&rx)],
-            [false, true, true, false]
-        );
+        s.force_on();
+        assert!(!s.is_off());
+        assert_eq!([(); 5].map(|()| got(&rx)), [false, true, true, false, true]);
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
     }
 
@@ -1266,8 +1268,10 @@ DP-1 \"SAC DP 0000000100000 (DP-1)\"
         assert!(s.lit_by_others());
         s.on();
         assert!(!s.lit_by_others());
-        // Our own threads need no while.
+        wait_for(&s, true);
         s.off();
+        assert!(!s.lit_by_others(), "that was the time before");
+        // Our own threads need no while.
         s.waker()();
         wait_for(&s, true);
         assert!(s.lit_by_others());

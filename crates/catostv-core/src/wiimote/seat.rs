@@ -660,6 +660,7 @@ mod tests {
                         assert!(rig.seat.engine(1).unwrap().hand().is_some());
                     }
                     rig.button(2, b, false);
+                    assert_eq!(rig.seat.owner(), Some(1), "let go of {b:?}");
                 }
                 // This one is for the hand.
                 rig.button(2, Button::A, true);
@@ -667,6 +668,22 @@ mod tests {
                 assert!(rig.seat.engine(2).unwrap().hand().is_some());
             }
         }
+    }
+
+    #[test]
+    fn letting_go_of_a_button_asks_for_nothing() {
+        let (mut rig, mut sims) = two(Screen::default());
+        rig.run(&[(1, &sims[0]), (2, &sims[1])], 5.0);
+        points_to(&mut rig, &mut sims, 0, 0.4, 0.4);
+        rig.button(2, Button::Plus, true);
+        // By then nobody points any more.
+        rig.run(&[(1, &sims[0]), (2, &sims[1])], 4.0);
+        assert_eq!(rig.seat.owner(), Some(1));
+        rig.button(2, Button::Plus, false);
+        assert_eq!(rig.seat.owner(), Some(1));
+        // Pressed now, it takes the hand over.
+        rig.button(2, Button::Plus, true);
+        assert_eq!(rig.seat.owner(), Some(2));
     }
 
     /// Nobody has touched it since one end of the bar was covered.

@@ -6496,12 +6496,18 @@ mod tests {
             tv.runs_for(0.05);
             assert!(tv.app.blank_since.is_none(), "lights it: {what}");
             assert!(!tv.opened_or_moved(), "{what}");
-            // Then it works.
-            tv.runs_for(1.1 - held);
-            tv.frame(vec![down]);
-            tv.frame(vec![up]);
-            tv.frame(vec![]);
-            assert!(tv.app.shell.files.is_some(), "{what}");
+            let again = |tv: &mut Tv| {
+                tv.frame(vec![down.clone()]);
+                tv.frame(vec![up.clone()]);
+                tv.frame(vec![]);
+            };
+            if held < 1.0 {
+                again(&mut tv);
+                assert!(!tv.opened_or_moved(), "nobody sees it yet: {what}");
+                tv.runs_for(1.1 - held);
+            }
+            again(&mut tv);
+            assert!(tv.app.shell.files.is_some(), "then it works: {what}");
         };
         std::thread::scope(|s| {
             for off in [false, true] {

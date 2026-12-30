@@ -323,12 +323,14 @@ mod tests {
 
     const DT: f64 = 0.01;
 
+    /// Side by side they could be the bar.
+    fn pair(a: P, b: P) -> Option<f64> {
+        let across = sub(b, a);
+        (across.1.abs() < 0.2 * across.0.abs()).then(|| len(across))
+    }
+
     /// The dots at this time, with a bar of 120 pixels.
     fn look(lights: &mut Lights, dots: &[P], now: f64) -> Look {
-        let pair = |a: P, b: P| {
-            let across = sub(b, a);
-            (across.1.abs() < 0.2 * across.0.abs()).then(|| len(across))
-        };
         lights.look(dots, (120.0, 0.0), pair, now)
     }
 
@@ -364,15 +366,14 @@ mod tests {
     /// One end was covered when the remote first saw the bar.
     #[test]
     fn the_end_of_the_bar_that_shows_up_late_is_not_a_lamp() {
-        let see = |lights: &mut Lights, dots: &[P], now: f64| {
-            let pair = |a: P, b: P| ((b.1 - a.1).abs() < 30.0).then(|| len(sub(b, a)));
-            lights.look(dots, (0.0, 0.0), pair, now)
-        };
+        let see =
+            |lights: &mut Lights, dots: &[P], now: f64| lights.look(dots, (0.0, 0.0), pair, now);
         for (here, there) in [(BAR[0], BAR[1]), (BAR[1], BAR[0])] {
             let mut lights = Lights::default();
             lights.go_to([Some(here), None], 0.0);
             assert_eq!(see(&mut lights, &[here], 4.0), lies(1));
-            // This is one: the bar is level.
+            // On its own it may be one. The next is one: the bar is level.
+            assert_eq!(see(&mut lights, &[there], 4.5), lies(0));
             let lamp = (30.0, 200.0);
             assert_eq!(see(&mut lights, &[lamp, here], 5.0), lies(1));
             for now in [6.0, 7.0] {
@@ -388,6 +389,10 @@ mod tests {
         let mut lights = Lights::default();
         lights.go_to([Some(BAR[0]), None], 0.0);
         assert_eq!(look(&mut lights, &[BAR[0], (55.0, 10.0)], 4.0), lies(1));
+        // The bar is known to be twice as wide.
+        for now in [5.0, 6.0] {
+            assert_eq!(look(&mut lights, &[BAR[0], (0.0, 3.0)], now), lies(1));
+        }
     }
 
     #[test]

@@ -438,6 +438,34 @@ mod tests {
     }
 
     #[test]
+    fn a_button_counts_when_it_is_let_go_of() {
+        use PointerButton::{Primary, Secondary};
+        let ctx = egui::Context::default();
+        let mut p = Pointer::new();
+        let does = |p: &mut Pointer, button, pressed| {
+            let event = Event::PointerButton {
+                pos: pos2(300.0, 300.0),
+                button,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let f = with(p, &ctx, vec![event]).0;
+            (f.click.is_some(), f.back)
+        };
+        // Both are down for a moment.
+        assert_eq!(does(&mut p, Primary, true), (false, false));
+        assert_eq!(does(&mut p, Secondary, true), (false, false));
+        assert_eq!(does(&mut p, Primary, false), (true, false));
+        assert_eq!(does(&mut p, Secondary, false), (false, true));
+        // This one went down while the picture was black.
+        does(&mut p, Primary, true);
+        p.let_go();
+        assert_eq!(does(&mut p, Primary, false), (false, false));
+        does(&mut p, Primary, true);
+        assert_eq!(does(&mut p, Primary, false), (true, false));
+    }
+
+    #[test]
     fn the_least_touch_lights_a_dark_screen() {
         let ctx = egui::Context::default();
         let mut p = Pointer::new();

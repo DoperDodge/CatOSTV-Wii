@@ -83,6 +83,17 @@ pub fn show_shell_workspace(r: &mut dyn Runner, appliance: bool) -> Result<()> {
     press(r, "F11", appliance)
 }
 
+/// What a phone played is over: show CatosTV, not an empty App desktop.
+///
+/// Not on a dark TV: CatosTV is in front already, and the compositor takes the
+/// chord for somebody's keys, which light the display (`crate::idle`).
+pub fn show_shell_after_cast(r: &mut dyn Runner, appliance: bool) -> Result<()> {
+    if crate::display::is_off(r) {
+        return Ok(());
+    }
+    show_shell_workspace(r, appliance)
+}
+
 /// Bring the CatosTV window onto the App desktop, on top of the app, with
 /// the keys (Quick settings or the volume panel over an app).
 pub fn shell_over_app(r: &mut dyn Runner, appliance: bool) -> Result<()> {
@@ -170,7 +181,7 @@ pub fn set_tv_output(r: &mut dyn Runner, config: &Path, connector: &str) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::process::fake::FakeRunner;
+    use crate::process::{Output, fake::FakeRunner};
 
     #[test]
     fn android_yields_to_the_requested_screen() {
@@ -248,6 +259,17 @@ mod tests {
             .filter_map(|rule| rule.split('"').nth(1))
             .collect();
         assert_eq!(at_home, ["catostv-shell"]);
+    }
+
+    #[test]
+    fn a_cast_that_ends_does_not_light_a_dark_tv() {
+        let mut r = FakeRunner::new();
+        r.push(Output::ok("HDMI-A-1 off\n"));
+        show_shell_after_cast(&mut r, true).unwrap();
+        assert_eq!(r.seen.len(), 1, "nothing is pressed");
+        r.push(Output::ok("HDMI-A-1 on\n"));
+        show_shell_after_cast(&mut r, true).unwrap();
+        assert!(r.seen[2].display().contains("F11"));
     }
 
     #[test]

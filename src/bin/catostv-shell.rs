@@ -803,7 +803,9 @@ fn spawn_app_watcher(
                     fg.as_deref() == Some(ev.id())
                         || (android_front && ev.id() == android::SESSION_APP_ID)
                 });
-                if front_ended && appliance {
+                // On a dark TV CatosTV is in front already, and switching to it
+                // would light the display (`compositor::show_shell_after_cast`).
+                if front_ended && appliance && lock(&watch).dark == Dark::No {
                     // Back to CatosTV right away; the UI catches up (and
                     // handles the event) once it is visible again.
                     let _ = compositor::show_shell_workspace(&mut SystemRunner, true);

@@ -241,7 +241,7 @@ fn main() {
                         })
                         .unwrap_or(false);
                     if ended && appliance {
-                        let _ = compositor::show_shell_workspace(&mut SystemRunner, true);
+                        let _ = compositor::show_shell_after_cast(&mut SystemRunner, true);
                     }
                     dlna::pump_events(&d);
                     thread::sleep(Duration::from_secs(1));

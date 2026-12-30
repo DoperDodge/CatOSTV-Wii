@@ -660,6 +660,14 @@ pub fn set_power(r: &mut dyn Runner, on: bool) -> Result<()> {
     Ok(())
 }
 
+/// Every screen is off. (`wlopm` alone lists them.)
+pub fn is_off(r: &mut dyn Runner) -> bool {
+    r.run_ok(&Cmd::new("wlopm")).is_ok_and(|out| {
+        let mut screens = out.stdout.lines().peekable();
+        screens.peek().is_some() && screens.all(|s| s.ends_with(" off"))
+    })
+}
+
 /// Something is played on the TV from a phone: light it before the player
 /// opens. With the display off labwc has no size for its window, which then
 /// stays small in a corner.
@@ -1180,6 +1188,26 @@ DP-1 \"SAC DP 0000000100000 (DP-1)\"
         let mut r = FakeRunner::new();
         set_power(&mut r, false).unwrap();
         assert_eq!(r.seen[0].display(), "wlopm --off '*'");
+    }
+
+    #[test]
+    fn dark_is_when_every_screen_is_off() {
+        for (says, dark) in [
+            ("HDMI-A-1 off\n", true),
+            ("HDMI-A-1 on\n", false),
+            ("DP-1 off\nHDMI-A-1 on\n", false),
+            ("DP-1 off\nHDMI-A-1 off\n", true),
+            // No screen.
+            ("", false),
+        ] {
+            let mut r = FakeRunner::new();
+            r.push(CmdOutput::ok(says));
+            assert_eq!(is_off(&mut r), dark, "{says}");
+            assert_eq!(r.seen[0].display(), "wlopm");
+        }
+        let mut r = FakeRunner::new();
+        r.push(CmdOutput::failed(1, "no compositor"));
+        assert!(!is_off(&mut r));
     }
 
     #[test]

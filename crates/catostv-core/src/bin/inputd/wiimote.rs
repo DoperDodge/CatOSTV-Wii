@@ -617,6 +617,9 @@ impl<S: Sink> Service<S> {
             self.sink.active(true);
             self.look(now);
         }
+        // It connects because somebody has pressed a button on it.
+        let outs = self.seat.with(id, now, |e| e.is_there());
+        self.act(outs);
     }
 
     /// Light the remote's number (the driver lights the first one on every
@@ -1698,6 +1701,24 @@ mod tests {
         rig.run(0.6);
         assert!(!rig.did(&Out::Shell(ShellCommand::NavRight)), "still held");
         rig.until("not in the status", |r| r.status().remotes.is_empty());
+    }
+
+    /// Somebody has pressed a button on it, or it wouldn't connect.
+    #[test]
+    fn a_remote_that_connects_wakes_the_tv() {
+        for front in [Front::Shell, Front::App] {
+            let mut rig = Rig::new("wakes");
+            *rig.screen.borrow_mut() = screen(front, None, false);
+            for (n, hid) in [(3, "a"), (13, "b")] {
+                rig.forget();
+                rig.remote(n, hid);
+                rig.until("connected", |r| {
+                    r.s.remotes.iter().any(|r| r.hid.ends_with(hid))
+                });
+                let wakes = rig.did(&Out::Shell(ShellCommand::Wake));
+                assert_eq!(wakes, front == Front::Shell, "{front:?} {hid}");
+            }
+        }
     }
 
     #[test]

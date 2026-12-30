@@ -739,18 +739,17 @@ impl Engine {
         let edges = self.matcher.on_button(b, down, now);
         self.edges(edges, now, &mut out);
         if down && !self.profile.uses(b) {
-            self.is_there(&mut out);
+            out.extend(self.is_there());
         }
         self.look_for_bar(now);
         out
     }
 
-    /// Nothing came of a press that CatosTV would notice, and the TV may be
-    /// dark: say that somebody is there.
-    fn is_there(&self, out: &mut Vec<Out>) {
-        if self.screen.front == Front::Shell {
-            out.push(Out::Shell(ShellCommand::Wake));
-        }
+    /// Somebody has the remote in hand and does nothing that CatosTV would
+    /// notice. The TV may be dark: say so.
+    pub fn is_there(&self) -> Vec<Out> {
+        let notices = self.screen.front == Front::Shell;
+        Vec::from_iter(notices.then_some(Out::Shell(ShellCommand::Wake)))
     }
 
     /// The kernel dropped events: these are down now.
@@ -789,7 +788,7 @@ impl Engine {
         if what != Holding::Nothing {
             self.held.push(Held { action, what });
         } else if !out[before..].iter().any(Out::is_heard) {
-            self.is_there(out);
+            out.extend(self.is_there());
         }
         // The hand shows that it presses.
         self.show_look(out);

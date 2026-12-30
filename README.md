@@ -136,10 +136,10 @@ cd CatOSTV-Wii
 
 The ISO is written to `out/`.
 
-Without Arch Linux, GitHub can build it for you in about 20 minutes. On the page of your
-repository or fork, open **Actions → iso → Run workflow**. The ISO is then at the bottom of
-the finished run's page, for two weeks. GitHub shows the button once the workflow is on the
-default branch, and you have to be signed in.
+Without Arch Linux, GitHub can build it for you in about 20 minutes. Publish a release in
+your repository or fork, and the ISO is attached to it. Or open **Actions → iso → Run
+workflow**: the ISO is then at the bottom of the finished run's page, for two weeks. GitHub
+shows that button once the workflow is on the default branch, and you have to be signed in.
 
 ## Credits and licence
 

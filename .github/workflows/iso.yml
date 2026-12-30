@@ -1,10 +1,15 @@
-# Builds the installer ISO on request, for whoever has no Arch Linux at hand:
-# Actions → iso → Run workflow. The ISO is at the bottom of the finished run's
-# page. A push that changes the recipe only tries whether it still works.
+# Builds the installer ISO, for whoever has no Arch Linux at hand:
+# - Publish a release: the ISO and its checksum are attached to it.
+# - Actions → iso → Run workflow: the ISO is at the bottom of the finished
+#   run's page.
+# A push that changes the recipe tries all of it except the attaching.
 name: iso
 on:
+  release:
+    types: [published]
   workflow_dispatch:
   push:
+    branches: ['**'] # not the tag of a release, which would build it twice
     paths:
       - .github/workflows/iso.yml
       - scripts/build-iso.sh
@@ -37,16 +42,43 @@ jobs:
           chown -R builder .
           sudo -H -u builder bash -ec 'rustup default stable && ./scripts/build-iso.sh'
           df -h .
-      - name: Size and checksum
+      - name: Name, size and checksum
         run: |
           cd out
-          ls -l *.iso
-          sha256sum *.iso | tee -a "$GITHUB_STEP_SUMMARY"
+          # The original's ISO of the same version has the same name.
+          iso=$(ls catostv-*.iso)
+          mv "$iso" "catostv-wii-${iso#catostv-}"
+          iso="catostv-wii-${iso#catostv-}"
+          sha256sum "$iso" > "$iso.sha256"
+          ls -l
+          cat "$iso.sha256" >> "$GITHUB_STEP_SUMMARY"
+          if (( $(stat -c %s "$iso") >= 2 ** 31 )); then
+            echo "::error::$iso is too large: a release takes files of less than 2 GiB."
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'workflow_dispatch'
         with:
           name: catostv-iso
-          path: out/*.iso
+          path: out/catostv-wii-*
           compression-level: 0
-          retention-days: 14
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && 14 || 1 }}
           if-no-files-found: error
+
+  # On its own, because it may write to the repository. It runs nothing from it.
+  release:
+    needs: iso
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: catostv-iso
+      - name: Did they arrive whole
+        run: sha256sum -c catostv-wii-*.sha256
+      - name: Attach them to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" catostv-wii-* --clobber --repo "$GITHUB_REPOSITORY"

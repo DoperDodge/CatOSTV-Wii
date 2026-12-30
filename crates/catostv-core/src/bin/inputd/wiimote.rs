@@ -1032,6 +1032,7 @@ impl<S: Sink> Service<S> {
                     self.rumble(id, HOVER_MS);
                 }
             }
+            Control::Mouse => self.seat.mouse_moves(),
             Control::Recenter => {
                 if let Some(id) = owner {
                     let outs = self.seat.with(id, now, |e| {
@@ -2333,6 +2334,37 @@ mod tests {
             show(&mut rig, Screen::default());
             show(&mut rig, screen(Front::App, Some("cattube"), false));
             assert!(!rig.did(&Out::Park), "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_mouse_keeps_the_pointer_that_a_remote_left() {
+        for mouse in [false, true] {
+            let mut rig = Rig::new(if mouse { "mouse-has" } else { "mouse-not" });
+            rig.s.watch = Watch::new(&[
+                (&rig.dir.join("dev"), Changed::Devices),
+                (&rig.dir, Changed::Screen),
+            ])
+            .ok();
+            rig.remote(1, "a");
+            rig.until("connected", |r| !r.s.remotes.is_empty());
+            rig.until("camera", |r| r.open(0, Node::Ir));
+            for i in 0..40 {
+                rig.dots(3, 400 + i, 384);
+                rig.run(0.008);
+            }
+            (1..4).for_each(|n| rig.unplug(n));
+            rig.until("gone", |r| r.s.remotes.is_empty());
+            assert!(rig.s.seat.left_pointer());
+            if mouse {
+                rig.control(Control::Mouse);
+                rig.until("told", |r| !r.s.seat.left_pointer());
+            }
+            rig.forget();
+            *rig.screen.borrow_mut() = screen(Front::App, Some("cattube"), false);
+            rig.write("catostv-front", "");
+            rig.run(0.1);
+            assert_eq!(rig.did(&Out::Park), !mouse);
         }
     }
 

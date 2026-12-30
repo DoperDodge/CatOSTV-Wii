@@ -13,7 +13,7 @@
 use catostv::canvas::Canvas;
 use catostv::hand::Hand;
 use catostv::images::Images;
-use catostv::pointer::{Hover, Pointer, PutDown};
+use catostv::pointer::{Hover, Mouse, Pointer, PutDown};
 use catostv::ui::shell::{self as view, ShellView};
 use catostv::{catfyn, config, jobs::Jobs, keys, theme};
 use catostv_core::apps::{AppEntry, AppSource};
@@ -985,6 +985,7 @@ struct ShellApp {
     saver: Option<catostv::saver::Slideshow>,
     /// What started it, if somebody did.
     put_down: PutDown,
+    mouse: Mouse,
     /// Pictures behind the interface, and which kind (Settings →
     /// Customization → Home background).
     home_bg: Option<(String, catostv::saver::Slideshow)>,
@@ -1337,6 +1338,7 @@ impl ShellApp {
             volume_since: Instant::now(),
             saver: None,
             put_down: PutDown::default(),
+            mouse: Mouse::default(),
             weather: None,
             saver_fetching: false,
             home_bg: None,
@@ -5644,11 +5646,15 @@ impl eframe::App for ShellApp {
         }
         let mut p = self.pointer.collect(&ctx);
         self.pointer_at = p.moved_to.or(self.pointer_at);
-        if self.hand.moves_pointer(mono) {
+        let by_hand = self.hand.moves_pointer(mono);
+        if by_hand {
             self.pointer.hide(&ctx);
             if let Some(pos) = p.moved_to {
                 self.hand.moved(pos);
             }
+        }
+        if self.mouse.takes(&p, by_hand) {
+            let _ = Control::Mouse.send();
         }
         if quiet {
             p = Default::default();

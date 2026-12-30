@@ -1671,6 +1671,14 @@ impl Engine {
     pub fn leave_pointer(&mut self) -> Option<(f64, f64)> {
         self.placed.take()
     }
+
+    /// Somebody moves the pointer with a mouse. While the hand is on the
+    /// screen it still has it, too.
+    pub fn mouse_moves(&mut self) {
+        if self.pose.is_none() {
+            self.placed = None;
+        }
+    }
 }
 
 const AXES: [PadAxis; 6] = [

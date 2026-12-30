@@ -374,6 +374,9 @@ pub enum Control {
     Lights(Id),
     /// The hand is over something that can be pressed.
     Hover,
+    /// Somebody moves the pointer with a mouse: it is not where a hand left
+    /// it any more.
+    Mouse,
     /// This is the middle of the screen.
     Recenter,
     /// Back to the profiles the settings say, where the remote switched.
@@ -390,6 +393,7 @@ impl Control {
             Self::Rumble(id, ms) => format!("rumble {id} {ms}"),
             Self::Lights(id) => format!("lights {id}"),
             Self::Hover => "hover".into(),
+            Self::Mouse => "mouse".into(),
             Self::Recenter => "recenter".into(),
             Self::Unpick => "unpick".into(),
             Self::Reload => "reload".into(),
@@ -414,6 +418,7 @@ impl Control {
             ),
             "lights" => Self::Lights(id(words.next())?),
             "hover" => Self::Hover,
+            "mouse" => Self::Mouse,
             "recenter" => Self::Recenter,
             "unpick" => Self::Unpick,
             "reload" => Self::Reload,
@@ -505,6 +510,7 @@ mod tests {
             Control::Rumble(1, 250),
             Control::Lights(4),
             Control::Hover,
+            Control::Mouse,
             Control::Recenter,
             Control::Unpick,
             Control::Reload,

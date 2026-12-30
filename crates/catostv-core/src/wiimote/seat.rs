@@ -183,6 +183,15 @@ impl Seat {
         self.left.is_some()
     }
 
+    /// Somebody moves the pointer with a mouse. The next app has no reason to
+    /// put it away.
+    pub fn mouse_moves(&mut self) {
+        self.left = None;
+        for r in &mut self.remotes {
+            r.engine.mouse_moves();
+        }
+    }
+
     pub fn current_screen(&self) -> &Screen {
         &self.screen
     }
@@ -884,6 +893,40 @@ mod tests {
                 !outs.iter().any(|(_, o)| *o == Out::Park),
                 "{who}: {outs:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_mouse_keeps_the_pointer_when_an_app_opens() {
+        let parks = |outs: &Outs| outs.iter().any(|(_, o)| *o == Out::Park);
+        for gone in [false, true] {
+            let mut rig = Rig::new(Screen::default());
+            rig.seat.connect(1.0);
+            let mut a = Sim::default();
+            a.aim_at(&rig.room, 0.3, 0.5);
+            rig.run(&[(1, &a)], 0.5);
+            // Two at a time: the hand has it still.
+            rig.seat.mouse_moves();
+            a.yaw = 1.5;
+            rig.run(&[(1, &a)], 1.0);
+            let now = rig.now;
+            assert!(parks(&rig.seat.screen(in_app("vlc", false), now)));
+            rig.seat.screen(Screen::default(), now);
+            // The remote is put away, and somebody takes the mouse.
+            a.aim_at(&rig.room, 0.4, 0.5);
+            rig.run(&[(1, &a)], 0.5);
+            a.yaw = 1.5;
+            rig.run(&[(1, &a)], 1.0);
+            if gone {
+                rig.seat.disconnect(1, rig.now);
+                assert!(rig.seat.left_pointer());
+            }
+            rig.seat.mouse_moves();
+            assert!(!rig.seat.left_pointer());
+            let now = rig.now;
+            let mut outs = rig.seat.screen(in_app("vlc", false), now);
+            outs.extend(rig.run(&[(1, &a)], 1.0));
+            assert!(!parks(&outs), "gone: {gone}, {outs:?}");
         }
     }
 

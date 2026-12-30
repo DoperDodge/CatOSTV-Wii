@@ -28,6 +28,8 @@ pub struct Frame {
     /// It is somewhere else than before. (The compositor reports a resting
     /// pointer too, when it comes back from an app or its picture changes.)
     pub moves: bool,
+    /// It came onto this window: whatever moved it before was elsewhere.
+    pub comes: bool,
     /// Something was done with a mouse or a keyboard, however little and
     /// whether or not it means anything here: it lights a display that is off.
     pub stirs: bool,
@@ -142,10 +144,32 @@ impl PutDown {
     }
 }
 
+/// Whether a mouse has moved the pointer from where the Wii Remote's hand left
+/// it. An app that opens would show it there, so the remote's service puts it
+/// away then; that must not happen to somebody's mouse.
+#[derive(Debug, Default)]
+pub struct Mouse {
+    has_it: bool,
+}
+
+impl Mouse {
+    /// `true` once a mouse has moved it, until the hand (`hand`) or an app has
+    /// had it again.
+    pub fn takes(&mut self, f: &Frame, hand: bool) -> bool {
+        if hand || f.comes {
+            self.has_it = false;
+            return false;
+        }
+        f.moves && !std::mem::replace(&mut self.has_it, true)
+    }
+}
+
 pub struct Pointer {
     /// Where it was when it moved last, and where it was reported last.
     at: Option<Pos2>,
     seen: Option<Pos2>,
+    /// It is on this window.
+    here: bool,
     last_move: Option<Instant>,
     wheel_acc: f32,
 }
@@ -161,6 +185,7 @@ impl Pointer {
         Self {
             at: None,
             seen: None,
+            here: false,
             last_move: None,
             wheel_acc: 0.0,
         }
@@ -179,7 +204,11 @@ impl Pointer {
                     _ => false,
                 };
                 match e {
-                    Event::PointerMoved(p) => f.moved_to = Some(*p),
+                    Event::PointerMoved(p) => {
+                        f.moved_to = Some(*p);
+                        f.comes |= !std::mem::replace(&mut self.here, true);
+                    }
+                    Event::PointerGone => self.here = false,
                     Event::PointerButton {
                         pos,
                         button,
@@ -361,6 +390,38 @@ mod tests {
         assert!(!frame(&mut p, &ctx, &[]).0.moves);
         let (f, shows) = frame(&mut p, &ctx, &[502.5]);
         assert!(f.moves && shows);
+    }
+
+    #[test]
+    fn a_mouse_takes_the_pointer_from_the_hand() {
+        let ctx = egui::Context::default();
+        let (mut p, mut m) = (Pointer::new(), Mouse::default());
+        let mut takes = |places: &[f32], hand| {
+            let f = frame(&mut p, &ctx, places).0;
+            m.takes(&f, hand)
+        };
+        // Where it is when CatosTV starts says nothing.
+        assert!(!takes(&[300.0], false));
+        // The hand moves it, and goes. It is reported once more.
+        assert!(!takes(&[400.0], true));
+        assert!(!takes(&[500.0], true));
+        assert!(!takes(&[500.0], false));
+        assert!(!takes(&[501.0], false), "the table shakes");
+        assert!(takes(&[504.0], false));
+        assert!(!takes(&[600.0], false), "once is enough");
+        assert!(!takes(&[700.0], true));
+        assert!(takes(&[800.0], false), "again after the hand");
+        // The hand moved it in an app. CatosTV comes back with the pointer
+        // where it was left there.
+        let gone = with(&mut p, &ctx, vec![Event::PointerGone]).0;
+        assert!(!m.takes(&gone, false));
+        let mut takes = |places: &[f32], hand| {
+            let f = frame(&mut p, &ctx, places).0;
+            m.takes(&f, hand)
+        };
+        assert!(!takes(&[200.0], false));
+        assert!(!takes(&[], false));
+        assert!(takes(&[204.0], false));
     }
 
     #[test]

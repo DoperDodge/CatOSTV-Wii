@@ -294,9 +294,9 @@ mod tests {
     use super::super::action::Action;
     use super::super::bindings::Trigger;
     use super::super::button::Button;
-    use super::super::device::Node;
+    use super::super::device::{Extension, Node};
     use super::super::engine::WAY_HOME_SECS;
-    use super::super::profile::Builtin;
+    use super::super::profile::{Builtin, StickUse};
     use super::super::sim::{Remote as Sim, Room, Somebody};
     use super::*;
     use crate::cursor::KEY_ENTER;
@@ -638,6 +638,195 @@ mod tests {
         for _ in 0..10 {
             trembles(&mut rig, &mut sims, &[0], 5.0);
             assert_eq!(rig.seat.owner(), Some(2));
+        }
+    }
+
+    #[test]
+    fn whoever_waits_has_the_hand_once_the_other_remote_is_put_down() {
+        for screen in [Screen::default(), in_app("vlc", true)] {
+            let (mut rig, mut sims) = two(screen);
+            points_to(&mut rig, &mut sims, 0, 0.4, 0.4);
+            for x in [0.6, 0.3] {
+                points_to(&mut rig, &mut sims, 1, x, 0.5);
+                trembles(&mut rig, &mut sims, &[0, 1], 0.5);
+                assert_eq!(rig.seat.owner(), Some(1));
+            }
+            rig.run(&[(1, &sims[0]), (2, &sims[1])], 4.0);
+            assert_eq!(rig.seat.owner(), Some(1));
+            points_to(&mut rig, &mut sims, 1, 0.7, 0.5);
+            assert_eq!(rig.seat.owner(), Some(2));
+            assert!(rig.seat.engine(2).unwrap().hand().is_some());
+        }
+    }
+
+    #[test]
+    fn nobody_takes_the_hand_from_somebody_who_is_using_it() {
+        // They hold a button, and their hand still.
+        let (mut rig, mut sims) = two(Screen::default());
+        points_to(&mut rig, &mut sims, 0, 0.4, 0.4);
+        rig.button(1, Button::A, true);
+        rig.run(&[(1, &sims[0]), (2, &sims[1])], 4.0);
+        points_to(&mut rig, &mut sims, 1, 0.5, 0.6);
+        assert_eq!(rig.seat.owner(), Some(1));
+        rig.button(1, Button::A, false);
+        rig.run(&[(1, &sims[0]), (2, &sims[1])], 4.0);
+        points_to(&mut rig, &mut sims, 1, 0.4, 0.5);
+        assert_eq!(rig.seat.owner(), Some(2));
+
+        // They have just pointed past the edge of the screen.
+        let (mut rig, mut sims) = two(Screen::default());
+        points_to(&mut rig, &mut sims, 0, 0.4, 0.4);
+        let yaw = std::mem::replace(&mut sims[0].yaw, 1.2);
+        rig.run(&[(1, &sims[0]), (2, &sims[1])], 0.4);
+        assert!(rig.seat.engine(1).unwrap().hand().is_none());
+        points_to(&mut rig, &mut sims, 1, 0.5, 0.6);
+        assert_eq!(rig.seat.owner(), Some(1));
+        sims[0].yaw = yaw;
+        rig.run(&[(1, &sims[0]), (2, &sims[1])], 0.2);
+        assert!(rig.seat.engine(1).unwrap().hand().is_some());
+
+        // They move it with a stick, without a bar.
+        let mut config = Config::default();
+        config.get_mut("standard").unwrap().stick = StickUse::Pointer;
+        let (mut rig, mut sims) = two(in_app("firefox", true));
+        let now = rig.now;
+        rig.seat.configure(config, now);
+        rig.seat
+            .with(1, now, |e| e.extension(Extension::Nunchuk, now));
+        sims[0].yaw = 1.2;
+        rig.run(&[(1, &sims[0]), (2, &sims[1])], 2.0);
+        for (i, x) in [30, -30].into_iter().enumerate() {
+            let now = rig.now;
+            for (code, v) in [(0x10, x), (0x11, 0)] {
+                rig.seat
+                    .with(1, now, |e| e.axis(Node::Nunchuk, code, v, now));
+            }
+            rig.run(&[(1, &sims[0]), (2, &sims[1])], 1.0);
+            assert!(rig.seat.engine(1).unwrap().hand().is_some());
+            points_to(&mut rig, &mut sims, 1, 0.7, [0.3, 0.7][i]);
+            assert_eq!(rig.seat.owner(), Some(1));
+        }
+        let now = rig.now;
+        rig.seat
+            .with(1, now, |e| e.axis(Node::Nunchuk, 0x10, 0, now));
+        rig.run(&[(1, &sims[0]), (2, &sims[1])], 4.0);
+        points_to(&mut rig, &mut sims, 1, 0.4, 0.5);
+        assert_eq!(rig.seat.owner(), Some(2));
+    }
+
+    #[test]
+    fn after_the_d_pad_nobodys_hand_takes_the_selection() {
+        // That of a remote without the hand: it has it now, and shows it when
+        // it is moved on purpose.
+        let (mut rig, mut sims) = two(Screen::default());
+        points_to(&mut rig, &mut sims, 0, 0.4, 0.4);
+        rig.button(2, Button::Down, true);
+        rig.button(2, Button::Down, false);
+        assert_eq!(rig.seat.owner(), Some(2));
+        let outs = trembles(&mut rig, &mut sims, &[0, 1], 2.0);
+        assert_eq!(moves(&outs), 0);
+        points_to(&mut rig, &mut sims, 1, 0.4, 0.4);
+        assert!(rig.seat.engine(2).unwrap().hand().is_some());
+
+        // The remote that had the hand last is gone.
+        for own in [true, false] {
+            let (mut rig, mut sims) = two(Screen::default());
+            points_to(&mut rig, &mut sims, 0, 0.4, 0.4);
+            if !own {
+                sims[1].yaw = 1.2;
+                rig.run(&[(1, &sims[0]), (2, &sims[1])], 0.5);
+            }
+            let id = if own { 1 } else { 2 };
+            rig.button(id, Button::Down, true);
+            rig.button(id, Button::Down, false);
+            assert_eq!(rig.seat.owner(), Some(1), "{own}");
+            rig.run(&[(1, &sims[0]), (2, &sims[1])], 4.0);
+            rig.button(2, Button::Minus, true);
+            rig.button(2, Button::Minus, false);
+            assert_eq!(rig.seat.owner(), Some(2), "{own}");
+            let now = rig.now;
+            rig.seat.disconnect(2, now);
+            let outs = trembles(&mut rig, &mut sims, &[0], 2.0);
+            assert_eq!(moves(&outs), 0, "{own}");
+            points_to(&mut rig, &mut sims, 0, 0.7, 0.6);
+            assert!(rig.seat.engine(1).unwrap().hand().is_some(), "{own}");
+        }
+    }
+
+    #[test]
+    fn a_remote_that_is_gone_leaves_the_hand_to_the_one_that_needs_it() {
+        // Who sees the bar, whose button is pressed last, and who has the hand
+        // then: the one that points, or the one in use.
+        for (sees, last, next) in [
+            ([true, false], 2, 1),
+            ([false, true], 1, 2),
+            ([false, false], 1, 1),
+            ([false, false], 2, 2),
+        ] {
+            let (mut rig, mut sims) = two(Screen::default());
+            for (sim, sees) in sims.iter_mut().zip(sees) {
+                sim.yaw = if sees { sim.yaw } else { 1.2 };
+            }
+            rig.seat.connect(rig.now);
+            let mut third = Sim::default();
+            for x in [0.3, 0.5, 0.7] {
+                third.aim_at(&rig.room, x, 0.5);
+                rig.run(&[(1, &sims[0]), (2, &sims[1]), (3, &third)], 0.3);
+                rig.button(3, Button::Plus, true);
+                rig.button(3, Button::Plus, false);
+            }
+            for id in [3 - last, last] {
+                if !sees[usize::from(id) - 1] {
+                    rig.button(id, Button::Plus, true);
+                    rig.button(id, Button::Plus, false);
+                }
+                assert_eq!(rig.seat.owner(), Some(3));
+                rig.run(&[(3, &third)], 0.1);
+            }
+            let now = rig.now;
+            rig.seat.disconnect(3, now);
+            assert_eq!(rig.seat.owner(), Some(next), "{sees:?} {last}");
+        }
+    }
+
+    #[test]
+    fn a_second_button_does_not_interrupt_the_first() {
+        let (mut rig, mut sims) = two(in_app("firefox", true));
+        points_to(&mut rig, &mut sims, 0, 0.4, 0.4);
+        let click = |down| {
+            let button = MouseButton::Left;
+            (1, Out::Mouse { button, down })
+        };
+        assert_eq!(rig.button(1, Button::A, true), [click(true)]);
+        rig.button(1, Button::Plus, true);
+        let outs = rig.button(1, Button::Plus, false);
+        assert!(!outs.contains(&click(false)), "{outs:?}");
+        assert_eq!(rig.button(1, Button::A, false), [click(false)]);
+    }
+
+    #[test]
+    fn a_mouse_next_to_a_hand_that_rests_is_left_alone() {
+        let (mut rig, mut sims) = two(in_app("firefox", true));
+        points_to(&mut rig, &mut sims, 0, 0.4, 0.4);
+        sims[0].flicker = 40;
+        rig.run(&[(1, &sims[0]), (2, &sims[1])], 5.0);
+        assert!(rig.seat.engine(1).unwrap().hand().is_some());
+        rig.seat.mouse_moves();
+        let outs = rig.run(&[(1, &sims[0]), (2, &sims[1])], 5.0);
+        assert_eq!(moves(&outs), 0);
+    }
+
+    #[test]
+    fn a_remote_that_is_moved_is_in_use_without_the_hand() {
+        let (mut rig, mut sims) = two(Screen::default());
+        for i in 0..8 {
+            rig.now += 60.0;
+            trembles(&mut rig, &mut sims, &[0], 1.0);
+            points_to(&mut rig, &mut sims, 0, 0.4, 0.4 + f64::from(i % 2) / 5.0);
+            points_to(&mut rig, &mut sims, 1, 0.4, 0.4 + f64::from(i % 2) / 5.0);
+            trembles(&mut rig, &mut sims, &[0, 1], 0.5);
+            assert_eq!(rig.seat.owner(), Some(1), "{i}");
+            assert!(rig.seat.engine(2).unwrap().camera_wanted(rig.now), "{i}");
         }
     }
 

@@ -1625,9 +1625,9 @@ impl Engine {
         self.used_at
     }
 
-    /// Somebody points with it.
+    /// Somebody points with it, or did until a moment ago.
     pub fn is_pointing(&self, now: f64) -> bool {
-        let there = self.pose.is_some() || self.sees_bar() || now - self.bar_at < KEEP_SECS;
+        let there = self.pose.is_some() || now - self.bar_at < KEEP_SECS;
         there && (!self.buttons.is_empty() || now - self.used_at < STILL_SECS)
     }
 
@@ -2039,6 +2039,36 @@ mod tests {
         assert!(!rig.e.camera_wanted(rig.now));
     }
 
+    #[test]
+    fn whoever_uses_the_d_pad_on_their_lap_gets_no_hand_by_the_way() {
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.point(0.5, 0.5);
+        rig.tap(Button::Down);
+        rig.r.yaw = 1.2;
+        rig.run(1.0);
+        // The remote sees the bar again, somewhere else.
+        rig.point(0.8, 0.4);
+        assert!(rig.e.sees_bar() && rig.e.hand().is_none());
+        // Moved on purpose:
+        rig.point(0.7, 0.4);
+        assert!(rig.e.hand().is_some());
+    }
+
+    /// Less than what could be the camera's flicker, but it stays. Nothing is
+    /// reported after it.
+    #[test]
+    fn the_least_movement_arrives_too() {
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.point(0.5, 0.5);
+        rig.run(3.5);
+        let was = rig.e.hand().expect("a hand");
+        rig.point(0.507, 0.5);
+        rig.run(0.4);
+        let p = rig.e.hand().expect("a hand");
+        // (It stops as soon as the aim is in its calm zone.)
+        assert!((p.x - was.x - 0.007).abs() < 0.0035, "{was:?} {p:?}");
+    }
+
     /// Lying there it still sees the bar, never quite still.
     #[test]
     fn a_remote_on_the_table_is_not_in_use() {
@@ -2385,6 +2415,52 @@ mod tests {
         }
     }
 
+    /// Somebody still stands in front of one end of the bar, and the remote
+    /// is not quite where it was.
+    #[test]
+    fn one_light_that_moves_goes_on_from_where_the_bar_was() {
+        let mut rig = Rig::new(Config::default(), in_app("firefox", true));
+        rig.point(0.5, 0.5);
+        rig.run(5.0);
+        rig.room.off = true;
+        rig.point(0.45, 0.47);
+        rig.run(5.0);
+        rig.room.off = false;
+        rig.room.covered = Some(1);
+        rig.run(0.5);
+        assert!(rig.e.hand().is_none());
+        for _ in 0..10 {
+            rig.r.yaw += 0.002;
+            rig.run(DT);
+        }
+        rig.run(0.5);
+        let one = rig.e.hand().expect("it moves");
+        rig.room.covered = None;
+        rig.run(1.0);
+        let both = rig.e.hand().unwrap();
+        assert!(
+            (one.x - both.x).hypot(one.y - both.y) < 0.02,
+            "{one:?} {both:?}"
+        );
+    }
+
+    #[test]
+    fn an_odd_picture_before_somebody_walks_past_is_no_movement() {
+        let mut rig = Rig::new(Config::default(), in_app("vlc", true));
+        rig.point(0.5, 0.5);
+        rig.run(2.0);
+        // Four pixels.
+        rig.r.yaw += 0.003;
+        rig.run(DT);
+        rig.r.yaw -= 0.003;
+        rig.room.off = true;
+        rig.run(4.0);
+        assert!(rig.e.hand().is_none());
+        rig.room.off = false;
+        rig.run(3.0);
+        assert!(rig.e.hand().is_none());
+    }
+
     /// Nobody saw where a press would land: it brings the pointer back, and
     /// the next one counts.
     #[test]
@@ -2417,6 +2493,34 @@ mod tests {
                 assert_eq!(rig.did(), click(does), "{profile:?} {button:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_press_without_a_pointer_to_bring_does_its_job() {
+        // In CatosTV everybody sees what is selected.
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.point(0.5, 0.5);
+        rig.run(10.0);
+        rig.room.off = true;
+        rig.run(1.0);
+        rig.room.off = false;
+        rig.run(1.0);
+        assert!(rig.e.hand().is_none());
+        rig.did();
+        rig.tap(Button::A);
+        assert_eq!(rig.did(), [cmd(ShellCommand::NavOk)]);
+        rig.wait(REST_SECS + 1.0);
+        rig.did();
+        rig.tap(Button::One);
+        assert_eq!(rig.did(), [cmd(ShellCommand::NavMenu)]);
+        // Whoever points at the floor in front of the TV has none in an app.
+        let mut rig = Rig::new(Config::default(), in_app("firefox", true));
+        rig.point(0.5, 0.5);
+        rig.point(0.5, 1.6);
+        assert!(rig.e.hand().is_none() && rig.e.sees_bar());
+        rig.did();
+        rig.tap(Button::A);
+        assert_eq!(rig.did(), key(KEY_ENTER));
     }
 
     #[test]

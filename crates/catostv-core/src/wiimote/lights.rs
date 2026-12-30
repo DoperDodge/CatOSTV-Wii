@@ -315,6 +315,114 @@ mod tests {
 
     const DT: f64 = 0.01;
 
+    /// The dots at this time, with a bar of 120 pixels.
+    fn look(lights: &mut Lights, dots: &[P], now: f64) -> Look {
+        let pair = |a: P, b: P| {
+            let across = sub(b, a);
+            (across.1.abs() < 0.2 * across.0.abs()).then(|| len(across))
+        };
+        lights.look(dots, (120.0, 0.0), pair, now)
+    }
+
+    const BAR: [P; 2] = [(-60.0, 0.0), (60.0, 0.0)];
+
+    fn lies(seen: usize) -> Look {
+        Look::Lies {
+            seen,
+            leaving: false,
+        }
+    }
+
+    #[test]
+    fn two_candles_that_look_like_the_bar_are_not_it() {
+        let candles = [(-70.0, 200.0), (50.0, 200.0)];
+        for lit in [4.0, 5.0] {
+            let mut lights = Lights::default();
+            lights.go_to(BAR.map(Some), 0.0);
+            for now in [4.0, 5.0, 6.0] {
+                let all = [BAR, candles].concat();
+                let dots = &all[..if now < lit { 2 } else { 4 }];
+                assert_eq!(look(&mut lights, dots, now), lies(2), "{lit}");
+            }
+            // The bar goes off, and somebody walks past the candles as well.
+            assert_eq!(look(&mut lights, &candles, 7.0), lies(0));
+            assert_eq!(look(&mut lights, &candles[1..], 8.0), lies(0));
+            assert_eq!(look(&mut lights, &candles, 9.0), lies(0));
+            let first = [BAR[0], candles[0], candles[1]];
+            assert_eq!(look(&mut lights, &first, 10.0), lies(1));
+        }
+    }
+
+    /// The other end is outside the picture.
+    #[test]
+    fn a_lamp_next_to_one_end_of_the_bar_is_not_the_other_end() {
+        let mut lights = Lights::default();
+        lights.go_to([Some(BAR[0]), None], 0.0);
+        assert_eq!(look(&mut lights, &[BAR[0], (55.0, 10.0)], 4.0), lies(1));
+    }
+
+    #[test]
+    fn two_new_lights_are_the_bar_from_wherever() {
+        for wider in [0.6, 1.0, 1.6] {
+            let mut lights = Lights::default();
+            lights.go_to(BAR.map(Some), 0.0);
+            assert_eq!(look(&mut lights, &BAR, 4.0), lies(2));
+            assert_eq!(look(&mut lights, &[], 5.0), lies(0));
+            let bar = BAR.map(|p| (wider * p.0, p.1 - 90.0));
+            assert_eq!(look(&mut lights, &bar, 6.0), Look::Moves, "{wider}");
+        }
+    }
+
+    /// Only a part of one light is left. How far its middle can be from its
+    /// place says how near the bar is.
+    #[test]
+    fn a_light_that_is_covered_in_part_has_not_moved() {
+        for (width, by, moves) in [
+            (260.0, 20.0, false),
+            (120.0, 11.0, false),
+            (120.0, 17.0, true),
+            (60.0, 11.0, true),
+        ] {
+            let left = (-width / 2.0, 0.0);
+            let see = |lights: &mut Lights, dots: &[P], now: f64| {
+                lights.look(dots, (width, 0.0), |_, _| None, now)
+            };
+            let mut lights = Lights::default();
+            lights.go_to([Some(left), Some((width / 2.0, 0.0))], 0.0);
+            assert_eq!(see(&mut lights, &[left], 4.0), lies(1));
+            let look = see(&mut lights, &[add(left, (-by, 0.0))], 4.1);
+            assert_eq!(look == Look::Moves, moves, "{width} {by}: {look:?}");
+        }
+    }
+
+    #[test]
+    fn two_lamps_one_after_the_other_are_no_movement() {
+        let mut lights = Lights::default();
+        lights.go_to(BAR.map(Some), 0.0);
+        assert_eq!(look(&mut lights, &BAR, 4.0), lies(2));
+        // Each of them goes on while somebody stands in front of the bar.
+        for y in [100.0, 110.0, 100.0] {
+            assert_eq!(look(&mut lights, &[(200.0, y)], 5.0), lies(0));
+            assert_eq!(look(&mut lights, &BAR, 6.0), lies(2));
+        }
+        // One that moves is no lamp.
+        assert_eq!(look(&mut lights, &[(200.0, 100.0)], 7.0), lies(0));
+        let there = (200.0, 110.0);
+        assert_eq!(look(&mut lights, &[there], 7.1), Look::Follows(there));
+    }
+
+    #[test]
+    fn somebody_in_front_of_a_large_lamp_is_no_movement() {
+        let lamp = (200.0, 100.0);
+        let mut lights = Lights::default();
+        lights.go_to(BAR.map(Some), 0.0);
+        assert_eq!(look(&mut lights, &[BAR[0], BAR[1], lamp], 4.0), lies(2));
+        // The bar is out of view, and half of the lamp.
+        for y in [0.0, 25.0, 32.0, 25.0, 0.0] {
+            assert_eq!(look(&mut lights, &[add(lamp, (0.0, y))], 5.0), lies(0));
+        }
+    }
+
     #[test]
     fn one_odd_picture_is_no_movement() {
         let at = (100.0, 50.0);
@@ -350,5 +458,13 @@ mod tests {
         light.goes_to((130.0, 50.0), 81.0);
         assert!(light.rests(81.0), "{light:?}");
         assert!(!light.rests(72.0));
+        // An odd picture in the very moment it comes to rest isn't its place.
+        let mut light = Light::new(at, 0.0);
+        light.goes_to((104.0, 50.0), 4.0);
+        light.settles(4.0);
+        for i in 1..100 {
+            light.lies_at(at, 4.0 + f64::from(i) * DT);
+            assert_eq!(light.has_left((0.0, 0.0)), None, "{light:?}");
+        }
     }
 }

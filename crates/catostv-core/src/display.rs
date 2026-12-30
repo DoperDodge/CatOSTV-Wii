@@ -745,6 +745,16 @@ impl PowerSwitch {
         self.send(true);
     }
 
+    /// Switches the screen on from another thread, in order with the rest.
+    pub fn waker(&self) -> impl Fn() + Send + 'static {
+        let tx = self.tx.clone();
+        move || {
+            if let Some(tx) = &tx {
+                let _ = tx.send(true);
+            }
+        }
+    }
+
     pub fn is_off(&self) -> bool {
         self.off
     }
@@ -1138,6 +1148,20 @@ DP-1 \"SAC DP 0000000100000 (DP-1)\"
             [false, true, true, false]
         );
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+
+    #[test]
+    fn another_thread_lights_the_screen_after_it_went_off() {
+        let (tx, rx) = mpsc::channel();
+        let mut s = PowerSwitch::with_worker(move |on| {
+            let _ = tx.send(on);
+        });
+        let light_up = s.waker();
+        s.off();
+        std::thread::spawn(light_up).join().unwrap();
+        let got = || rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!([got(), got()], [false, true]);
+        PowerSwitch::disabled().waker()();
     }
 
     #[test]

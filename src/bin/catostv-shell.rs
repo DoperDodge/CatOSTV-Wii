@@ -212,6 +212,8 @@ struct Watch {
     mouse_live: bool,
     /// Last time the shell drew a frame; old = the shell is hidden.
     last_frame: Option<Instant>,
+    /// The shell has switched the display off (`ShellApp::blank_since`).
+    dark: bool,
     appliance: bool,
     key_mapper_open: bool,
     key_map: BTreeMap<u16, key_mapper::Action>,
@@ -509,6 +511,11 @@ fn spawn_app_watcher(
                 eprintln!("catostv: Android came over Home; back to Home");
                 let _ = compositor::show_shell_workspace(&mut SystemRunner, true);
             }
+            // An app or a cast has taken the screen, and the UI loop doesn't
+            // run to notice it.
+            lock(&watch).dark &= all
+                .as_ref()
+                .is_none_or(|list| list.iter().any(|t| t.activated && t.app_id == SHELL_APP_ID));
             // What the remotes are talking to (catostv_core::uinput): Android
             // gets Android TV keys (Back = KEY_BACK).
             let now_front = match (hidden, android_front) {
@@ -1366,7 +1373,13 @@ impl ShellApp {
             }
         }
         let key_sender = Mutex::new(uinput::KeySender::new(cursor::MAPPED_KEYS_NAME));
+        let light_up = app.power.waker();
         if let Err(e) = ipc::spawn_listener(ipc::socket_path(), move |cmd| {
+            // With the display off nothing is drawn and the UI loop rests: it
+            // would hear of this only once something else had lit the display.
+            if cmd.wakes() && lock(&watch).dark {
+                light_up();
+            }
             // A button of the Wii Remote opens an app, as a mapped key does.
             if cmd == ShellCommand::WiiLaunch {
                 let Some(id) = wii_status::asked_app() else {
@@ -1848,11 +1861,16 @@ impl ShellApp {
         eprintln!("catostv: idle, screen off");
         self.saver = Some(catostv::saver::Slideshow::new(Vec::new()));
         self.blank_since = Some(Instant::now());
+        lock(&self.watch).dark = true;
     }
 
     /// The screen comes back: forget the black phase, switch the display on.
     fn wake_display(&mut self) {
         self.blank_since = None;
+        lock(&self.watch).dark = false;
+        if self.power.is_off() {
+            self.wake.lit(self.started.elapsed().as_secs_f64());
+        }
         self.power.on();
     }
 
@@ -4234,18 +4252,12 @@ impl ShellApp {
     }
 
     fn handle_message(&mut self, ctx: &egui::Context, msg: Msg) {
-        // The phone remote and catostv-ctl come in here, not as input, so
-        // neither the shell's own check nor swayidle sees them: they wake
-        // a dark screen and end the screensaver here. A move or OK that
-        // only did that does nothing else, like a key on the screensaver.
+        // The Wii Remote, game controllers and catostv-ctl come in here, not
+        // as input, so neither the shell's own check nor swayidle sees them:
+        // they wake a dark screen and end the screensaver here. A move or OK
+        // that only did that does nothing else, like a key on the screensaver.
         if let Msg::Ipc(cmd, _) = &msg
-            && !matches!(
-                cmd,
-                ShellCommand::PadCaptured
-                    | ShellCommand::KeyCaptured(_)
-                    | ShellCommand::WiiChanged
-                    | ShellCommand::WiiHand(_)
-            )
+            && cmd.wakes()
             && (self.saver.is_some() || self.blank_since.is_some() || self.power.is_off())
         {
             self.saver = None;

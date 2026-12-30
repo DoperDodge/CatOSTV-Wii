@@ -182,6 +182,15 @@ impl ShellCommand {
         )
     }
 
+    /// Somebody wants something, and a dark TV comes on for it. The others
+    /// only report what a page is waiting for or what a remote does.
+    pub fn wakes(self) -> bool {
+        !matches!(
+            self,
+            Self::PadCaptured | Self::KeyCaptured(_) | Self::WiiChanged | Self::WiiHand(_)
+        )
+    }
+
     /// The navigation action of a `nav-*` command.
     pub fn nav_action(self) -> Option<crate::input::Action> {
         use crate::input::Action;
@@ -337,6 +346,27 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn what_only_reports_something_leaves_a_dark_tv_dark() {
+        use ShellCommand::*;
+        let reports =
+            |c: &ShellCommand| matches!(c, PadCaptured | KeyCaptured(_) | WiiChanged | WiiHand(_));
+        let look = crate::wiimote::engine::HandState {
+            roll: 0,
+            pressed: true,
+        };
+        let with_more = [
+            KeyCaptured(30),
+            MappedKey(30),
+            WiiButton(crate::wiimote::button::Button::A, true),
+            WiiHand(None),
+            WiiHand(Some((1, look))),
+        ];
+        for c in ShellCommand::ALL.into_iter().chain(with_more) {
+            assert_eq!(c.wakes(), !reports(&c), "{c:?}");
+        }
+    }
 
     #[test]
     fn parse_round_trip() {

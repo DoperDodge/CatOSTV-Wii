@@ -230,6 +230,22 @@ pub(crate) fn connect() -> Result<UnixStream> {
     UnixStream::connect(&p).map_err(|e| Error::msg(format!("{}: {e}", p.display())))
 }
 
+/// The time an event carries: the monotonic clock in milliseconds, which is
+/// what the compositor's own events have. The protocol asks for no certain
+/// clock, but Firefox relies on this one and tells websites, and those made
+/// with Vue 2 ignore a click that seems older than what it hits.
+pub(crate) fn now() -> u32 {
+    const CLOCK_MONOTONIC: i32 = 1;
+    unsafe extern "C" {
+        fn clock_gettime(clock: i32, time: *mut [i64; 2]) -> i32;
+    }
+    // struct timespec: seconds, nanoseconds.
+    let mut time = [0i64; 2];
+    // SAFETY: the kernel writes one timespec, all of `time`.
+    unsafe { clock_gettime(CLOCK_MONOTONIC, &mut time) };
+    (time[0] * 1000 + time[1] / 1_000_000) as u32
+}
+
 /// The compositor that runs now.
 pub(crate) fn compositor_pid() -> Option<i32> {
     listener(&connect().ok()?)
@@ -327,6 +343,7 @@ pub(crate) mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn messages_that_arrived_are_read_without_waiting() {
@@ -350,6 +367,16 @@ mod tests {
         assert_eq!(c.read_msg().unwrap().0, 5);
         drop(fake);
         assert!(c.pending().is_err(), "the compositor is gone");
+    }
+
+    #[test]
+    fn the_clock_counts_milliseconds() {
+        let start = Instant::now();
+        let was = now();
+        std::thread::sleep(Duration::from_millis(30));
+        let passed = now().wrapping_sub(was);
+        let at_most = start.elapsed().as_millis() as u32 + 1;
+        assert!((29..=at_most).contains(&passed), "{passed} {at_most}");
     }
 
     #[test]

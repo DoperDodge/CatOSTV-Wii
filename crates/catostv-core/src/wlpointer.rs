@@ -15,10 +15,10 @@
 //! again.)
 
 use crate::error::{Error, Result};
-use crate::wayland::{Arg, Conn, DISPLAY, REGISTRY, connect, encode, rd_str, rd_u32};
+use crate::wayland::{Arg, Conn, DISPLAY, REGISTRY, connect, encode, now, rd_str, rd_u32};
 use std::os::fd::BorrowedFd;
 use std::os::unix::net::UnixStream;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const MANAGER: &str = "zwlr_virtual_pointer_manager_v1";
 const OUTPUTS: &str = "zxdg_output_manager_v1";
@@ -105,7 +105,6 @@ pub struct VirtualPointer {
     outputs_manager: Option<u32>,
     known: Vec<Known>,
     layout: Layout,
-    start: Instant,
 }
 
 /// The globals of interest: (number, version).
@@ -180,7 +179,6 @@ impl VirtualPointer {
             outputs_manager,
             known: Vec::new(),
             layout: Layout::default(),
-            start: Instant::now(),
         };
         p.add_outputs(&globals.outputs)?;
         let mut events = Vec::new();
@@ -284,10 +282,6 @@ impl VirtualPointer {
         Ok(())
     }
 
-    fn time(&self) -> u32 {
-        self.start.elapsed().as_millis() as u32
-    }
-
     /// Requests of the pointer and the frame that ends them, in one write.
     fn requests(&mut self, requests: &[(u16, &[Arg])]) -> Result<()> {
         let mut bytes = Vec::with_capacity(96);
@@ -314,7 +308,7 @@ impl VirtualPointer {
         let Some((x, y)) = self.layout.place(display, x, y) else {
             return Ok(());
         };
-        let t = self.time();
+        let t = now();
         self.requests(&[(
             1,
             &[
@@ -338,7 +332,7 @@ impl VirtualPointer {
         } else {
             self.down.retain(|c| *c != code);
         }
-        let t = self.time();
+        let t = now();
         self.requests(&[(
             2,
             &[Arg::U(t), Arg::U(u32::from(code)), Arg::U(u32::from(down))],
@@ -347,7 +341,7 @@ impl VirtualPointer {
 
     /// Turn the wheel: notches, up is positive.
     pub fn wheel(&mut self, notches: i32) -> Result<()> {
-        let t = self.time();
+        let t = now();
         self.requests(&[
             (
                 7,
@@ -376,7 +370,7 @@ impl VirtualPointer {
             -dx * f64::from(o.w) / PAGE_STEP,
             -dy * f64::from(o.h) / PAGE_STEP,
         );
-        let t = self.time();
+        let t = now();
         self.requests(&[
             (3, &[Arg::U(t), Arg::U(0), Arg::I(fixed(y))]),
             (5, &[Arg::U(1)]), // from fingers
@@ -387,7 +381,7 @@ impl VirtualPointer {
 
     /// The hand lets go of the page: programs let it roll on from here.
     pub fn drag_end(&mut self) -> Result<()> {
-        let t = self.time();
+        let t = now();
         self.requests(&[
             (6, &[Arg::U(t), Arg::U(0)]),
             (5, &[Arg::U(1)]),
@@ -424,6 +418,7 @@ mod tests {
     use super::*;
     use crate::uinput::{BTN_LEFT, BTN_RIGHT};
     use crate::wayland::fake::{Fake, pair};
+    use std::time::Instant;
 
     fn output(name: &str, x: i32, y: i32, w: i32, h: i32) -> Output {
         Output {
@@ -572,6 +567,38 @@ mod tests {
             assert_eq!(fake.request(p), (5, vec![1]));
         }
         assert_eq!(fake.request(p), (4, vec![]));
+    }
+
+    /// Not one that began with the service.
+    #[test]
+    fn events_carry_the_systems_time() {
+        let (client, mut fake) = pair();
+        let t = std::thread::spawn(move || {
+            let (m, _, _) = fake.welcome();
+            (fake, m)
+        });
+        let mut v = VirtualPointer::on(client).unwrap();
+        let (mut fake, manager) = t.join().unwrap();
+        let was = now();
+        v.move_to("", 0.5, 0.5).unwrap();
+        v.button(BTN_LEFT, true).unwrap();
+        v.button(BTN_LEFT, false).unwrap();
+        v.wheel(1).unwrap();
+        v.drag("", 0.1, 0.1).unwrap();
+        v.drag_end().unwrap();
+        let passed = now().wrapping_sub(was);
+        let p = fake.pointer(manager);
+        let mut seen = Vec::new();
+        while seen.len() < 8 {
+            let (op, a) = fake.request(p);
+            // Neither the frame nor the kind of wheel has a time.
+            if ![4, 5].contains(&op) {
+                let at = (a[0] as u32).wrapping_sub(was);
+                assert!(at <= passed, "{op}: {at} of {passed}");
+                seen.push(op);
+            }
+        }
+        assert_eq!(seen, [1, 2, 2, 7, 3, 3, 6, 6]);
     }
 
     /// A connection that closes right after a request loses the request.

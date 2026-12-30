@@ -227,7 +227,7 @@ fn notify(title: &str, body: &str) {
         "-a".to_string(),
         "CatosTV".to_string(),
         "-t".to_string(),
-        "4000".to_string(),
+        cursor::NOTE.as_millis().to_string(),
         "-p".to_string(),
     ];
     if let Some(id) = std::fs::read_to_string(&id_path)
@@ -280,6 +280,8 @@ struct Mouse {
     scroll_rest: (f64, f64),
     last_frame: Option<f64>,
     next_check: Option<Instant>,
+    /// Who has been told how the pointer works.
+    told: cursor::Told,
 }
 
 impl Mouse {
@@ -331,17 +333,19 @@ impl Mouse {
                 m.reset();
             }
             log("mouse mode on");
-            // (With a Wii Remote that points, arrows and Back are the app's.)
-            let points = catostv_core::wiimote::status::Status::read()
-                .is_some_and(|s| s.main().is_some_and(|r| r.points));
-            notify(
-                "Mouse pointer on",
-                if points {
-                    "Point with the Wii Remote, OK clicks."
-                } else {
-                    "Arrows move it, OK clicks, Back turns it off."
-                },
-            );
+            if self.told.on(uinput::front_app(), now) {
+                // (With a Wii Remote that points, arrows and Back are the app's.)
+                let points = catostv_core::wiimote::status::Status::read()
+                    .is_some_and(|s| s.main().is_some_and(|r| r.points));
+                notify(
+                    "Mouse pointer on",
+                    if points {
+                        "Point with the Wii Remote, OK clicks."
+                    } else {
+                        "Arrows move it, OK clicks, Back turns it off."
+                    },
+                );
+            }
         } else if !want && self.on {
             self.leave(watcher, pads, false);
         }
@@ -395,6 +399,7 @@ impl Mouse {
         self.rest = (0.0, 0.0);
         self.scroll_rest = (0.0, 0.0);
         self.last_frame = None;
+        self.told.off(by_user, Instant::now());
         log(if by_user {
             "mouse mode off (by the user)"
         } else {

@@ -26,6 +26,7 @@
 //! (the virtual mouse) and `catostv-inputd`.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 /// `$XDG_RUNTIME_DIR/catostv-pointer`: `on` or `off`.
 pub fn state_path() -> PathBuf {
@@ -59,6 +60,44 @@ pub fn is_own_device(name: &str) -> bool {
         name,
         MOUSE_NAME | KEYS_NAME | MAPPED_KEYS_NAME | WII_KEYS_NAME | WII_PAD_NAME
     )
+}
+
+// ------------------------------------------------------------- the note
+
+/// How long a note about the pointer stays up.
+pub const NOTE: Duration = Duration::from_secs(4);
+/// Whoever has read it and had the pointer so long ago needs no other.
+const KNOWS: Duration = Duration::from_secs(60);
+
+/// Whether a note has to say how the pointer works. The volume and Quick
+/// settings switch it off while they are over the app: that it comes back is
+/// no news, and the note would lie on the film each time.
+#[derive(Debug, Default)]
+pub struct Told {
+    app: Option<String>,
+    /// When the note went up.
+    at: Option<Instant>,
+    /// When the pointer went off again, if the note had been read by then.
+    off: Option<Instant>,
+}
+
+impl Told {
+    /// The pointer is on in `app`. Is that worth a note?
+    pub fn on(&mut self, app: Option<String>, now: Instant) -> bool {
+        let lately = self.off.is_some_and(|t| now.duration_since(t) < KNOWS);
+        let knows = lately && app.is_some() && app == self.app;
+        if !knows {
+            (self.app, self.at) = (app, Some(now));
+        }
+        !knows
+    }
+
+    /// It is off. `by_user`: with Back, and a note said so; that it is on
+    /// again is news then.
+    pub fn off(&mut self, by_user: bool, now: Instant) {
+        let read = self.at.is_some_and(|t| now.duration_since(t) >= NOTE);
+        self.off = (read && !by_user).then_some(now);
+    }
 }
 
 // ----------------------------------------------------------- which apps
@@ -439,6 +478,46 @@ mod tests {
         entry(AppSource::Flatpak {
             app_id: id.to_string(),
         })
+    }
+
+    #[test]
+    fn the_volume_over_a_film_brings_no_second_note() {
+        let (mut told, start) = (Told::default(), Instant::now());
+        let at = |secs| start + Duration::from_secs(secs);
+        let film = || Some("web-netflix".to_string());
+        assert!(told.on(film(), at(0)));
+        // The volume, and once more as soon as it is gone.
+        for t in [600, 604] {
+            told.off(false, at(t));
+            assert!(!told.on(film(), at(t + 3)), "{t}");
+        }
+        // Another app, and back again.
+        told.off(false, at(620));
+        assert!(told.on(Some("web-twitch".into()), at(622)));
+        told.off(false, at(640));
+        assert!(told.on(film(), at(642)));
+        // On Home for a while.
+        told.off(false, at(700));
+        assert!(told.on(film(), at(700) + KNOWS));
+    }
+
+    #[test]
+    fn the_note_comes_again_when_it_is_needed() {
+        let (mut told, start) = (Told::default(), Instant::now());
+        let at = |secs| start + Duration::from_secs(secs);
+        let film = || Some("web-netflix".to_string());
+        // The volume came before anybody could read it.
+        assert!(told.on(film(), at(0)));
+        told.off(false, at(1));
+        assert!(told.on(film(), at(4)));
+        // Switched off with Back, and on again in Quick settings.
+        told.off(true, at(60));
+        assert!(told.on(film(), at(63)));
+        // Nobody knows which app it is.
+        let mut told = Told::default();
+        assert!(told.on(None, at(0)));
+        told.off(false, at(60));
+        assert!(told.on(None, at(63)));
     }
 
     #[test]

@@ -16,10 +16,10 @@ use catostv_core::display::DisplayPrefs;
 use catostv_core::fin;
 use catostv_core::input::Action::{self, *};
 use catostv_core::ipc::ShellCommand;
-use catostv_core::prefs::UiPrefs;
+use catostv_core::prefs::{ACCENTS, UiPrefs};
 use catostv_core::settings::{AppView, Category, RowId, ShellContext, SystemSnapshot};
 use catostv_core::shell::wii::*;
-use catostv_core::shell::{Effect, Overlay, QUICK_ITEMS, QuickApp, Shell, Target};
+use catostv_core::shell::{Effect, Overlay, Page, QUICK_ITEMS, QuickApp, Shell, Target};
 use catostv_core::usage::Usage;
 use catostv_core::wiimote::action::{Action as WiiAction, Group, PadButton};
 use catostv_core::wiimote::bindings::Trigger;
@@ -739,6 +739,36 @@ fn a_slider_is_set_where_it_is_clicked() {
     // Nor does one do anything that can't be set now.
     w.sys.wii.config.pointer.enabled = false;
     assert_eq!(place(&w, 0.5), row);
+}
+
+/// One on a colour takes that colour.
+#[test]
+fn a_colour_is_taken_where_it_is_clicked() {
+    let mut stage = Stage::new();
+    let mut w = World::connected();
+    w.shell.page = Page::Settings;
+    let page = |c: &Category| *c == Category::Customization;
+    w.shell.settings_cat = Category::ALL.iter().position(page).unwrap();
+    let rows = w.shell.settings_rows(&w.ctx());
+    let k = rows.iter().position(|r| r.id == RowId::Accent).unwrap();
+    let mut place = |x: f32| {
+        let mut at = eframe::egui::Pos2::ZERO;
+        let hits = stage.play(0.5, |c, now| {
+            at = c.r(x, 120.0 + 70.0 * k as f32 + 30.0, 0.0, 0.0).min;
+            w.view(now, |v| screen::draw(c, v));
+        });
+        screen::hit_test(&hits, at)
+    };
+    for i in 0..ACCENTS.len() {
+        // The dot is 24 wide; a little beside it counts as well.
+        for beside in [-14.0, 0.0, 14.0] {
+            let x = screen::colour_x(i) + beside;
+            assert_eq!(place(x), Some(Target::SettingsColour(k, i)), "{x}");
+        }
+    }
+    for x in [380.0, 860.0, 1200.0] {
+        assert_eq!(place(x), Some(Target::SettingsRow(k)), "{x}");
+    }
 }
 
 /// So does one on the volume in Quick settings, whose speaker mutes.

@@ -2630,10 +2630,17 @@ fn draw_settings(c: &C, v: &ShellView) {
         }
         if accent_row {
             let pick = if editing { s.accent_pick } else { None };
-            draw_accent_swatches(&list, v, 1180.0, y + row_h / 2.0, pick);
+            draw_accent_swatches(&list, v, y + row_h / 2.0, pick);
         }
         if y > top - row_h * 0.5 && y < top + visible as f32 * step - row_h * 0.5 {
             c.hit(rect, Target::SettingsRow(k));
+            if accent_row {
+                for i in 0..prefs::ACCENTS.len() {
+                    let left = colour_x(i) - COLOUR_STEP / 2.0;
+                    let place = list.r(left, y, COLOUR_STEP, row_h);
+                    c.hit(place, Target::SettingsColour(k, i));
+                }
+            }
             if shell::can_be_set(row) {
                 let track = widgets::slider_track(368.0, 836.0);
                 set_by_click(&list, track, (y, row_h), 12.0, |percent| {
@@ -2683,15 +2690,20 @@ fn draw_settings(c: &C, v: &ShellView) {
     }
 }
 
+/// From the middle of one accent swatch to that of the next.
+const COLOUR_STEP: f32 = 34.0;
+
+/// Where the middle of accent swatch `i` is; the last one ends at 1180.
+pub fn colour_x(i: usize) -> f32 {
+    1180.0 - 12.0 - (prefs::ACCENTS.len() - 1 - i) as f32 * COLOUR_STEP
+}
+
 /// The accent swatches: the current colour has a check; `pick` (Left/Right
 /// on the row, before OK) a ring.
-fn draw_accent_swatches(c: &C, v: &ShellView, right: f32, cy: f32, pick: Option<usize>) {
+fn draw_accent_swatches(c: &C, v: &ShellView, cy: f32, pick: Option<usize>) {
     let current = &v.ctx.prefs.accent;
-    let n = prefs::ACCENTS.len() as f32;
-    let step = 34.0;
-    let x0 = right - (n - 1.0) * step - 12.0;
     for (i, (name, _)) in prefs::ACCENTS.iter().enumerate() {
-        let x = x0 + i as f32 * step;
+        let x = colour_x(i);
         let col = theme::accent_rgb_of(name);
         if name == current {
             c.shadow(

@@ -1603,6 +1603,34 @@ fn a_click_on_a_slider_sets_it() {
 }
 
 #[test]
+fn a_click_on_a_colour_takes_it() {
+    let f = Fixture::new();
+    let mut s = Shell::new();
+    open_settings(&mut s, &f, Category::Customization);
+    let rows = s.settings_rows(&f.ctx());
+    let i = rows.iter().position(|r| r.id == RowId::Accent).unwrap();
+    let teal = crate::prefs::accent_index("teal");
+    // The hand only passes over it.
+    let e = s.pointer(Target::SettingsColour(i, teal), false, &f.ctx());
+    assert_eq!((s.settings_row, e), (i, vec![]));
+    // Another one was being picked with the arrows.
+    assert_eq!(press(&mut s, &f, &[Ok, Right]), []);
+    assert!(s.settings_editing.is_some() && s.accent_pick.is_some());
+    let e = s.pointer(Target::SettingsColour(i, teal), true, &f.ctx());
+    assert_eq!(e, [Effect::SetAccent("teal".into())]);
+    assert_eq!((s.settings_editing, s.accent_pick), (None, None));
+    // The colour it has, one there isn't, and a row without colours.
+    let now = crate::prefs::accent_index(&f.prefs.accent);
+    let other = if i > 0 { i - 1 } else { i + 1 };
+    for (row, colour) in [(i, now), (i, 99), (other, teal)] {
+        let e = s.pointer(Target::SettingsColour(row, colour), true, &f.ctx());
+        assert_eq!(e, [], "{row}, {colour}");
+    }
+    let row = Target::SettingsColour(i, teal).whole();
+    assert_eq!(row, Target::SettingsRow(i));
+}
+
+#[test]
 fn a_click_on_the_volume_in_quick_settings_sets_it() {
     let mut f = Fixture::new();
     for over_app in [false, true] {

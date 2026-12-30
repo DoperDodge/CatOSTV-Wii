@@ -1477,8 +1477,11 @@ fn whatever_is_pressed_on_these_pages() {
                     let i = any(24);
                     let target = match any(6) {
                         0 | 1 => Target::SettingsRow(i),
-                        2 if any(4) == 0 => Target::QuickLevel(i, any(101) as u8),
-                        2 => Target::SettingsLevel(i, any(101) as u8),
+                        2 => match any(5) {
+                            0 => Target::QuickLevel(i, any(101) as u8),
+                            1 => Target::SettingsColour(i, any(12)),
+                            _ => Target::SettingsLevel(i, any(101) as u8),
+                        },
                         3 => Target::OverlayKey(any(5), any(10)),
                         4 if any(4) == 0 => Target::Outside,
                         _ => Target::Item(i),

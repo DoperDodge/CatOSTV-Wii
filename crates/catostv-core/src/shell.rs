@@ -1148,6 +1148,8 @@ pub enum Target {
     SettingsRow(usize),
     /// A place on the slider of that row, 0 to 100 (see [`can_be_set`]).
     SettingsLevel(usize, u8),
+    /// One of the accent colours (an index into them) in that row.
+    SettingsColour(usize, usize),
     /// Recents: card `i` (an index into the running apps) …
     RecentCard(usize),
     /// … its close (X) button …
@@ -1180,7 +1182,7 @@ impl Target {
     /// The thing it belongs to, wherever on it the pointer is.
     pub fn whole(self) -> Self {
         match self {
-            Self::SettingsLevel(i, _) => Self::SettingsRow(i),
+            Self::SettingsLevel(i, _) | Self::SettingsColour(i, _) => Self::SettingsRow(i),
             Self::QuickLevel(i, _) => Self::Item(i),
             t => t,
         }
@@ -2450,6 +2452,16 @@ impl Shell {
                 Some(row) if can_be_set(row) => self.set_row(row.id, percent, ctx),
                 _ => vec![],
             }
+        } else if let Target::SettingsColour(i, colour) = target {
+            self.settings_editing = None;
+            self.accent_pick = None;
+            let row = self.settings_rows(ctx).get(i).map(|r| r.id);
+            match prefs::ACCENTS.get(colour) {
+                Some((name, _)) if row == Some(RowId::Accent) && *name != ctx.prefs.accent => {
+                    vec![Effect::SetAccent(name.to_string())]
+                }
+                _ => vec![],
+            }
         } else if let Target::QuickLevel(_, percent) = target {
             self.set_row(RowId::Volume, percent, ctx)
         } else if let Target::SettingsRow(i) = target
@@ -2640,7 +2652,7 @@ impl Shell {
                 self.settings_editing = None;
                 true
             }
-            Target::SettingsRow(i) | Target::SettingsLevel(i, _)
+            Target::SettingsRow(i) | Target::SettingsLevel(i, _) | Target::SettingsColour(i, _)
                 if self.page == Page::Settings
                     && self
                         .settings_rows(ctx)

@@ -1074,6 +1074,7 @@ impl Renderer {
                         .set_paused(false)
                         .map_err(|_| UpnpError::ActionFailed)?;
                 } else {
+                    crate::display::light_for_cast(self.audio.as_mut());
                     self.player
                         .load(&self.uri, false)
                         .map_err(|_| UpnpError::ActionFailed)?;
@@ -2176,6 +2177,36 @@ mod tests {
         // Empty URI clears the media.
         set(&mut r, "", "").unwrap();
         assert_eq!(r.state(), TransportState::NoMedia);
+    }
+
+    #[test]
+    fn a_dark_tv_is_lit_before_the_player_opens() {
+        struct Rec(FakePlayer);
+        impl Runner for Rec {
+            fn run(&mut self, cmd: &Cmd) -> Result<Output> {
+                self.0.0.lock().unwrap().calls.push(cmd.display());
+                Ok(Output::ok(""))
+            }
+        }
+        let p = FakePlayer::default();
+        let mut r = Renderer::new(Box::new(p.clone()), Box::new(Rec(p.clone())));
+        // Of two songs the second one goes into the same window. Somebody may
+        // be listening in the dark.
+        for song in ["http://h/a.mp3", "http://h/b.mp3"] {
+            let uri = format!("<CurrentURI>{song}</CurrentURI>");
+            for (action, args) in [("SetAVTransportURI", &*uri), ("Play", "")] {
+                call(&mut r, Service::AvTransport, action, args).unwrap();
+            }
+        }
+        assert_eq!(
+            p.0.lock().unwrap().calls,
+            [
+                "wlopm --on '*'",
+                "load http://h/a.mp3 paused=false",
+                "load http://h/b.mp3 paused=true",
+                "paused=false"
+            ]
+        );
     }
 
     #[test]

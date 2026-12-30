@@ -660,6 +660,14 @@ pub fn set_power(r: &mut dyn Runner, on: bool) -> Result<()> {
     Ok(())
 }
 
+/// Something is played on the TV from a phone: light it before the player
+/// opens. With the display off labwc has no size for its window, which then
+/// stays small in a corner.
+pub fn light_for_cast(r: &mut dyn Runner) {
+    let _ = crate::ipc::send(crate::ipc::ShellCommand::Wake);
+    let _ = set_power(r, true);
+}
+
 /// Both [`POWER_TOOLS`] are installed. The screen is never switched off
 /// without them: `swayidle` is what makes sure it can come back.
 pub fn power_tools_present() -> bool {

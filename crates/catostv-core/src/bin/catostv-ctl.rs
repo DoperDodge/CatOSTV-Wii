@@ -77,10 +77,9 @@ fn adjust_brightness(increase: bool) -> catostv_core::error::Result<()> {
 }
 
 fn prepare_cast() {
-    use catostv_core::{env, mpv, playback::Source, uinput};
+    use catostv_core::{display, env, mpv, playback::Source, uinput};
     let mut r = SystemRunner;
-    let _ = ipc::send(ShellCommand::Wake);
-    let _ = r.run(&Cmd::new("wlopm").args(["--on", "*"]));
+    display::light_for_cast(&mut r);
     for source in [Source::Catfyn, Source::Cast, Source::Player] {
         let _ = mpv::ipc_request(
             &env::runtime_dir().join(source.socket()),

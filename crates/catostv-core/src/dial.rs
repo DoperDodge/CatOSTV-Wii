@@ -389,6 +389,7 @@ impl AppControl for FirefoxYouTube {
             },
             None => (Stdio::null(), Stdio::null()),
         };
+        crate::display::light_for_cast(&mut crate::process::SystemRunner);
         let child = Command::new(&argv[0])
             .args(&argv[1..])
             .env("CATOSTV_APP_ID", "youtube")

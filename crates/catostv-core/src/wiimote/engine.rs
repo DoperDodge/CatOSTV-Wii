@@ -264,8 +264,9 @@ impl Why {
 /// What was done with a remote, in case another one has the hand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
-    /// It was moved on purpose, in view of the bar.
-    Aim,
+    /// It was moved on purpose, in view of the bar, or a button was pressed
+    /// that needs no hand.
+    Use,
     Press,
     /// A press of the D-pad that moved the selection.
     Arrows,
@@ -707,6 +708,9 @@ impl Engine {
         } else {
             b
         };
+        if down && self.profile.needs_no_hand(b) {
+            self.request = Some(Request::Use);
+        }
         // The camera was asleep, another remote has the hand, or somebody
         // walked past the bar and the app's pointer was gone: this press
         // brings it and does nothing else, or it would press whatever happened
@@ -1449,7 +1453,7 @@ impl Engine {
             self.waiting = None;
             if !self.owner {
                 self.used_at = now;
-                self.request.get_or_insert(Request::Aim);
+                self.request.get_or_insert(Request::Use);
             }
         }
         if !self.owner {

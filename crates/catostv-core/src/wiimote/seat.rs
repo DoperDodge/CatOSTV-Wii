@@ -224,7 +224,8 @@ impl Seat {
     /// Whose hand is on the screen: that of the remote it was last asked for
     /// with. One that lies there asks for nothing, whatever it sees. From
     /// somebody who points with another remote it takes a press to get the
-    /// hand, and one that sees the bar if theirs does.
+    /// hand (not of the volume or the like), and one that sees the bar if
+    /// theirs does.
     fn choose(&mut self, now: f64) -> Outs {
         let mut outs = Vec::new();
         for i in 0..self.remotes.len() {
@@ -235,7 +236,7 @@ impl Seat {
             };
             let owner = self.remotes.iter_mut().find(|r| Some(r.id) == self.owner);
             match owner.filter(|o| o.engine.is_pointing(now)) {
-                Some(o) if request == Request::Aim || !sees && o.engine.sees_bar() => {
+                Some(o) if request == Request::Use || !sees && o.engine.sees_bar() => {
                     if request == Request::Arrows {
                         let aside = o.engine.step_aside();
                         outs.extend(aside.into_iter().map(|out| (o.id, out)));
@@ -491,23 +492,23 @@ mod tests {
         // The first one's hand rests, and the second takes over.
         rig.run(&[(1, &a), (2, &b)], 8.0);
         assert!(rig.seat.engine(1).unwrap().hand().is_none());
-        rig.button(2, Button::Minus, true);
-        rig.button(2, Button::Minus, false);
+        rig.button(2, Button::One, true);
+        rig.button(2, Button::One, false);
         assert_eq!(rig.seat.owner(), Some(2));
-        // Then the first one is taken up again. Its volume button brings its
-        // hand along.
+        // Then the first one is taken up again. A button brings its hand
+        // along.
         a.aim_at(&rig.room, 0.4, 0.4);
         rig.run(&[(1, &a), (2, &b)], 0.5);
         assert!(rig.seat.engine(1).unwrap().hand().is_none());
-        rig.button(1, Button::Minus, true);
+        rig.button(1, Button::One, true);
         assert_eq!(rig.seat.owner(), Some(1));
         assert!(rig.seat.engine(1).unwrap().hand().is_some());
         assert!(rig.seat.engine(2).unwrap().hand().is_none());
         // Its A does so even if it was not moved since.
-        rig.button(1, Button::Minus, false);
+        rig.button(1, Button::One, false);
         rig.run(&[(1, &a), (2, &b)], 8.0);
-        rig.button(2, Button::Minus, true);
-        rig.button(2, Button::Minus, false);
+        rig.button(2, Button::One, true);
+        rig.button(2, Button::One, false);
         rig.button(1, Button::A, true);
         assert!(rig.seat.engine(1).unwrap().hand().is_some());
     }
@@ -630,14 +631,41 @@ mod tests {
             assert_eq!(rig.seat.owner(), Some(1), "{i}");
         }
         assert!(rig.seat.engine(1).unwrap().hand().is_some());
-        rig.button(2, Button::Minus, true);
-        rig.button(2, Button::Minus, false);
+        rig.button(2, Button::One, true);
+        rig.button(2, Button::One, false);
         assert_eq!(rig.seat.owner(), Some(2));
         assert!(rig.seat.engine(2).unwrap().hand().is_some());
         // The second one is put down, and the first is on somebody's knee.
         for _ in 0..10 {
             trembles(&mut rig, &mut sims, &[0], 5.0);
             assert_eq!(rig.seat.owner(), Some(2));
+        }
+    }
+
+    /// The volume on the one that lies on the table, while somebody points with
+    /// the other.
+    #[test]
+    fn a_button_that_needs_no_hand_leaves_it_to_whoever_points() {
+        for screen in [Screen::default(), in_app("firefox", true)] {
+            for flicker in [0, 40, 200] {
+                let (mut rig, mut sims) = two(screen.clone());
+                sims[1].flicker = flicker;
+                rig.run(&[(1, &sims[0]), (2, &sims[1])], 5.0);
+                points_to(&mut rig, &mut sims, 0, 0.4, 0.4);
+                for b in [Button::Plus, Button::B, Button::Two] {
+                    rig.button(2, b, true);
+                    for _ in 0..40 {
+                        trembles(&mut rig, &mut sims, &[0], 0.05);
+                        assert_eq!(rig.seat.owner(), Some(1), "{b:?} {flicker}");
+                        assert!(rig.seat.engine(1).unwrap().hand().is_some());
+                    }
+                    rig.button(2, b, false);
+                }
+                // This one is for the hand.
+                rig.button(2, Button::A, true);
+                assert_eq!(rig.seat.owner(), Some(2), "{flicker}");
+                assert!(rig.seat.engine(2).unwrap().hand().is_some());
+            }
         }
     }
 
@@ -772,13 +800,13 @@ mod tests {
             for x in [0.3, 0.5, 0.7] {
                 third.aim_at(&rig.room, x, 0.5);
                 rig.run(&[(1, &sims[0]), (2, &sims[1]), (3, &third)], 0.3);
-                rig.button(3, Button::Plus, true);
-                rig.button(3, Button::Plus, false);
+                rig.button(3, Button::One, true);
+                rig.button(3, Button::One, false);
             }
             for id in [3 - last, last] {
                 if !sees[usize::from(id) - 1] {
-                    rig.button(id, Button::Plus, true);
-                    rig.button(id, Button::Plus, false);
+                    rig.button(id, Button::One, true);
+                    rig.button(id, Button::One, false);
                 }
                 assert_eq!(rig.seat.owner(), Some(3));
                 rig.run(&[(3, &third)], 0.1);
@@ -890,8 +918,8 @@ mod tests {
             let owner = any(2) as Id + 1;
             let mut story = vec![format!("{:?}, {owner}", rig.seat.current_screen().front)];
             rig.run(&[(1, &sims[0]), (2, &sims[1])], 0.5);
-            rig.button(owner, Button::Minus, true);
-            rig.button(owner, Button::Minus, false);
+            rig.button(owner, Button::One, true);
+            rig.button(owner, Button::One, false);
             rig.run(&[(1, &sims[0]), (2, &sims[1])], 10.0);
             assert_eq!(rig.seat.owner(), Some(owner), "{evening}");
             for _ in 0..10 {
@@ -975,8 +1003,8 @@ mod tests {
         a.aim_at(&rig.room, 0.3, 0.5);
         b.aim_at(&rig.room, 0.7, 0.5);
         rig.run(&[(1, &a), (2, &b)], 0.5);
-        rig.button(2, Button::Minus, true);
-        rig.button(2, Button::Minus, false);
+        rig.button(2, Button::One, true);
+        rig.button(2, Button::One, false);
         rig.run(&[(1, &a), (2, &b)], 0.2);
         assert_eq!(rig.seat.owner(), Some(2));
         let app = Screen {

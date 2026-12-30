@@ -397,6 +397,12 @@ impl Profile {
         self.bindings.iter().any(|x| x.trigger.buttons.contains(b))
     }
 
+    /// Nothing it does, alone or with others, needs the hand.
+    pub fn needs_no_hand(&self, b: Button) -> bool {
+        let mut does = (self.bindings.iter()).filter(|x| x.trigger.buttons.contains(b));
+        does.all(|x| x.action.needs_no_hand())
+    }
+
     /// Everything on the same controller that does this.
     pub fn triggers_of(&self, a: &Action, like: Trigger) -> Vec<Trigger> {
         self.bindings

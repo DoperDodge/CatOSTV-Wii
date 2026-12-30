@@ -410,6 +410,29 @@ impl Action {
         )
     }
 
+    /// Does the same whoever points, and wherever.
+    pub fn needs_no_hand(&self) -> bool {
+        matches!(
+            self,
+            Self::Back
+                | Self::Home
+                | Self::Quick
+                | Self::Power
+                | Self::PlayPause
+                | Self::Stop
+                | Self::Rewind
+                | Self::Forward
+                | Self::Previous
+                | Self::Next
+                | Self::VolumeUp
+                | Self::VolumeDown
+                | Self::Mute
+                | Self::NextProfile
+                | Self::Key(_)
+                | Self::Launch(_)
+        )
+    }
+
     /// The key this presses in an app; `None` for what is not a key.
     pub fn app_key(&self) -> Option<u16> {
         Some(match self {

@@ -28,6 +28,43 @@ pub struct Room {
     pub covered: Option<usize>,
     /// The bar has no power.
     pub off: bool,
+    /// How wide each of the bar's lights is: a row of LEDs.
+    pub wide: f64,
+    pub somebody: Option<Somebody>,
+}
+
+/// They stand in front of the TV.
+#[derive(Debug, Clone, Copy)]
+pub struct Somebody {
+    /// From here to there (metres from the middle of the TV).
+    pub from: f64,
+    pub to: f64,
+    /// So far away from it.
+    pub away: f64,
+}
+
+impl Somebody {
+    /// This broad, and walking past at so many metres a second (from the left,
+    /// or from the right if it is less than nothing): where they are, 100
+    /// times a second.
+    pub fn walks_past(broad: f64, speed: f64, away: f64) -> impl Iterator<Item = Self> {
+        let reach = 0.2 + 0.6 * away;
+        let steps = ((broad + 2.0 * reach) / speed.abs() * 100.0).ceil() as i32;
+        (0..=steps).map(move |i| {
+            let from = -reach - broad + f64::from(i) * speed.abs() / 100.0;
+            let (from, to) = match speed > 0.0 {
+                true => (from, from + broad),
+                false => (-from - broad, -from),
+            };
+            Self { from, to, away }
+        })
+    }
+
+    /// Between these two.
+    fn hides(&self, light: V, remote: V) -> bool {
+        let x = light[0] + (remote[0] - light[0]) * self.away / remote[2];
+        (self.from..self.to).contains(&x)
+    }
 }
 
 impl Default for Room {
@@ -38,6 +75,8 @@ impl Default for Room {
             others: Vec::new(),
             covered: None,
             off: false,
+            wide: 0.0,
+            somebody: None,
         }
     }
 }
@@ -48,6 +87,25 @@ impl Room {
             Bar::Above => self.screen.1 / 2.0 + 0.03,
             Bar::Below => -self.screen.1 / 2.0 - 0.03,
         }
+    }
+
+    fn hidden(&self, light: V, remote: V) -> bool {
+        self.somebody.is_some_and(|s| s.hides(light, remote))
+    }
+
+    /// Where one of the bar's lights seems to be from there: in the middle of
+    /// the LEDs that can be seen.
+    fn light(&self, i: usize, remote: V) -> Option<V> {
+        if self.off || self.covered == Some(i) {
+            return None;
+        }
+        let leds: Vec<V> = [-0.5, -0.25, 0.0, 0.25, 0.5]
+            .into_iter()
+            .map(|led| [[-0.1, 0.1][i] + led * self.wide, self.bar_y(), 0.0])
+            .filter(|led| !self.hidden(*led, remote))
+            .collect();
+        let sum = leds.iter().fold([0.0; 3], |a, b| mix(a, 1.0, *b, 1.0));
+        (!leds.is_empty()).then(|| sum.map(|s| s / leds.len() as f64))
     }
 }
 
@@ -66,7 +124,8 @@ pub struct Remote {
     flips: std::cell::Cell<u32>,
     /// MotionPlus at rest: yaw, roll, pitch in degrees a second.
     pub gyro_zero: V,
-    seed: std::cell::Cell<u32>,
+    /// Two remotes don't tremble in step.
+    pub seed: std::cell::Cell<u32>,
 }
 
 impl Default for Remote {
@@ -141,13 +200,10 @@ impl Remote {
 
     /// The camera's four dots; 1023/1023 for none.
     pub fn dots(&self, room: &Room) -> [(i32, i32); 4] {
-        let lights = [[-0.1, room.bar_y(), 0.0], [0.1, room.bar_y(), 0.0]];
-        let mut seen = lights
+        let mut seen = [0, 1]
             .into_iter()
-            .enumerate()
-            .filter(|(i, _)| !room.off && room.covered != Some(*i))
-            .map(|(_, l)| l)
-            .chain(room.others.iter().copied())
+            .filter_map(|i| room.light(i, self.at))
+            .chain((room.others.iter().copied()).filter(|l| !room.hidden(*l, self.at)))
             .filter_map(|l| self.see(l));
         std::array::from_fn(|i| {
             seen.next().map_or((1023, 1023), |(x, y)| {

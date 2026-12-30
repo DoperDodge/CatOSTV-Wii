@@ -402,6 +402,9 @@ impl Engine {
         let mut out = self.release(now);
         self.capture = capture;
         self.waiting = None;
+        if capture != Capture::Off {
+            self.tracker.wake();
+        }
         self.used_at = now;
         if !self.hand_allowed() {
             self.hide(&mut out);
@@ -657,19 +660,24 @@ impl Engine {
         } else {
             b
         };
-        // The camera was asleep, or another remote has the hand: this press
-        // brings this one's and does nothing else, or it would press whatever
-        // happened to be selected.
+        // The camera was asleep, another remote has the hand, or somebody
+        // walked past the bar and the app's pointer was gone: this press
+        // brings it and does nothing else, or it would press whatever happened
+        // to be there.
+        let gone = self.screen.front != Front::Shell && self.pose.is_none() && self.tracker.shown();
+        let points = match self.profile.action_of(Trigger::press(&[b])) {
+            Some(Action::Select | Action::Click) => true,
+            Some(Action::Options | Action::RightClick | Action::MiddleClick) => gone,
+            _ => false,
+        };
         let brings = down
+            && points
             && self.hand_wanted()
             && !self.by_d_pad()
-            && (rested && self.bar_known || !self.owner && self.sees_bar())
-            && matches!(
-                self.profile.action_of(Trigger::press(&[b])),
-                Some(Action::Select | Action::Click)
-            );
+            && (rested && self.bar_known || (gone || !self.owner) && self.sees_bar());
         if brings {
             self.waiting = None;
+            self.tracker.wake();
             if rested {
                 out.push(Out::Shell(ShellCommand::Wake));
                 if self.screen.front != Front::Shell {
@@ -678,6 +686,7 @@ impl Engine {
                 }
             }
             out.push(Out::Rumble(40));
+            self.show(now, &mut out);
             return out;
         }
         let edges = self.matcher.on_button(b, down, now);
@@ -788,6 +797,9 @@ impl Engine {
                     self.hand_off = !self.hand_off;
                     if self.hand_off {
                         self.hide(out);
+                    } else {
+                        self.tracker.wake();
+                        self.show(now, out);
                     }
                 } else if self.screen.front == Front::App {
                     out.push(Out::MouseMode(!self.screen.mouse));
@@ -1348,20 +1360,17 @@ impl Engine {
         let Some(p) = pose else {
             if self.pose.is_some() {
                 self.hide(out);
-                if self.tracker.lies() {
-                    // Nobody moved it. A bar that comes and goes would show
-                    // it there over and over again.
-                    self.waiting = Some(Waiting {
-                        anchor: Some(self.tracker.at()),
-                        far: IDLE,
-                    });
-                }
             }
             if let Some(w) = self.waiting.as_mut().filter(|w| w.far >= ASIDE) {
                 w.anchor = None;
             }
             return;
         };
+        if self.pose.is_none() && self.tracker.lies(now) {
+            // Nobody has moved the remote. Whoever walks past the bar would
+            // show the hand over and over again.
+            return;
+        }
         let across = |a: (f64, f64), b: (f64, f64)| {
             (a.0 - b.0).hypot((a.1 - b.1) / self.screen.aspect.max(0.1))
         };
@@ -1607,7 +1616,7 @@ const AXES: [PadAxis; 6] = [
 
 #[cfg(test)]
 mod tests {
-    use super::super::sim::{Remote, Room};
+    use super::super::sim::{Remote, Room, Somebody};
     use super::*;
     use crate::cursor::{KEY_BACK, KEY_COMPOSE, KEY_ENTER, KEY_ESC, KEY_F2, KEY_MENU, KEY_UP};
 
@@ -2118,6 +2127,218 @@ mod tests {
         assert!(rig.e.hand().is_some());
     }
 
+    /// Somebody this broad walks past, close to the TV.
+    fn walks_past(rig: &mut Rig, broad: f64, speed: f64) {
+        for s in Somebody::walks_past(broad, speed, 0.0) {
+            rig.room.somebody = Some(s);
+            rig.run(DT);
+        }
+        rig.room.somebody = None;
+        rig.run(0.5);
+    }
+
+    fn moves(outs: &[Out]) -> usize {
+        (outs.iter())
+            .filter(|o| matches!(o, Out::Move { .. }))
+            .count()
+    }
+
+    /// The lights of the bar are rows of LEDs. Somebody in front of them
+    /// covers one LED after the other, and what is left of a light is a
+    /// little beside where it was.
+    #[test]
+    fn nobody_walks_the_hand_of_a_remote_that_lies_there_onto_the_screen() {
+        let lamp = vec![[0.45, 0.3, 0.0]];
+        let shelf = vec![[-0.1, -0.5, 0.0], [0.1, -0.5, 0.0]];
+        for (screen, others) in [
+            (in_shell(), vec![]),
+            (in_app("firefox", true), vec![]),
+            (in_shell(), lamp.clone()),
+            (in_app("firefox", true), lamp),
+            (in_app("firefox", true), shelf),
+        ] {
+            for (far, wide) in [(1.5, 0.03), (2.5, 0.0), (2.5, 0.035), (4.0, 0.02)] {
+                for (noise, flicker) in [(0, 0), (0, 40), (1, 40)] {
+                    let mut rig = Rig::new(Config::default(), screen.clone());
+                    let note = format!("{:?} {others:?} {far} m, {wide}", screen.front);
+                    rig.r.at = [0.0, 0.0, far];
+                    (rig.r.noise, rig.r.flicker) = (noise, flicker);
+                    rig.room.wide = wide;
+                    rig.room.others = others.clone();
+                    rig.point(0.5, 0.5);
+                    rig.run(10.0);
+                    rig.all();
+                    // An arm, a vase that just fits between the lights, a
+                    // body, and somebody who stands there for a while.
+                    for broad in [0.1, 0.19, 0.5, 4.0] {
+                        for speed in [0.3, -0.3, 1.0, -1.0, 3.0, -3.0] {
+                            walks_past(&mut rig, broad, speed);
+                            let outs = rig.all();
+                            assert_eq!(moves(&outs), 0, "{note}: {broad} m, {speed} m/s");
+                        }
+                    }
+                    assert!(rig.e.hand().is_none(), "{note}");
+                    // Taken up.
+                    rig.point(0.3, 0.4);
+                    let mut other = Rig::new(Config::default(), screen.clone());
+                    other.r.at = rig.r.at;
+                    other.room.others = others.clone();
+                    other.point(0.3, 0.4);
+                    let (p, q) = (rig.e.hand().expect(&note), other.e.hand().unwrap());
+                    assert!((p.x - q.x).hypot(p.y - q.y) < 0.015, "{note}: {p:?} {q:?}");
+                }
+            }
+        }
+    }
+
+    /// Whatever covers the bar for however long, and whatever lamps go on
+    /// meanwhile.
+    #[test]
+    fn whatever_happens_in_front_of_a_remote_that_lies_there() {
+        for evening in 1..=150u32 {
+            let mut seed = evening.wrapping_mul(2_654_435_769);
+            let mut any = move |n: usize| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as usize % n
+            };
+            let screen = [in_shell(), in_app("firefox", true)][any(2)].clone();
+            let mut rig = Rig::new(Config::default(), screen.clone());
+            (rig.r.noise, rig.r.flicker) = [(0, 0), (0, 40), (1, 40), (0, 200)][any(4)];
+            rig.r.roll = [0.0, 0.2, -0.3, 1.4][any(4)];
+            rig.r.at[2] = [2.0, 2.5, 3.5][any(3)];
+            rig.room.wide = [0.0, 0.02, 0.035][any(3)];
+            let place = |n: usize| 0.2 + 0.1 * n as f64;
+            rig.point(place(any(7)), place(any(7)));
+            let mut story = vec![format!("{:?} {:?}", screen.front, rig.r.at)];
+            // It is put down, perhaps with somebody already in front of it.
+            rig.run([0.5, 1.5, 4.0, 20.0][any(4)]);
+            let lights = |rig: &Rig| rig.e.tracker().signal().0;
+            if lights(&rig) == 0 {
+                continue; // too close to see the bar from there
+            }
+            assert!(moves(&rig.all()) > 0, "{story:?}");
+            rig.room.off = any(2) == 0;
+            story.push(format!("bar off: {}", rig.room.off));
+            rig.run(4.0);
+            rig.all();
+            for _ in 0..12 {
+                match any(8) {
+                    0 => rig.room.off = !rig.room.off,
+                    1..=3 => {
+                        rig.room.off = false;
+                        rig.room.covered = any(3).checked_sub(1);
+                    }
+                    4 if rig.room.others.is_empty() => {
+                        let x = [-0.5, -0.2, 0.3, 0.5][any(4)];
+                        let y = [-0.1, 0.2, 0.4][any(3)];
+                        rig.room.others.push([x, y, 0.0]);
+                    }
+                    4 => rig.room.others.clear(),
+                    _ => {
+                        let broad = [0.1, 0.19, 0.5, 2.0][any(4)];
+                        let speed = [0.5, 1.0, 2.0][any(3)] * [1.0, -1.0][any(2)];
+                        walks_past(&mut rig, broad, speed);
+                        story.push(format!("{broad} m walk past at {speed} m/s"));
+                    }
+                }
+                rig.run([0.02, 0.05, 0.1, 0.3, 1.0, 2.0, 3.5, 6.0][any(8)]);
+                let (off, covered) = (rig.room.off, rig.room.covered);
+                let lamps = &rig.room.others;
+                story.push(format!("off {off}, covered {covered:?}, {lamps:?}"));
+                assert_eq!(moves(&rig.all()), 0, "{evening}: {story:#?}");
+            }
+            // Somebody takes it up and points somewhere.
+            (rig.room.off, rig.room.covered) = (false, None);
+            rig.room.others.clear();
+            rig.run([0.02, 0.5, 5.0][any(3)]);
+            let (x, y) = (place(any(7)), place(any(7)));
+            for i in 0..=20 {
+                let k = f64::from(i) / 20.0;
+                rig.r
+                    .aim_at(&rig.room, x + 0.2 * (1.0 - k), y + 0.2 * (1.0 - k));
+                rig.run(DT);
+            }
+            rig.point(x, y);
+            let mut other = Rig::new(Config::default(), screen);
+            (other.r.at, other.r.roll) = (rig.r.at, rig.r.roll);
+            other.point(x, y);
+            // (With one light in view, this one may know which it is.)
+            let near = [9.9, 0.15, 0.03][lights(&rig)];
+            let (p, q) = (rig.e.hand(), other.e.hand());
+            let there = match (p, q) {
+                (Some(p), Some(q)) => (p.x - q.x).hypot(p.y - q.y) < near,
+                (p, q) => p.is_none() && q.is_none(),
+            };
+            assert!(there, "{evening}: {p:?} {q:?} {story:#?}");
+        }
+    }
+
+    /// Taken up while somebody stood in front of the bar: the hand is there as
+    /// soon as the bar is.
+    #[test]
+    fn a_remote_that_was_taken_up_meanwhile_points_at_once() {
+        for (screen, covered) in [
+            (in_shell(), None),
+            (in_app("firefox", true), None),
+            (in_app("firefox", true), Some(1)),
+        ] {
+            let mut rig = Rig::new(Config::default(), screen);
+            rig.point(0.5, 0.5);
+            rig.run(10.0);
+            rig.room.off = true;
+            rig.run(2.0);
+            rig.point(0.3, 0.3);
+            rig.room.off = false;
+            rig.room.covered = covered;
+            assert!(rig.e.hand().is_none());
+            rig.run(DT);
+            if covered.is_some() {
+                // This could be a lamp, but it goes with the remote. (Nobody
+                // stops there to a degree.)
+                assert!(rig.e.hand().is_none());
+                for _ in 0..4 {
+                    rig.r.yaw += 0.005;
+                    rig.run(DT);
+                }
+            }
+            assert!(rig.e.hand().is_some(), "{covered:?}");
+        }
+    }
+
+    /// Nobody saw where a press would land: it brings the pointer back, and
+    /// the next one counts.
+    #[test]
+    fn a_press_brings_back_the_pointer_somebody_walked_away() {
+        use MouseButton::{Left, Right};
+        for (profile, buttons) in [
+            (Builtin::Standard, [(Button::A, Left), (Button::One, Right)]),
+            (Builtin::Pointer, [(Button::A, Left), (Button::Two, Right)]),
+        ] {
+            for (button, does) in buttons {
+                let mut rig = Rig::new(with_profile(profile), in_app("firefox", true));
+                rig.point(0.5, 0.5);
+                rig.run(10.0);
+                let was = rig.e.hand().expect("a hand");
+                // The volume is no reason to show it over a film.
+                rig.room.off = true;
+                rig.run(1.0);
+                rig.tap(Button::Plus);
+                rig.room.off = false;
+                rig.run(1.0);
+                rig.tap(Button::Plus);
+                rig.run(1.0);
+                assert!(rig.e.hand().is_none());
+                rig.did();
+                rig.tap(button);
+                assert_eq!(rig.did(), [Out::Rumble(40)], "{profile:?} {button:?}");
+                let p = rig.e.hand().expect("it is back");
+                assert!((p.x - was.x).hypot(p.y - was.y) < 0.01, "{was:?} {p:?}");
+                rig.tap(button);
+                assert_eq!(rig.did(), click(does), "{profile:?} {button:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_press_after_a_long_rest_shows_the_hand_in_an_app() {
         let mut rig = Rig::new(Config::default(), in_app("firefox", true));
@@ -2242,7 +2463,7 @@ mod tests {
         assert_eq!(rig.all(), vec![Out::Park]);
         // Pointing elsewhere, mouse mode off.
         rig.show(in_app("firefox", true));
-        rig.point(0.5, 0.5);
+        rig.point(0.45, 0.5);
         rig.all();
         rig.r.yaw = 1.2;
         rig.run(1.0);

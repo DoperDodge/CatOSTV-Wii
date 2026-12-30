@@ -24,6 +24,7 @@
 //! Screen positions run from 0 to 1.
 
 use super::config::{Bar, Bounds, PointerSettings};
+use super::lights::{Lights, Look, WIDTH};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 /// The camera's resolution (what the kernel reports).
@@ -57,16 +58,6 @@ const MOTION_AFTER: f64 = 1.0;
 /// long (seconds) without moving the hand; then it lets go as slowly.
 const GRIP: f64 = 0.015;
 const GRIP_SECS: f64 = 0.25;
-/// The camera's picture is never quite still: also with the remote on the
-/// table its dots change between neighbouring pixels, and at the edge of the
-/// screen one pixel turns the hand by five. When the lights of the bar have on
-/// average stayed in an area of this size (pixels) for so many seconds, that
-/// is no movement until one of them leaves it. Or the remote would be in use
-/// for ever.
-const FLICKER: f64 = 3.0;
-const LIES_AFTER: f64 = 3.0;
-/// The average is taken over about so many seconds.
-const FLICKER_SECS: f64 = 0.25;
 /// The next step when no new input comes (seconds). A little longer than the
 /// remote's own rate (100 a second), so usually its input sets the pace.
 const STEP: f64 = 0.012;
@@ -117,28 +108,28 @@ pub struct Aim {
     pub y: f64,
 }
 
-type P = (f64, f64);
+pub(super) type P = (f64, f64);
 
-fn add(a: P, b: P) -> P {
+pub(super) fn add(a: P, b: P) -> P {
     (a.0 + b.0, a.1 + b.1)
 }
-fn sub(a: P, b: P) -> P {
+pub(super) fn sub(a: P, b: P) -> P {
     (a.0 - b.0, a.1 - b.1)
 }
-fn scale(a: P, k: f64) -> P {
+pub(super) fn scale(a: P, k: f64) -> P {
     (a.0 * k, a.1 * k)
 }
-fn len(a: P) -> f64 {
+pub(super) fn len(a: P) -> f64 {
     a.0.hypot(a.1)
 }
 fn cross(a: P, b: P) -> f64 {
     a.0 * b.1 - a.1 * b.0
 }
-fn dot(a: P, b: P) -> f64 {
+pub(super) fn dot(a: P, b: P) -> f64 {
     a.0 * b.0 + a.1 * b.1
 }
 /// Turn what a remote rolled by `r` sees level again.
-fn level(p: P, r: f64) -> P {
+pub(super) fn level(p: P, r: f64) -> P {
     let (s, c) = r.sin_cos();
     (c * p.0 - s * p.1, s * p.0 + c * p.1)
 }
@@ -185,68 +176,6 @@ impl Camera {
                 )
             })
             .collect()
-    }
-}
-
-/// One light of the bar, to tell the camera's flicker from a movement.
-#[derive(Debug, Clone, Copy)]
-struct Light {
-    at: P,
-    /// When it was seen there; nothing while it is out of view.
-    seen: Option<f64>,
-    /// Where it is on average, and the area that has been in since then.
-    mean: P,
-    area: (P, P),
-    since: f64,
-}
-
-impl Light {
-    fn new(at: P, now: f64) -> Self {
-        Self {
-            at,
-            seen: Some(now),
-            mean: at,
-            area: (at, at),
-            since: now,
-        }
-    }
-
-    fn goes_to(&mut self, at: P, now: f64) {
-        self.stays(now);
-        self.at = at;
-        self.seen = Some(now);
-        // Nobody waits for the average when it goes far.
-        if len(sub(at, self.mean)) > 1.5 * FLICKER {
-            self.since = now;
-        }
-    }
-
-    /// Out of view. If it comes back where it was, it has not moved.
-    fn goes_out(&mut self, now: f64) {
-        self.stays(now);
-        self.seen = None;
-    }
-
-    /// Only changes are reported: until now it was where it was.
-    fn stays(&mut self, now: f64) {
-        let Some(seen) = self.seen else { return };
-        let k = 1.0 - (-(now - seen) / FLICKER_SECS).exp();
-        let mean = add(self.mean, scale(sub(self.at, self.mean), k));
-        let (from, to) = self.area;
-        self.mean = mean;
-        self.area = (
-            (from.0.min(mean.0), from.1.min(mean.1)),
-            (to.0.max(mean.0), to.1.max(mean.1)),
-        );
-        if len(sub(self.area.1, self.area.0)) > FLICKER {
-            self.area = (mean, mean);
-            self.since = seen;
-        }
-    }
-
-    /// It has been in the same place for a while.
-    fn rests(&self, now: f64) -> bool {
-        now - self.since >= LIES_AFTER
     }
 }
 
@@ -431,10 +360,7 @@ pub struct Tracker {
     /// ([`Self::give_way`]).
     lamp: bool,
     lost_at: f64,
-    /// The lights of the bar, also while they are out of view.
-    lights: [Option<Light>; 2],
-    /// They were at rest when the last one went out.
-    lies: bool,
+    lights: Lights,
     gravity: Gravity,
     /// What the accelerometer's roll is off by, learned from the bar.
     roll_error: f64,
@@ -485,8 +411,7 @@ impl Tracker {
             tracked: false,
             lamp: false,
             lost_at: f64::NEG_INFINITY,
-            lights: [None; 2],
-            lies: false,
+            lights: Lights::default(),
             gravity: Gravity::default(),
             roll_error: 0.0,
             gyro: Gyro::default(),
@@ -521,7 +446,7 @@ impl Tracker {
         if self.tracked {
             self.aim_at_screen();
         } else {
-            self.forget_lights();
+            self.lights.forget();
         }
     }
 
@@ -538,6 +463,10 @@ impl Tracker {
 
     /// The camera's report is complete.
     pub fn camera_frame(&mut self, now: f64) {
+        if self.lights.just_settled(now) {
+            // It has been lying there with the last one.
+            self.look(now);
+        }
         self.picture = self.camera;
         self.look(now);
     }
@@ -546,32 +475,41 @@ impl Tracker {
     /// changed: no report is the same picture again.
     fn look(&mut self, now: f64) {
         self.settling = false;
-        let dots = self.picture.seen();
+        let mut dots = self.picture.seen();
+        let mut lights = std::mem::take(&mut self.lights);
+        let pair = |a: P, b: P| Some(self.two_lights(&[a, b], None, now)?.width());
+        let look = lights.look(&dots, (self.width, self.roll), pair, now);
+        self.lights = lights;
+        match look {
+            Look::Moves => {}
+            Look::Follows(light) => {
+                dots = vec![light];
+                if let Some(bar) = &mut self.bar {
+                    // It was where it had been until now.
+                    bar.at = now;
+                }
+            }
+            Look::Lies { seen: 0, .. } => return self.lose_sight(now),
+            Look::Lies { seen, leaving } => {
+                // So does the hand.
+                self.tracked = true;
+                self.settling = leaving;
+                if let Some(bar) = &mut self.bar {
+                    bar.at = now;
+                    if seen == 2 {
+                        bar.both_at = now;
+                    }
+                }
+                return;
+            }
+        }
         let Some(bar) = self.find_bar(&dots, now) else {
-            for light in self.lights.iter_mut().flatten() {
-                light.goes_out(now);
-            }
-            if self.tracked {
-                self.tracked = false;
-                self.lost_at = now;
-                self.lies = self.at_rest(now);
-            }
-            return;
+            self.lights.go_to([None; 2], now);
+            return self.lose_sight(now);
         };
         let guessing = self.tracked && self.bar.is_some_and(|b| b.both() != bar.both());
         self.bar = Some(bar);
-        for (light, seen) in self.lights.iter_mut().zip(bar.lights) {
-            match (light, seen) {
-                (Some(light), Some(at)) => light.goes_to(at, now),
-                (Some(light), None) => light.goes_out(now),
-                (light, seen) => *light = seen.map(|at| Light::new(at, now)),
-            }
-        }
-        if self.at_rest(now) {
-            // So is the hand, also when they were out of view meanwhile.
-            self.tracked = true;
-            return;
-        }
+        self.lights.go_to(bar.lights, now);
         self.steer_roll(bar.roll, now);
         let c = level(bar.centre(), self.roll);
         let aim = (c.0 / CAM_W, c.1 / CAM_W);
@@ -642,27 +580,25 @@ impl Tracker {
         self.gyro_at = None;
     }
 
-    /// All the lights that were seen have been in their places for a while.
-    fn at_rest(&self, now: f64) -> bool {
-        self.lights.iter().flatten().all(|l| l.rests(now))
+    fn lose_sight(&mut self, now: f64) {
+        if self.tracked {
+            self.tracked = false;
+            self.lost_at = now;
+        }
     }
 
-    /// Something else says where the hand is: when the lights are back, that
-    /// has to be worked out, even if they have not moved.
-    fn forget_lights(&mut self) {
-        self.lights = [None; 2];
-        self.lies = false;
+    /// Somebody has the remote in hand, even if it hasn't moved: a button was
+    /// pressed.
+    pub fn wake(&mut self) {
+        self.lights.forget();
     }
 
     /// The camera was switched off or the remote is gone.
     pub fn camera_gone(&mut self, now: f64) {
         self.camera = Camera::default();
         self.aim = None;
-        self.forget_lights();
-        if self.tracked {
-            self.tracked = false;
-            self.lost_at = now;
-        }
+        self.lights.forget();
+        self.lose_sight(now);
     }
 
     /// Move the hand by a share of the screen (stick, D-pad). Does nothing
@@ -688,10 +624,34 @@ impl Tracker {
 
     /// The sensor bar among the dots.
     fn find_bar(&mut self, dots: &[P], now: f64) -> Option<Seen> {
-        let down = self.gravity.roll().map(|r| r + self.roll_error);
         let recent = self.bar.filter(|b| self.tracked || now - b.at < 3.0);
-        let expected = down.or(recent.map(|b| b.roll)).unwrap_or(0.0);
+        if let Some(seen) = self.two_lights(dots, recent, now) {
+            self.lamp = false;
+            self.width = seen.width();
+            if let Some(r) = self.gravity.roll() {
+                // Accelerometers are a few degrees off; the bar is level.
+                let error = turn(r, seen.roll);
+                if error.abs() < 0.4 {
+                    self.roll_error += turn(self.roll_error, error) * 0.02;
+                }
+            }
+            return Some(seen);
+        }
+        if self.lamp {
+            return None;
+        }
+        self.one_light(dots, recent, now)
+    }
 
+    /// How far the remote is rolled, as far as the accelerometer can tell.
+    fn down(&self) -> Option<f64> {
+        self.gravity.roll().map(|r| r + self.roll_error)
+    }
+
+    /// Both ends are in view.
+    fn two_lights(&self, dots: &[P], recent: Option<Seen>, now: f64) -> Option<Seen> {
+        let down = self.down();
+        let expected = down.or(recent.map(|b| b.roll)).unwrap_or(0.0);
         let mut best: Option<(f64, Seen)> = None;
         for (i, &a) in dots.iter().enumerate() {
             for &b in &dots[i + 1..] {
@@ -721,7 +681,7 @@ impl Tracker {
                 };
                 // Level, and as wide as a bar a few steps away looks (its
                 // own lights close by, or a lamp across the room, are not).
-                let mut cost = slant / 0.35 + 0.5 * (width / 130.0).ln().abs();
+                let mut cost = slant / 0.35 + 0.5 * (width / WIDTH).ln().abs();
                 if let Some(b) = recent {
                     cost += len(sub(seen.centre(), b.centre())) / 100.0
                         + (width / b.width().max(8.0)).ln().abs();
@@ -733,26 +693,12 @@ impl Tracker {
                 }
             }
         }
-        if let Some((_, seen)) = best {
-            self.lamp = false;
-            self.width = seen.width();
-            if let Some(r) = self.gravity.roll() {
-                // Accelerometers are a few degrees off; the bar is level.
-                let error = turn(r, seen.roll);
-                if error.abs() < 0.4 {
-                    self.roll_error += turn(self.roll_error, error) * 0.02;
-                }
-            }
-            return Some(seen);
-        }
-        if self.lamp {
-            return None;
-        }
-        self.one_light(dots, recent, expected, now)
+        best.map(|(_, seen)| seen)
     }
 
     /// Only one end is in view: the other is where it has to be.
-    fn one_light(&self, dots: &[P], recent: Option<Seen>, roll: f64, now: f64) -> Option<Seen> {
+    fn one_light(&self, dots: &[P], recent: Option<Seen>, now: f64) -> Option<Seen> {
+        let roll = self.down().or(recent.map(|b| b.roll)).unwrap_or(0.0);
         // From the first end to the second, as the remote is held now
         // (nothing when both were never seen: the dot is the best guess).
         let along = level((self.width, 0.0), -roll);
@@ -880,9 +826,8 @@ impl Tracker {
             let c = level(b.centre(), self.roll);
             let here = self.place((c.0 / CAM_W, c.1 / CAM_W));
             self.offset = add(self.offset, sub((0.5, 0.5), here));
-        } else {
-            self.forget_lights();
         }
+        self.lights.forget();
         self.target = (0.5, 0.5);
         self.tilt = None;
         self.land();
@@ -891,6 +836,7 @@ impl Tracker {
     /// Show the hand without a sensor bar, in the middle, for
     /// [`Self::nudge`] to move.
     pub fn appear(&mut self) {
+        self.lights.forget();
         if self.shown {
             return;
         }
@@ -898,7 +844,6 @@ impl Tracker {
         if !self.tracked {
             self.source = Source::Stick;
             self.target = (0.5, 0.5);
-            self.forget_lights();
             self.land();
         }
     }
@@ -985,7 +930,7 @@ impl Tracker {
         }
         self.source = source;
         self.target = inside(add(self.target, (dx, dy)));
-        self.forget_lights();
+        self.lights.forget();
     }
 
     // -------------------------------------------------------- output
@@ -1119,9 +1064,9 @@ impl Tracker {
         (self.camera.dots().count(), self.tracked)
     }
 
-    /// The remote lay still when it lost sight of the bar.
-    pub fn lies(&self) -> bool {
-        self.lies
+    /// The remote lies there: nobody has moved it for a while.
+    pub fn lies(&self, now: f64) -> bool {
+        self.lights.at_rest(now)
     }
 
     /// The bar is in view: both ends, or one that both were seen with. Any
@@ -1245,6 +1190,7 @@ fn stretch(y: f64, first: f64, last: f64, centred: bool) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::lights::LIES_AFTER;
     use super::super::sim::{Remote, Room};
     use super::*;
 
@@ -1550,8 +1496,11 @@ mod tests {
                         rig.r.aim_at(&rig.room, part(i), y);
                         other.r.aim_at(&other.room, part(i), y);
                         let (p, q) = (rig.report().unwrap(), other.report().unwrap());
+                        // (One light on its own may be covered in part. That
+                        // moves it along the bar, as this does.)
                         let behind = (q.x - p.x) * (to - x).signum();
-                        assert!(behind < 0.02, "{i}: {was:?} {p:?} {q:?}");
+                        let most = if covered.is_some() { 0.04 } else { 0.02 };
+                        assert!(behind < most, "{i}: {was:?} {p:?} {q:?}");
                     }
                     let (p, q) = (rig.hold(0.6).unwrap(), other.hold(0.6).unwrap());
                     assert!((p.x - q.x).hypot(p.y - q.y) < 0.01, "{p:?} {q:?}");
@@ -1578,43 +1527,6 @@ mod tests {
             assert!(off < 0.0003, "{off}");
             assert_eq!(rig.t.next_deadline(), None);
         }
-    }
-
-    #[test]
-    fn one_odd_picture_is_no_movement() {
-        let at = (100.0, 50.0);
-        let mut light = Light::new(at, 0.0);
-        for i in 2..10 {
-            // The next report puts it right; in between there is none.
-            let now = 2.0 * f64::from(i);
-            for (there, now) in [((104.0, 50.0), now), (at, now + DT)] {
-                light.goes_to(there, now);
-                assert!(light.rests(now), "{light:?}");
-            }
-        }
-        light.goes_to((105.0, 50.0), 30.0);
-        assert!(!light.rests(30.0));
-        // Where it stays it rests again.
-        for i in 1..=(LIES_AFTER / DT) as u32 + 50 {
-            light.goes_to((105.0, 50.0), 30.0 + f64::from(i) * DT);
-        }
-        assert!(light.rests(30.5 + LIES_AFTER), "{light:?}");
-        // One that is out of view doesn't move either, whatever was seen of
-        // it last; but it can be back somewhere else.
-        for i in 40..60 {
-            light.goes_to((103.0 + f64::from(i % 5), 50.0), f64::from(i));
-            light.goes_out(f64::from(i) + DT);
-            assert!(light.rests(f64::from(i) + 0.5), "{light:?}");
-        }
-        light.goes_to((112.0, 50.0), 60.0);
-        assert!(!light.rests(60.0));
-        // It lay there from the time it got there, although nothing was
-        // reported any more.
-        light.goes_to((130.0, 50.0), 70.0);
-        light.goes_out(80.0);
-        light.goes_to((130.0, 50.0), 81.0);
-        assert!(light.rests(81.0), "{light:?}");
-        assert!(!light.rests(72.0));
     }
 
     /// What moved the hand while the bar was out of view has no say when it
@@ -1686,8 +1598,7 @@ mod tests {
             rig.r.yaw = yaw + 0.0017 * (t * 1.9).sin() + 0.0004 * (t * 50.0).sin();
             rig.r.pitch = pitch + 0.0017 * (t * 1.3).cos() + 0.0004 * (t * 57.0).cos();
             let p = rig.report().unwrap();
-            let lies = rig.t.lights.iter().flatten().all(|l| l.rests(rig.now));
-            assert!(t < 1.0 || !lies, "{t}: {:?}", rig.t.lights);
+            assert!(t < 1.0 || !rig.t.lies(rig.now), "{t}: {:?}", rig.t.lights);
             quiet = if (p.x, p.y) == (last.x, last.y) {
                 quiet + 1
             } else {

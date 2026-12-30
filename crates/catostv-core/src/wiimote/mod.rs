@@ -14,6 +14,7 @@
 //! | [`profile`]  | Named sets of bindings, conflicts, the way Home |
 //! | [`config`]   | `wiimote.conf`: settings and profiles on disk |
 //! | [`pointer`]  | Infrared dots (or motion, or a stick) → the hand |
+//! | `lights`     | Whether somebody moves the remote, or it lies there |
 //! | [`engine`]   | What a press or movement does, given what is on screen |
 //! | [`seat`]     | Several remotes, one screen |
 //! | [`parts`]    | The remotes' devices in `/dev/input` and `/sys`, and their events |
@@ -31,6 +32,7 @@ pub mod button;
 pub mod config;
 pub mod device;
 pub mod engine;
+mod lights;
 pub mod pad;
 pub mod pairing;
 pub mod parts;

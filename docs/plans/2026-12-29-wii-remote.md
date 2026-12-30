@@ -1,5 +1,9 @@
 # Wii Remote and Streaming Catalog Implementation Plan
 
+*The plan as it was on the first day. Some things came out differently: calibration has
+four targets instead of two, for example. The
+[architecture note](../WII-REMOTE-ARCHITECTURE.md) says how it is built now.*
+
 **Goal:** A Wii Remote (Plus) navigates, points and clicks in CatosTV and its apps
 like it did on the Wii, with pairing, pointer settings, remapping, calibration and
 tests under Settings → Bluetooth → Wii Remote; and the Store lists streaming

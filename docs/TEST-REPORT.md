@@ -1,7 +1,7 @@
 # Test report
 
-What was tried on this edition, on what, and what wasn't. 2026-12-29, commit
-`c00ca57`. The base is CatosTV 1.0.3.21, commit `8d187c3`.
+What was tried on this edition, on what, and what wasn't. 2026-12-30, commit
+`63598ca`. The base is CatosTV 1.0.3.21, commit `8d187c3`.
 
 **No real Wii Remote, sensor bar, TV or streaming account was used.** The whole
 system ran, from building the ISO to clicking in Firefox with the hand, but on a
@@ -11,7 +11,7 @@ light, on a graphics card or on a streaming service is still open.
 
 | | Result |
 | --- | --- |
-| Automatic checks | 954 tests pass, no warnings |
+| Automatic checks | 1,037 tests pass, no warnings |
 | ISO, installation, upgrade, update, going back | Work on the virtual TV |
 | Wii Remote: connecting, pointing, buttons, settings | Work on the virtual TV |
 | Real remotes, adapters, sensor bars, graphics cards, 4K screens | **Not tested** |
@@ -54,7 +54,7 @@ same code as on a TV.
 | --- | --- | --- |
 | `cargo fmt --all -- --check` | clean | clean |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean | clean |
-| `cargo test --workspace` | 654 passed, 0 failed | 954 passed, 0 failed |
+| `cargo test --workspace` | 654 passed, 0 failed | 1,037 passed, 0 failed |
 | `cargo build --release --workspace --bins` on Arch Linux, Rust 1.101.0 | success | success |
 
 These are the results with Rust 1.101.0, the version GitHub's check of every push uses.
@@ -68,26 +68,30 @@ are marked as failed. Its clippy comes from Rust 1.101.0 and stops at two places
 the one of 1.100.1, which checked these commits before, accepts. `1234f4b` puts them
 right without changing what the program does.
 
-To see whether the tests notice a fault, 214 were put in on purpose, one at a time: in
-the pointer, the buttons and profiles, connecting, the settings pages, the installer, the
-list of services and the check of the edition. 212 were caught, 24 of them only after a
-test had been made stricter. One of these 24 showed a gap in the program itself, which is
-closed. The other two were in lines that made no difference, which are gone.
+To see whether the tests notice a fault, 505 were put in on purpose, one at a time: in
+the pointer, the buttons and profiles, connecting, the settings pages, the dark screen,
+the installer, the list of services and the check of the edition. 499 were caught, 79 of
+them only after a test had been made stricter. Two of these 79 showed a gap in the
+program itself, which is closed. The other six were in lines that made no difference,
+which are gone.
 
 Some faults only show when things happen in an order nobody thinks of, so chance had its
 turn as well:
 
 | What happened at random | Length | Found |
 | --- | --- | --- |
-| Two remotes: buttons, pointing, apps, profiles, the bar going off, switching remotes on and off | More than 60,000 evenings | Three faults, all fixed, and nothing since. One left an arrow pressed. |
+| Two remotes: buttons, pointing, apps, profiles, the bar going off, switching remotes on and off | 400,000 evenings with the service as it is now, 2 million before that | Three faults on the way there, all fixed. One left an arrow pressed. Nothing since. |
+| One remote: whatever can reach the service, in any order | 12 million steps with the service as it is now, 61 million before that | Nothing |
+| A remote on the table, or two. People walk past the bar and cover it in part, it goes off and on, lamps come and go. Then somebody takes a remote up. | 900,000 evenings with one remote, 540,000 with two | Fourteen evenings with one remote in which the hand came uncalled and left after six seconds. Each time a lamp was next to the bar, and one end of the bar at the very edge of the camera's picture. |
 | The settings pages of the Wii Remote: keys, clicks, the remote's buttons, remotes that come and go | 750,000 steps, and 58,500 more drawn in English and Chinese | Nothing |
 | All of CatosTV, with devices, apps and networks that come and go | 1.4 million steps, and 120,000 more drawn | No crash |
 | Damaged settings, status and release files | 150,000 files | No crash. What can be read is kept. |
 
-Short versions of the first two are part of the tests.
+Short versions of the first four are part of the tests.
 
-Two automated code reviews went through the whole difference, a third one through the
-last part of it. What they found is fixed and has a test, except for three rare cases:
+Two automated code reviews went through the whole difference, four more through what came
+after them. What changed after the last one was tested, but not reviewed again. What the
+reviews found is fixed and has a test, except for three rare cases:
 
 - Pressing 1 and 2 on a remote that is already paired, while the TV looks for a new one,
   makes the TV forget it. SYNC connects it again.
@@ -99,13 +103,16 @@ last part of it. What they found is fixed and has a test, except for three rare 
 ## 3. Installing and updating
 
 Everything here ran with the project's own scripts and CatosTV's own installer. The
-packages came from the Arch Linux archive of 2026-12-28. Releases were signed with a key
-made for the test, which is in no commit.
+packages came from the Arch Linux archive of 2026-12-28, for the last installation from
+that of 2026-12-29. Releases were signed with a key made for the test, which is in no
+commit.
 
 | What | Result |
 | --- | --- |
-| Build the ISO | 28 minutes on 4 cores, 1,989,648,384 bytes, SHA-256 `f61e5275a0c5310480e5afc84adadb16418533dbc411948497c7540c78114ee8`. Its files are those of commit `c00ca57`, among them the pairing helper, the device rule, the hand and its licence; its programs were built from that commit. Later commits only add a test and texts. |
-| Start from the ISO and install | The ISO starts and its installer goes through the steps up to the packages. The rest is being tested. Outside the virtual TV the installer has gone through all 12 steps in 198 s, onto a disk image. |
+| Build the ISO | 18 to 22 minutes on 4 cores, 1,989,693,440 bytes, SHA-256 `0ce3b02980ca24a08e93571781d09918f942168d5425f6c39573c8fdd62e8e28`. Its files are those of commit `63598ca`, among them the pairing helper, the device rule, the hand and its licence; its programs were built from that commit. Later commits don't touch the programs. |
+| Let GitHub build it | The workflow went through in 18 minutes with commit `5ca7186`. Its last step, the download, only runs when somebody starts it from the default branch, so nobody has tried that yet. |
+| Start from the ISO and install | All 12 steps went through in 23 minutes, on a network that blocks time servers. The TV then started from its own disk with no failed service, and a Wii Remote connected at the first try. This was the ISO of `8848d69`. Since then only what a click does on the volume and on the accent colours has changed, which was tried on that TV with the new interface. The ISO of `63598ca` was started as far as the installer's first page. Outside the virtual TV the 12 steps took 198 s, onto a disk image. |
+| Install while no package server can be reached | After three tries the installer says that the download failed and that the disk was partly written. *Try again* leads back to the choice of the disk. With the servers back, the second try went through. |
 | Turn the original into this edition | `deploy.sh --session` took 31 s. Colours, clock, screensaver, keyboard layout and all 613 packages stayed. The Wii Remote that had been paired with the original showed the hand at once. |
 | Update in Settings → Updates | 1.0.3.21 → 1.0.3.22 with 299 new packages (1,106.54 MiB), among them Linux 7.2.9 → 7.3.11 and BlueZ 5.87 → 5.88. The settings and pairing of the remote stayed. |
 | A second update, by pointing only | 1.0.3.22 → 1.0.3.23 took 36 s. An added website stayed, with its Firefox profile. |
@@ -117,7 +124,10 @@ made for the test, which is in no commit.
 
 ## 4. The Wii Remote on the virtual TV
 
-The tests ran while the work was going on, each with the build of that moment.
+The tests ran while the work was going on, each with the build of that moment. At the end
+the main path was gone through once more on the freshly installed TV: connecting,
+pointing, settings, calibrating, apps, profiles, weak batteries, a silent remote,
+restarting, disconnecting, forgetting and connecting again.
 
 ### Connecting
 
@@ -128,17 +138,22 @@ The tests ran while the work was going on, each with the build of that moment.
 | The newer kind, `RVL-CNT-01-TR` | Connects, points and clicks |
 | Another device answers first | It is left alone, and the remote is found |
 | 1 and 2 instead of SYNC, or closing the dialog while it is pairing | Nothing stays behind in the list of devices |
+| Through *Pair a new device*, the page for all devices | It hands over to the Wii Remote's own page |
 | *Find*, *Disconnect*, a press to come back, *Forget* | Work |
+| After a restart of the TV | One press connects the remote. The calibration and the buttons are as before. |
 | Two adapters, the remote only in reach of the second | Found, disconnected and forgotten there |
 
 ### Pointing
 
 | What | Result |
 | --- | --- |
-| Exactness after calibrating, at nine places | At most 0.3 % of the width and 2.2 % of the height off |
-| Exactness in simulated rooms | On average 1.6 % of the screen's height off, at worst 4.0 % from a usual seat and 5.8 % from up to 35° to the side |
+| Exactness after calibrating, at nine places | At most 0.7 % of the width and 1.8 % of the height off |
+| Exactness in simulated rooms | From a usual seat 1.0 % of the screen's height off on average and 5.2 % at worst, from up to 35° to the side 2.6 % and 6.2 %. Whoever aims about 2 cm beside the targets while calibrating gets 4.5 % on average. |
+| A remote that lies still | The hand came to rest after 3 to 6 s, although the lights went on flickering by a pixel. It then left CatosTV's pages, and the remote counts as not used. |
+| Somebody walks past the bar meanwhile | Fourteen ways of it, 0.1 to 4 m broad and 0.5 to 3 m/s fast, in front of one remote and of two, and one end of the bar covered for 20 s: nothing reached the film. The first movement of the remote brought the hand back. (With an earlier version the pointer jumped onto the film every time.) |
+| A lamp beside the bar, or in its place | Nothing moves while the remote lies there. Only a remote that hasn't seen the bar yet shows the hand once. |
 | 720p, 1080p and 4K | The same places, and the hand has the right size, in apps too |
-| Only by pointing | Settings with its sliders, Store, a service's page, adding a website, Files, installing an update |
+| Only by pointing | Settings with its sliders and colours, the volume in Quick settings, Store, a service's page, adding a website, Files, installing an update |
 | The bar goes off | The page says *No IR signal detected*. The buttons go on working. |
 | Processor time of the service, outside the emulator | About 1 % of one core while pointing, nothing measurable at rest |
 
@@ -147,31 +162,44 @@ The tests ran while the work was going on, each with the build of that moment.
 | What | Result |
 | --- | --- |
 | Another job for a button | The picture lights the button that is pressed, a warning names what it did before, and it does the new job in the app |
-| Profiles | Choosing, *Next button profile* in CatosTV and in an app, one app with a profile of its own |
+| Profiles | Choosing, *Next button profile* in CatosTV and in an app, one app with a profile of its own. After the remote was away, the usual one is back. |
 | *Hands off* | The app gets nothing from CatosTV. Holding Home leads back. |
 | *Game controller*, held sideways | Moonlight sees an Xbox 360 controller, and up is up |
-| Nunchuk and Classic Controller | Buttons and sticks arrive |
+| Nunchuk and Classic Controller | Buttons and sticks arrive. The page knows within 0.6 s that a Nunchuk was plugged in or pulled out. |
+| *Scroll up* and *Scroll down* on a button | One press is one step of the wheel in Firefox |
+| *Hand pointer on / off* on a button | The hand goes and comes back |
+| A website that ignores clicks made before its menu opened, as those made with Vue 2 do | The hand can use its menus. It couldn't at first, because its clicks carried a time of their own. |
 | Files, CatTube, Firefox, mpv | Pointing, clicking, D-pad, Back and Home |
-| *Mouse* without a bar | The D-pad moves the pointer, A clicks, B switches it off. When the bar comes back, so does the hand. |
+| A film from Files | Home leads to CatosTV and pauses it, *Return to video* goes on. Quick settings and the volume show on top of it. (In the original, Home does nothing there.) |
+| *Sleep*, chosen with the hand | The screensaver stays until the remote has been put down for ten seconds and moves again, or a button is pressed. It also stays when the remote switches itself off. |
+| *Mouse* and the volume | The note about the pointer comes when the pointer is switched on, and not again after every change of the volume |
+| *Mouse* without a bar, or with a lamp in its place | The D-pad moves the pointer, A clicks, B switches it off, and a note says how to get it back. When the bar comes back, so does the hand. |
+| An app opened with an ordinary mouse after the Wii Remote has been switched off | The mouse's pointer stays where it clicked |
 
 ### When something goes wrong
 
 | What | Result |
 | --- | --- |
-| The remote falls silent while an arrow is held | The arrow is let go of after 1.6 s (20 s before this was fixed) |
+| The remote falls silent while an arrow is held or its stick scrolls | It is let go of after 1.0 to 1.6 s, each of thirteen times (up to 20 s before this was fixed) |
 | An arrow held for 15.7 s on a remote that is all right | It stays held |
-| The service is killed while an arrow is held | Let go of after 0.14 s. The service starts again by itself, and the remote works on. |
+| The service is killed while an arrow is held | Let go of after 0.1 to 0.3 s. The service starts again by itself, and the remote works on. |
 | The desktop session is killed | It starts again, and the hand appears over apps as before |
 | Out of reach, or the adapter is restarted | Everything held is let go of, the page says so, a press connects again |
-| Weak batteries | The page shows how much is left |
-| The screen is off because nobody used the TV | One press brings the picture back |
+| Weak batteries | The page shows how much is left, and a note says when they are almost empty |
+| The remote is switched off while an app shows the hand | No pointer stays behind, nor in an app that is opened later with the keyboard. A film goes on without its buttons on the picture. |
+| The screen is off because nobody used the TV | It stays off. Every button, pointing, a remote that connects, a controller, the mouse and any key bring the picture back. The press opens nothing, not even if it is held until the picture is there. Nor does a second one right after it. (In the original a controller can't wake it.) |
+| OK, A or a click in the two seconds in which the picture is black and the screen still on | The same |
+| The same while a film plays on behind Home, from Files or cast from a phone | The same. (In the original neither the mouse nor a key can wake it then.) |
+| Quick settings or the volume, pressed while the screen is off | They show over Home. (In the original Quick settings came up over an empty screen, with a button to close an "App".) |
+| A film that a phone sends while the screen is off (DLNA) | The TV comes on, and the film fills it. (In the original it played on unseen behind Home.) |
+| A film or a song that ends behind Home while the screen is off | The screen stays off. The next one from the phone lights it, as in the original. |
 | `catostv-diag wiimote` | Names adapter, driver, service and remote, without an address |
 
 ### Next to the others
 
 | What | Result |
 | --- | --- |
-| Two Wii Remotes | A light and a hand of its own for each. The one whose button was pressed last points. |
+| Two Wii Remotes | A light and a hand of its own for each. The hand comes to the one that is taken up, and nobody has to press anything for it. A slow drift takes it from nobody. While one points, the volume buttons of the other leave it there, and A brings it over. The D-pad works on both. |
 | Keyboard, mouse, Xbox 360 controller, ordinary Bluetooth remote | As before |
 | The TV's own remote (HDMI-CEC) | As before |
 | Phone remote | PIN, keys, text and touchpad as before; a wrong PIN is refused |
@@ -192,6 +220,7 @@ None of this was tried on a real device. The middle column says what stood in fo
 | Cold start | Works | With a real adapter |
 | Connecting again | After out of reach, a restarted adapter, a restarted service | In a real room |
 | Low battery | The page's display, with an emulated level | What real batteries report |
+| Holding still | Lights that flicker by a pixel, or come and go: 1,512 rhythms in simulated rooms | How much they flicker for a real camera. No source says. |
 | Infrared covered | The message; the buttons go on working | Real light |
 | Several remotes | Two | Three and four, and all on one real adapter |
 | Mouse, keyboard, controller, Bluetooth remote, HDMI-CEC, phone | All of them, emulated | Real ones |
@@ -276,7 +305,8 @@ a sensor bar that has power. Keep a keyboard at hand: every step works with it t
 8. **Nunchuk or Classic Controller**: plug it in and out while connected.
 9. **An app**: a website or Files with *Mouse* on, a film, a game with the profile
    *Game controller*, an Android app.
-10. **Let it rest** for 15 minutes; it should switch itself off. Press a button.
+10. **Let it rest** on the table, once pointing at the bar. The hand should leave after
+    about ten seconds, and the remote switch itself off after 15 minutes. Press a button.
 11. **Sleep** and wake the TV, then restart it. One button press should be enough
     each time.
 12. **The others**: keyboard, controller, phone remote, the TV's own remote, a second

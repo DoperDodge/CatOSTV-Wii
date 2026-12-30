@@ -831,10 +831,12 @@ impl Engine {
             }
             Action::Pointer => {
                 if self.screen.front == Front::Shell {
-                    self.hand_off = !self.hand_off;
+                    // Off, if it is there: nobody would notice otherwise.
+                    self.hand_off = self.pose.is_some();
                     if self.hand_off {
                         self.hide(out);
                     } else {
+                        self.waiting = None;
                         self.tracker.wake();
                         self.show(now, out);
                     }
@@ -3529,6 +3531,39 @@ mod tests {
         rig.e.configure(&c, rig.now);
         rig.point(0.5, 0.5);
         assert!(rig.e.hand().is_some());
+    }
+
+    #[test]
+    fn the_button_for_the_hand_brings_it_whoever_walked_past() {
+        let mut c = Config::default();
+        c.get_mut("standard").unwrap().bindings.push(Binding {
+            trigger: Trigger::hold(&[Button::One]),
+            action: Action::Pointer,
+        });
+        for passes in [false, true] {
+            let mut rig = Rig::new(c.clone(), in_shell());
+            rig.point(0.5, 0.5);
+            for on in [false, true, false, true] {
+                rig.down(Button::One);
+                rig.run(1.0);
+                rig.up(Button::One);
+                assert_eq!(rig.e.hand().is_some(), on, "{passes}");
+                if on {
+                    // It leaves by itself, and with the remote on the table
+                    // the next press brings it back.
+                    rig.run(10.0);
+                    assert!(rig.e.hand().is_none());
+                    rig.room.off = passes;
+                    rig.run(1.0);
+                    rig.room.off = false;
+                    rig.run(1.0);
+                    rig.down(Button::One);
+                    rig.run(1.0);
+                    rig.up(Button::One);
+                    assert!(rig.e.hand().is_some(), "{passes}");
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------- safety

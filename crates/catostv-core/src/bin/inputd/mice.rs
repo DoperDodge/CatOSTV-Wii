@@ -1,11 +1,13 @@
 //! Mice and touchpads next to a Wii Remote. The system's pointer is out of
-//! sight while a hand moves it; whoever takes a mouse wants the arrow back.
+//! sight while a hand moves it; whoever takes a mouse wants the arrow back, and
+//! so does whoever moves it with the arrows of another remote (mouse mode).
 //!
 //! They are only listened to, never held: the compositor gets everything they
 //! say. And only until one of them has the pointer: from then on it is the
 //! hand that has to take it back. Where a mouse goes and what it presses is
 //! not kept.
 
+use catostv_core::cursor;
 use catostv_core::evdev::{self, EV_KEY, EVENT_SIZE, RawEvent};
 use catostv_core::uinput::{BTN_LEFT, REL_X, REL_Y};
 use std::fs::{File, OpenOptions};
@@ -37,6 +39,9 @@ const O_NONBLOCK: i32 = 0o4000;
 struct Mouse {
     path: PathBuf,
     file: File,
+    /// That of mouse mode: an arrow key moves it, a little at a time and
+    /// always on purpose.
+    steps: bool,
 }
 
 pub struct Mice {
@@ -86,13 +91,13 @@ impl Mice {
 
     /// Look which are there.
     pub fn find(&mut self, dev_dir: &Path, sys_class_input: &Path) {
-        let found: Vec<PathBuf> = evdev::scan_devices(dev_dir, sys_class_input)
+        let found: Vec<(PathBuf, bool)> = evdev::scan_devices(dev_dir, sys_class_input)
             .into_iter()
             .filter(|d| is_mouse(&sys_class_input.join(&d.id).join("device")))
-            .map(|d| d.path)
+            .map(|d| (d.path, d.name == cursor::MOUSE_NAME))
             .collect();
-        self.there.retain(|m| found.contains(&m.path));
-        for path in found {
+        (self.there).retain(|m| found.iter().any(|(path, _)| *path == m.path));
+        for (path, steps) in found {
             if self.there.iter().any(|m| m.path == path) {
                 continue;
             }
@@ -102,7 +107,7 @@ impl Mice {
                 .custom_flags(O_NONBLOCK)
                 .open(&path);
             if let Ok(file) = opened {
-                self.there.push(Mouse { path, file });
+                self.there.push(Mouse { path, file, steps });
             }
         }
     }
@@ -133,6 +138,7 @@ impl Mice {
                     Ok(n) if n > 0 => {
                         let all = evdev::parse_events(&buf[..n]);
                         let all = all.iter().map(counts);
+                        let all = all.map(|n| if m.steps && n > 0 { USED } else { n });
                         sum = all.fold(sum, i32::saturating_add);
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => return true,
@@ -186,6 +192,7 @@ mod tests {
         m.there.push(Mouse {
             path: "/dev/input/event9".into(),
             file: File::from(std::os::fd::OwnedFd::from(ours)),
+            steps: false,
         });
         (m, theirs)
     }
@@ -246,6 +253,19 @@ mod tests {
     }
 
     #[test]
+    fn one_step_of_mouse_mode_is_enough() {
+        let (mut m, mut to) = mice();
+        m.there[0].steps = true;
+        m.hand(1.0);
+        m.read(2.0);
+        assert!(!m.have());
+        // An arrow of an ordinary remote, pressed once.
+        say(&mut to, &[(EV_REL, REL_X, 3), (0, 0, 0)]);
+        m.read(3.0);
+        assert!(m.have());
+    }
+
+    #[test]
     fn the_hand_waits_until_the_mouse_is_left_alone() {
         let (mut m, mut to) = mice();
         m.hand(1.0);
@@ -301,8 +321,12 @@ mod tests {
             std::fs::write(caps.join("key"), format!("{key}\n")).unwrap();
             std::fs::write(dev.join(format!("event{n}")), "").unwrap();
         }
+        // The one of mouse mode, which nobody can knock against.
+        std::fs::write(sys.join("event1/device/name"), cursor::MOUSE_NAME).unwrap();
         let mut m = Mice::new();
         m.find(&dev, &sys);
+        let steps: Vec<bool> = m.there.iter().map(|m| m.steps).collect();
+        assert_eq!(steps, [true, false]);
         let names = |m: &Mice| -> Vec<String> {
             let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
             m.there.iter().map(|m| name(&m.path)).collect()

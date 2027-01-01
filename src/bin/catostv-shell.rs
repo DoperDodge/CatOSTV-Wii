@@ -251,6 +251,24 @@ impl Watch {
         self.dark == Dark::No && self.last_frame.is_none_or(|t| t.elapsed() > HIDDEN_AFTER)
     }
 
+    /// It is, or is on its way there.
+    fn is_hidden(&self) -> bool {
+        self.is_behind() || self.blank.is_some_and(|t| t.elapsed() > BEHIND_APP_AFTER)
+    }
+
+    /// The window is about to go behind an app. (Over one it was on its way
+    /// already: then it does not count as in front again for a moment.)
+    fn goes_blank(&mut self, now: Instant) {
+        self.blank.get_or_insert(now);
+        self.blank_drawn = None;
+    }
+
+    /// The on-screen keyboard was asked for, and the app can be typed in now.
+    /// `keys`: CatosTV's own window still has them.
+    fn opens_keyboard(&mut self, front: uinput::Front, keys: bool) -> bool {
+        front != uinput::Front::Shell && !keys && std::mem::take(&mut self.keyboard)
+    }
+
     /// Somebody presses something, and the display comes on.
     fn stirs(&mut self) {
         if self.dark == Dark::Yes {
@@ -403,7 +421,7 @@ fn spawn_app_watcher(
                     w.foreground.clone(),
                     w.android_front,
                     w.appliance,
-                    w.is_behind() || w.blank.is_some_and(|t| t.elapsed() > BEHIND_APP_AFTER),
+                    w.is_hidden(),
                     w.foreground_window.clone(),
                     w.mouse,
                 )
@@ -555,10 +573,10 @@ fn spawn_app_watcher(
             }
             // An app or a cast has taken the screen while the display was off,
             // and the UI loop doesn't run to notice it.
-            if all
+            let ours = all
                 .as_ref()
-                .is_some_and(|list| !list.iter().any(|t| t.activated && t.app_id == SHELL_APP_ID))
-            {
+                .map(|list| list.iter().any(|t| t.activated && t.app_id == SHELL_APP_ID));
+            if ours == Some(false) {
                 lock(&watch).dark = Dark::No;
             }
             // What the remotes are talking to (catostv_core::uinput): Android
@@ -597,10 +615,7 @@ fn spawn_app_watcher(
                 let _ = hands::tell(&hands::News::Keyboard(Some(false)));
                 writes_in = Some(here);
             }
-            if appliance
-                && now_front != uinput::Front::Shell
-                && std::mem::take(&mut lock(&watch).keyboard)
-            {
+            if appliance && lock(&watch).opens_keyboard(now_front, ours == Some(true)) {
                 let _ = hands::tell(&hands::News::Keyboard(Some(true)));
             }
             if appliance && now_front == uinput::Front::App {
@@ -1483,10 +1498,7 @@ impl ShellApp {
                 };
                 let (appliance, hidden) = {
                     let w = lock(&watch);
-                    (
-                        w.appliance,
-                        w.is_behind() || w.blank.is_some_and(|t| t.elapsed() > BEHIND_APP_AFTER),
-                    )
+                    (w.appliance, w.is_hidden())
                 };
                 let _ = tx.send(Msg::MappedApp(id));
                 ctx.request_repaint();
@@ -1501,11 +1513,7 @@ impl ShellApp {
                     if w.key_mapper_open {
                         return;
                     }
-                    (
-                        w.key_map.get(&code).cloned(),
-                        w.appliance,
-                        w.is_behind() || w.blank.is_some_and(|t| t.elapsed() > BEHIND_APP_AFTER),
-                    )
+                    (w.key_map.get(&code).cloned(), w.appliance, w.is_hidden())
                 };
                 match action {
                     None => return,
@@ -6361,11 +6369,7 @@ fn wait_for_android_top(pkg: &str, budget: Duration, stable: Duration) -> bool {
 /// fade from dark into Home rather than an old page flashing up.
 fn wait_for_blank(watch: &Arc<Mutex<Watch>>, ui: &egui::Context) {
     let since = Instant::now();
-    {
-        let mut w = lock(watch);
-        w.blank = Some(since);
-        w.blank_drawn = None;
-    }
+    lock(watch).goes_blank(since);
     ui.request_repaint();
     while since.elapsed() < Duration::from_millis(400) {
         if lock(watch).blank_drawn.is_some_and(|t| t > since) {
@@ -6424,6 +6428,37 @@ mod tests {
         w.last_frame = Instant::now().checked_sub(2 * HIDDEN_AFTER);
         w.stirs();
         assert!(w.is_behind() && !w.is_back() && w.is_behind());
+    }
+
+    /// Quick settings go blank over an app, and once more before the app comes.
+    #[test]
+    fn what_is_in_front_does_not_flicker() {
+        let now = Instant::now();
+        let mut w = Watch {
+            last_frame: Some(now),
+            ..Watch::default()
+        };
+        w.goes_blank(now);
+        assert!(!w.is_hidden(), "the app comes in a moment");
+        w.blank = now.checked_sub(2 * BEHIND_APP_AFTER);
+        assert!(w.is_hidden());
+        w.goes_blank(now);
+        assert!(w.is_hidden());
+    }
+
+    #[test]
+    fn the_keyboard_waits_for_the_app() {
+        use uinput::Front;
+        let mut w = Watch {
+            keyboard: true,
+            ..Watch::default()
+        };
+        assert!(!w.opens_keyboard(Front::Shell, true));
+        assert!(!w.opens_keyboard(Front::App, true), "not in front yet");
+        assert!(w.opens_keyboard(Front::App, false));
+        assert!(!w.opens_keyboard(Front::App, false), "only once");
+        w.keyboard = true;
+        assert!(w.opens_keyboard(Front::Android, false));
     }
 
     /// The shell as it runs, without a screen: frame after frame, with what is

@@ -97,6 +97,7 @@ pub mod overlay;
 pub mod power;
 pub mod toplevel;
 pub mod touch;
+pub mod typing;
 pub mod uinput;
 pub mod updates;
 pub mod upnext;

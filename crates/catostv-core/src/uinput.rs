@@ -488,7 +488,8 @@ impl VirtualKeyboard {
     }
 }
 
-fn ascii_key(c: u8) -> Option<(u16, bool)> {
+/// The key a US keyboard has this character on, and whether Shift is held.
+pub(crate) fn ascii_key(c: u8) -> Option<(u16, bool)> {
     [
         (2, "1234567890-=", "!@#$%^&*()_+"),
         (16, "qwertyuiop[]", "QWERTYUIOP{}"),

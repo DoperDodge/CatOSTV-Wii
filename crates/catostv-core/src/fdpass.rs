@@ -1,9 +1,10 @@
 //! Bytes with file descriptors over a Unix socket (`SCM_RIGHTS`): the way
-//! Wayland hands over pictures and key maps. For
+//! Wayland hands over pictures and key maps, and the memory they are in. For
 //! [`crate::wayland`] and the relay `catostv-wlfilter`.
 //!
 //! x86_64 Linux, glibc layout.
 
+use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -178,6 +179,26 @@ pub fn send(s: &UnixStream, data: &[u8], fds: &[impl AsFd]) -> io::Result<()> {
         first = false;
     }
     Ok(())
+}
+
+/// Memory to share, without a file system: it is gone with the last one who
+/// has it.
+pub fn memory(len: u64) -> io::Result<File> {
+    const MFD_CLOEXEC: u32 = 1;
+    unsafe extern "C" {
+        fn memfd_create(name: *const std::ffi::c_char, flags: u32) -> i32;
+    }
+    // SAFETY: a name that ends with NUL; the result is a new descriptor of
+    // our own or an error.
+    let file = unsafe {
+        let fd = memfd_create(c"catostv".as_ptr(), MFD_CLOEXEC);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        File::from_raw_fd(fd)
+    };
+    file.set_len(len)?;
+    Ok(file)
 }
 
 #[cfg(test)]

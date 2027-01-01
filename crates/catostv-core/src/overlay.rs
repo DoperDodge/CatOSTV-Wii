@@ -10,11 +10,12 @@
 //! display to itself.
 
 use crate::error::{Error, Result};
+use crate::fdpass::memory;
 use crate::outputs::{Layout, Outputs};
 use crate::wayland::{Arg, Conn, Message, REGISTRY, connect, rd_global, rd_u32};
 use std::collections::HashMap;
 use std::fs::File;
-use std::os::fd::{AsFd, BorrowedFd, FromRawFd};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
@@ -148,25 +149,6 @@ pub struct Overlay {
     surfaces: HashMap<u32, Surface>,
     /// `wl_callback` → board.
     beats: HashMap<u32, u32>,
-}
-
-/// Memory without a file system: it is gone with the last one who has it.
-fn memory(len: u64) -> std::io::Result<File> {
-    const MFD_CLOEXEC: u32 = 1;
-    unsafe extern "C" {
-        fn memfd_create(name: *const std::ffi::c_char, flags: u32) -> i32;
-    }
-    // SAFETY: a name that ends with NUL; the result is a new descriptor of
-    // our own or an error.
-    let file = unsafe {
-        let fd = memfd_create(c"catostv-overlay".as_ptr(), MFD_CLOEXEC);
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        File::from_raw_fd(fd)
-    };
-    file.set_len(len)?;
-    Ok(file)
 }
 
 impl Overlay {
@@ -565,18 +547,12 @@ impl Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fdpass;
     use crate::wayland::DISPLAY;
     use crate::wayland::fake::{Fake, pair};
-    use std::collections::VecDeque;
-    use std::os::fd::OwnedFd;
 
-    /// A compositor with one 4K display, and what it was asked: object,
-    /// request, arguments as numbers.
+    /// A compositor with one 4K display.
     struct Tv {
         fake: Fake,
-        buf: Vec<u8>,
-        fds: VecDeque<OwnedFd>,
         output: u32,
         ids: HashMap<&'static str, u32>,
     }
@@ -612,41 +588,15 @@ mod tests {
             let mode = [Arg::U(1), Arg::I(3840), Arg::I(2160), Arg::I(60000)];
             fake.send(output, 1, &mode);
             fake.sync();
-            Tv {
-                fake,
-                buf: Vec::new(),
-                fds: VecDeque::new(),
-                output,
-                ids,
-            }
+            Tv { fake, output, ids }
         });
         let o = Overlay::on(client).unwrap();
         (o, t.join().unwrap())
     }
 
     impl Tv {
-        /// Every request that has arrived.
         fn asked(&mut self) -> Vec<(u32, u16, Vec<i32>)> {
-            self.fake.s.set_nonblocking(true).unwrap();
-            let mut chunk = [0u8; 65536];
-            while let Ok((n, fds)) = fdpass::recv(&self.fake.s, &mut chunk) {
-                self.buf.extend_from_slice(&chunk[..n]);
-                self.fds.extend(fds);
-            }
-            self.fake.s.set_nonblocking(false).unwrap();
-            let mut all = Vec::new();
-            while self.buf.len() >= 8 {
-                let word = rd_u32(&self.buf, 4).unwrap();
-                let size = (word >> 16) as usize;
-                let args = self.buf[8..size].as_chunks::<4>().0;
-                all.push((
-                    rd_u32(&self.buf, 0).unwrap(),
-                    (word & 0xffff) as u16,
-                    args.iter().map(|&c| i32::from_le_bytes(c)).collect(),
-                ));
-                self.buf.drain(..size);
-            }
-            all
+            self.fake.asked()
         }
 
         fn id(&self, name: &str) -> u32 {
@@ -723,7 +673,7 @@ mod tests {
         o.beat(b).unwrap();
         o.show(b).unwrap();
         let asked = tv.asked();
-        let file = File::from(tv.fds.pop_front().expect("the memory"));
+        let file = File::from(tv.fake.fds.pop_front().expect("the memory"));
         let first = asked
             .iter()
             .filter(|a| a.1 == 0 && a.2.len() == 6)
@@ -754,7 +704,7 @@ mod tests {
         for (i, want) in [(1, 1), (2, 2), (0, 0)] {
             o.draw(s, &dot(&[[9; 4]; 2])).unwrap();
             let asked = tv.asked();
-            assert!(tv.fds.is_empty(), "no new memory");
+            assert!(tv.fake.fds.is_empty(), "no new memory");
             assert!(
                 asked.contains(&(s.0, 1, vec![first[want][0], 0, 0])),
                 "{i}: {asked:?}"
@@ -779,7 +729,7 @@ mod tests {
         };
         o.draw(s, &big).unwrap();
         let asked = tv.asked();
-        assert_eq!(tv.fds.len(), 1);
+        assert_eq!(tv.fake.fds.len(), 1);
         assert!(asked.contains(&(s.0, 9, vec![0, 0, 2, 2])), "all is new");
         for f in &first {
             assert!(asked.contains(&(f[0] as u32, 0, vec![])));

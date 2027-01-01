@@ -154,7 +154,6 @@ impl Conn {
     }
 
     /// What a message that hands something over came with.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the on-screen keyboard"))]
     pub(crate) fn take_fd(&mut self) -> Option<OwnedFd> {
         self.fds.pop_front()
     }
@@ -367,6 +366,8 @@ pub(crate) mod fake {
     pub(crate) struct Fake {
         pub(crate) s: UnixStream,
         buf: Vec<u8>,
+        /// What came along with the requests ([`Self::asked`]).
+        pub(crate) fds: VecDeque<OwnedFd>,
         /// Of what the client took last.
         pub(crate) version: u32,
     }
@@ -378,6 +379,7 @@ pub(crate) mod fake {
             Fake {
                 s: b,
                 buf: Vec::new(),
+                fds: VecDeque::new(),
                 version: 0,
             },
         )
@@ -403,8 +405,38 @@ pub(crate) mod fake {
             }
         }
 
+        /// Every request that has arrived: object, request, arguments as
+        /// numbers.
+        pub(crate) fn asked(&mut self) -> Vec<(u32, u16, Vec<i32>)> {
+            self.s.set_nonblocking(true).unwrap();
+            let mut chunk = [0u8; 65536];
+            while let Ok((n @ 1.., fds)) = fdpass::recv(&self.s, &mut chunk) {
+                self.buf.extend_from_slice(&chunk[..n]);
+                self.fds.extend(fds);
+            }
+            self.s.set_nonblocking(false).unwrap();
+            let mut all = Vec::new();
+            while self.buf.len() >= 8 {
+                let word = rd_u32(&self.buf, 4).unwrap();
+                let size = (word >> 16) as usize;
+                let args = self.buf[8..size].as_chunks::<4>().0;
+                all.push((
+                    rd_u32(&self.buf, 0).unwrap(),
+                    (word & 0xffff) as u16,
+                    args.iter().map(|&c| i32::from_le_bytes(c)).collect(),
+                ));
+                self.buf.drain(..size);
+            }
+            all
+        }
+
         pub(crate) fn send(&mut self, obj: u32, op: u16, args: &[Arg]) {
             self.s.write_all(&encode(obj, op, args)).unwrap();
+        }
+
+        /// … which hands over `fd`.
+        pub(crate) fn send_fd(&mut self, obj: u32, op: u16, args: &[Arg], fd: BorrowedFd<'_>) {
+            fdpass::send(&self.s, &encode(obj, op, args), &[fd]).unwrap();
         }
 
         pub(crate) fn send_array(&mut self, obj: u32, op: u16, vals: &[u32]) {

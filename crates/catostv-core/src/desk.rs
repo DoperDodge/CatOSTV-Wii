@@ -302,7 +302,7 @@ impl Desk {
                 let app = now.starting.unwrap_or_default().to_string();
                 self.seen.push((app, w.app_id.clone()));
             }
-            let from = match old {
+            let mut from = match old {
                 Some(o) => o.from.clone(),
                 // Those that were there already: who knows.
                 None => now.front.filter(|_| self.looked).map(str::to_string),
@@ -315,6 +315,14 @@ impl Desk {
                     Some(from) if asks(w) => from.clone(),
                     _ => stranger(w),
                 });
+            // Where its first window was opened from counts for the next one
+            // (a game goes full screen with another window, say).
+            if old.is_none() && is_stranger(&app) {
+                let mut known = before.iter().chain(&self.front);
+                if let Some(first) = known.find(|o| o.app == app) {
+                    from = first.from.clone();
+                }
+            }
             self.open.push(Open {
                 window: w.clone(),
                 from: from.filter(|f| *f != app),
@@ -322,6 +330,7 @@ impl Desk {
             });
         }
         self.looked = true;
+        self.pass_on(&before);
         let gone = |p: &Place| matches!(p, Place::Window(id) if self.get(*id).is_none());
         let gone: Vec<Place> = self.used.iter().filter(|p| gone(p)).cloned().collect();
         self.used.retain(|p| !gone.contains(p));
@@ -368,6 +377,23 @@ impl Desk {
             }
         }
         events
+    }
+
+    /// What a program has opened is its opener's once it is gone itself: Steam
+    /// starts a game's own launcher, and that one the game.
+    fn pass_on(&mut self, before: &[Open]) {
+        let was: Vec<Open> = before.iter().chain(&self.front).cloned().collect();
+        let here: Vec<String> = self.open.iter().map(|o| o.app.clone()).collect();
+        for o in self.open.iter_mut().chain(&mut self.front) {
+            for _ in 0..8 {
+                let gone = |f: &&String| is_stranger(f) && !here.contains(f);
+                let opener = o.from.as_ref().filter(gone);
+                let Some(up) = opener.and_then(|f| was.iter().find(|o| o.app == *f)) else {
+                    break;
+                };
+                o.from = up.from.clone();
+            }
+        }
     }
 
     /// Nobody knows what this window is called, and the app that was just
@@ -693,6 +719,47 @@ mod tests {
         tv.look(&[in_front(game()), launcher(), other.clone()]);
         let events = tv.look(&[in_front(other), launcher()]);
         assert_eq!(events, [Event::Next(1)]);
+    }
+
+    #[test]
+    fn a_game_that_opens_its_window_anew_keeps_its_launcher() {
+        // For full screen, say: first the one and then the other, or both
+        // for a moment.
+        let again = || window(3, "Minecraft* 1.21.4");
+        let other = || window(4, "org.mozilla.firefox");
+        let both = [in_front(again()), game(), launcher(), other()];
+        let none = [launcher(), other()];
+        for between in [&both[..], &none] {
+            let mut tv = Tv::new(&[in_front(launcher()), other()], "modrinth");
+            tv.look(&[in_front(game()), launcher(), other()]);
+            tv.look(between);
+            tv.look(&[in_front(again()), launcher(), other()]);
+            assert_eq!(tv.desk.home_app("window:minecraft"), "modrinth");
+            let events = tv.look(&[in_front(other()), launcher()]);
+            assert_eq!(events, [Event::Next(1)]);
+        }
+    }
+
+    #[test]
+    fn a_game_with_a_launcher_of_its_own_leads_back_to_steam() {
+        let steam = || window(1, "steam");
+        let starter = || window(2, "red-alert-launcher");
+        let game = || window(3, "Red Alert 2");
+        let other = || window(4, "org.mozilla.firefox");
+        let all = [in_front(game()), starter(), steam(), other()];
+        let playing = [in_front(game()), steam(), other()];
+        // The launcher goes once the game is there, in the same moment, or
+        // with it.
+        for looks in [&[&all[..], &playing][..], &[&playing], &[&all]] {
+            let mut tv = Tv::new(&[in_front(steam()), other()], "steam");
+            tv.look(&[in_front(starter()), steam(), other()]);
+            for look in looks {
+                tv.look(look);
+            }
+            assert_eq!(tv.desk.home_app("window:red-alert"), "steam");
+            let events = tv.look(&[in_front(other()), steam()]);
+            assert_eq!(events, [Event::Next(1)]);
+        }
     }
 
     #[test]

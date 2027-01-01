@@ -15,13 +15,13 @@
 //! again.)
 
 use crate::error::{Error, Result};
-use crate::wayland::{Arg, Conn, DISPLAY, REGISTRY, connect, encode, now, rd_str, rd_u32};
+use crate::outputs::{Layout, Outputs};
+use crate::wayland::{Arg, Conn, Message, REGISTRY, connect, encode, now, rd_global, rd_u32};
 use std::os::fd::BorrowedFd;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 const MANAGER: &str = "zwlr_virtual_pointer_manager_v1";
-const OUTPUTS: &str = "zxdg_output_manager_v1";
 
 /// One notch of a wheel, as libinput reports it.
 const NOTCH: f64 = 15.0;
@@ -30,68 +30,8 @@ const NOTCH: f64 = 15.0;
 /// page stays about where the hand has it.
 const PAGE_STEP: f64 = 5.0;
 
-/// A display, where it is in the layout (logical pixels).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Output {
-    /// `HDMI-A-1`
-    pub name: String,
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
-}
-
-/// The displays as the compositor lays them out.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Layout {
-    pub outputs: Vec<Output>,
-}
-
 /// Steps the layout is divided in for the protocol's absolute motion.
 const EXTENT: u32 = 1 << 24;
-
-impl Layout {
-    /// The display to point at: the named one, else the first.
-    pub fn choose(&self, name: &str) -> Option<&Output> {
-        self.outputs
-            .iter()
-            .find(|o| !name.is_empty() && o.name == name)
-            .or(self.outputs.first())
-    }
-
-    /// Width divided by height of that display.
-    pub fn aspect(&self, name: &str) -> Option<f64> {
-        self.choose(name)
-            .map(|o| f64::from(o.w) / f64::from(o.h.max(1)))
-    }
-
-    /// A place on the display (0..=1) in the whole layout, in steps of
-    /// [`EXTENT`]. The far edges are the last pixel, not the next display.
-    fn place(&self, name: &str, x: f64, y: f64) -> Option<(u32, u32)> {
-        let on = self.choose(name)?;
-        let left = self.outputs.iter().map(|o| o.x).min()?;
-        let top = self.outputs.iter().map(|o| o.y).min()?;
-        let right = self.outputs.iter().map(|o| o.x + o.w).max()?;
-        let bottom = self.outputs.iter().map(|o| o.y + o.h).max()?;
-        let step = |at: f64, from: i32, size: i32, low: i32, high: i32| {
-            let px = f64::from(from - low) + at.clamp(0.0, 1.0) * f64::from((size - 1).max(0));
-            (px / f64::from((high - low).max(1)) * f64::from(EXTENT)).round() as u32
-        };
-        Some((
-            step(x, on.x, on.w, left, right),
-            step(y, on.y, on.h, top, bottom),
-        ))
-    }
-}
-
-/// A `wl_output` and what is known about it.
-struct Known {
-    /// Its number in the registry.
-    global: u32,
-    /// Its `zxdg_output_v1`.
-    xdg: u32,
-    output: Output,
-}
 
 pub struct VirtualPointer {
     conn: Conn,
@@ -102,32 +42,7 @@ pub struct VirtualPointer {
     down: Vec<u16>,
     /// The connection broke.
     gone: bool,
-    outputs_manager: Option<u32>,
-    known: Vec<Known>,
-    layout: Layout,
-}
-
-/// The globals of interest: (number, version).
-#[derive(Default)]
-struct Globals {
-    manager: Option<(u32, u32)>,
-    outputs_manager: Option<(u32, u32)>,
-    outputs: Vec<(u32, u32)>,
-}
-
-impl Globals {
-    fn add(&mut self, args: &[u8]) {
-        let mut at = 4;
-        let global = rd_u32(args, 0).unwrap_or(0);
-        let interface = rd_str(args, &mut at).unwrap_or_default();
-        let version = rd_u32(args, at).unwrap_or(1);
-        match interface.as_str() {
-            MANAGER => self.manager = Some((global, version)),
-            OUTPUTS => self.outputs_manager = Some((global, version)),
-            "wl_output" => self.outputs.push((global, version)),
-            _ => {}
-        }
-    }
+    outputs: Outputs,
 }
 
 impl VirtualPointer {
@@ -138,108 +53,48 @@ impl VirtualPointer {
 
     pub fn on(s: UnixStream) -> Result<Self> {
         let mut conn = Conn::new(s);
-        conn.send(DISPLAY, 1, &[Arg::U(REGISTRY)])?;
-        let mut globals = Globals::default();
-        conn.roundtrip(|obj, op, args| {
-            if (obj, op) == (REGISTRY, 0) {
-                globals.add(args);
-            }
-        })?;
-        let Some((manager, _)) = globals.manager else {
+        let globals = conn.globals()?;
+        let Some((manager, ..)) = globals.iter().find(|g| g.1 == MANAGER) else {
             return Err(Error::msg(format!(
                 "the compositor does not let programs move the pointer ({MANAGER})"
             )));
         };
-        let manager = conn.bind(manager, MANAGER, 1)?;
-        let outputs_manager = match globals.outputs_manager {
-            Some((g, version)) => Some(conn.bind(g, OUTPUTS, version.min(3))?),
-            None => None,
-        };
+        let manager = conn.bind(*manager, MANAGER, 1)?;
+        let mut outputs = Outputs::default();
+        for (global, interface, version) in &globals {
+            outputs.global(&mut conn, (*global, interface, *version))?;
+        }
+        outputs.settle(&mut conn)?;
+        let mut events = Vec::new();
+        conn.roundtrip(|obj, op, args| events.push((obj, op, args.to_vec())))?;
         let mut p = Self {
             conn,
             manager,
             pointer: None,
             down: Vec::new(),
             gone: false,
-            outputs_manager,
-            known: Vec::new(),
-            layout: Layout::default(),
+            outputs,
         };
-        p.add_outputs(&globals.outputs)?;
-        let mut events = Vec::new();
-        p.conn.roundtrip(|obj, op, args| {
-            events.push((obj, op, args.to_vec()));
-        })?;
-        for (obj, op, args) in events {
-            p.event(obj, op, &args, &mut Globals::default());
-        }
-        p.lay_out();
+        p.take_note(events)?;
         // Buttons go through here: a compositor that hangs must not hold
         // up the rest of the remote.
         p.conn.set_timeout(Duration::from_millis(200));
         Ok(p)
     }
 
-    fn add_outputs(&mut self, outputs: &[(u32, u32)]) -> Result<()> {
-        let Some(manager) = self.outputs_manager else {
-            return Ok(());
-        };
-        for &(global, version) in outputs {
-            let output = self.conn.bind(global, "wl_output", version.min(2))?;
-            let xdg = self.conn.new_id();
-            // get_xdg_output(id, output)
-            self.conn.send(manager, 1, &[Arg::U(xdg), Arg::U(output)])?;
-            self.known.push(Known {
-                global,
-                xdg,
-                output: Output::default(),
-            });
-        }
-        Ok(())
-    }
-
-    fn event(&mut self, obj: u32, op: u16, args: &[u8], new: &mut Globals) {
-        if obj == REGISTRY {
-            match op {
-                0 => new.add(args),
-                1 => {
-                    let gone = rd_u32(args, 0);
-                    self.known.retain(|k| Some(k.global) != gone);
+    fn take_note(&mut self, events: Vec<Message>) -> Result<()> {
+        for (obj, op, args) in events {
+            match (obj, op) {
+                (REGISTRY, 0) => {
+                    let (global, interface, version) = rd_global(&args);
+                    self.outputs
+                        .global(&mut self.conn, (global, &interface, version))?;
                 }
-                _ => {}
+                (REGISTRY, 1) => self.outputs.gone(rd_u32(&args, 0).unwrap_or(0)),
+                _ => self.outputs.event(obj, op, &args),
             }
-            return;
         }
-        let Some(k) = self.known.iter_mut().find(|k| k.xdg == obj) else {
-            return;
-        };
-        let int = |at| rd_u32(args, at).unwrap_or(0) as i32;
-        match op {
-            0 => (k.output.x, k.output.y) = (int(0), int(4)),
-            1 => (k.output.w, k.output.h) = (int(0), int(4)),
-            3 => k.output.name = rd_str(args, &mut 0).unwrap_or_default(),
-            _ => {}
-        }
-    }
-
-    fn lay_out(&mut self) {
-        self.layout.outputs = self
-            .known
-            .iter()
-            .map(|k| k.output.clone())
-            .filter(|o| o.w > 0 && o.h > 0)
-            .collect();
-        if self.layout.outputs.is_empty() {
-            // Between two displays, or a compositor that does not say: the
-            // whole layout is the display.
-            self.layout.outputs.push(Output {
-                name: String::new(),
-                x: 0,
-                y: 0,
-                w: 1920,
-                h: 1080,
-            });
-        }
+        self.outputs.settle(&mut self.conn)
     }
 
     /// Readable when [`Self::follow`] has something to do.
@@ -248,7 +103,7 @@ impl VirtualPointer {
     }
 
     pub fn layout(&self) -> &Layout {
-        &self.layout
+        self.outputs.layout()
     }
 
     /// Take note of displays that came, went or changed. Call this now and
@@ -258,13 +113,7 @@ impl VirtualPointer {
         if events.is_empty() {
             return Ok(());
         }
-        let mut new = Globals::default();
-        for (obj, op, args) in events {
-            self.event(obj, op, &args, &mut new);
-        }
-        self.add_outputs(&new.outputs)?;
-        self.lay_out();
-        Ok(())
+        self.take_note(events)
     }
 
     /// Requests of the pointer and the frame that ends them, in one write.
@@ -290,16 +139,17 @@ impl VirtualPointer {
 
     /// Move to a place (0..=1) on the display with this name (or the first).
     pub fn move_to(&mut self, display: &str, x: f64, y: f64) -> Result<()> {
-        let Some((x, y)) = self.layout.place(display, x, y) else {
+        let Some((x, y)) = self.layout().place(display, x, y) else {
             return Ok(());
         };
+        let step = |share: f64| (share * f64::from(EXTENT)).round() as u32;
         let t = now();
         self.requests(&[(
             1,
             &[
                 Arg::U(t),
-                Arg::U(x),
-                Arg::U(y),
+                Arg::U(step(x)),
+                Arg::U(step(y)),
                 Arg::U(EXTENT),
                 Arg::U(EXTENT),
             ],
@@ -348,7 +198,7 @@ impl VirtualPointer {
     /// Take the page along with the hand by shares of the display, like two
     /// fingers on a touchpad.
     pub fn drag(&mut self, display: &str, dx: f64, dy: f64) -> Result<()> {
-        let Some(o) = self.layout.choose(display) else {
+        let Some(o) = self.layout().choose(display) else {
             return Ok(());
         };
         let (x, y) = (
@@ -401,7 +251,9 @@ fn fixed(v: f64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::outputs::Output;
     use crate::uinput::{BTN_LEFT, BTN_RIGHT};
+    use crate::wayland::DISPLAY;
     use crate::wayland::fake::{Fake, pair};
     use std::time::Instant;
 
@@ -412,6 +264,7 @@ mod tests {
             y,
             w,
             h,
+            pixels: 0,
         }
     }
 
@@ -424,7 +277,7 @@ mod tests {
             let (_, _, sync) = self.read();
             for (n, name, version) in [
                 (9, MANAGER, 2),
-                (10, OUTPUTS, 3),
+                (10, "zxdg_output_manager_v1", 3),
                 (11, "wl_output", 4),
                 (12, "wl_output", 4),
                 (13, "wl_seat", 9),
@@ -433,7 +286,7 @@ mod tests {
             }
             self.send(rd_u32(&sync, 0).unwrap(), 0, &[Arg::U(1)]);
             let manager = self.bound(9, MANAGER);
-            let outputs = self.bound(10, OUTPUTS);
+            let outputs = self.bound(10, "zxdg_output_manager_v1");
             let xdg = [11, 12].map(|n| self.xdg_output(outputs, n)).to_vec();
             self.describe(xdg[0], &output("HDMI-A-1", 0, 0, 1920, 1080));
             self.describe(xdg[1], &output("DP-1", 1920, 0, 1280, 1024));

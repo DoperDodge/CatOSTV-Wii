@@ -17,10 +17,11 @@
 //! file descriptors (dmabuf planes, shm pools, keymaps) travel with the
 //! bytes they came with.
 
+use catostv_core::fdpass;
 use catostv_core::wlfilter::{ANDROID_DISPLAY, Filter};
 use std::io;
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -30,186 +31,6 @@ const USAGE: &str = "usage: catostv-wlfilter [--socket PATH] [--upstream PATH]";
 
 fn log(msg: &str) {
     eprintln!("catostv-wlfilter: {msg}");
-}
-
-// ---- sendmsg / recvmsg with SCM_RIGHTS (x86_64 Linux, glibc layout) -----
-
-mod ffi {
-    use std::ffi::c_void;
-
-    #[repr(C)]
-    pub struct iovec {
-        pub iov_base: *mut c_void,
-        pub iov_len: usize,
-    }
-
-    #[repr(C)]
-    pub struct msghdr {
-        pub msg_name: *mut c_void,
-        pub msg_namelen: u32,
-        pub msg_iov: *mut iovec,
-        pub msg_iovlen: usize,
-        pub msg_control: *mut c_void,
-        pub msg_controllen: usize,
-        pub msg_flags: i32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct cmsghdr {
-        pub cmsg_len: usize,
-        pub cmsg_level: i32,
-        pub cmsg_type: i32,
-    }
-
-    unsafe extern "C" {
-        pub fn sendmsg(fd: i32, msg: *const msghdr, flags: i32) -> isize;
-        pub fn recvmsg(fd: i32, msg: *mut msghdr, flags: i32) -> isize;
-        pub fn close(fd: i32) -> i32;
-    }
-}
-
-const SOL_SOCKET: i32 = 1;
-const SCM_RIGHTS: i32 = 1;
-const MSG_CTRUNC: i32 = 0x08;
-const MSG_NOSIGNAL: i32 = 0x4000;
-const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
-const CMSG_HDR: usize = std::mem::size_of::<ffi::cmsghdr>();
-/// Linux's SCM_MAX_FD; libwayland sends at most 28 per flush.
-const MAX_FDS: usize = 253;
-
-const fn cmsg_align(n: usize) -> usize {
-    (n + 7) & !7
-}
-
-/// One `recvmsg`: bytes read into `buf` and the file descriptors that came
-/// with them (close-on-exec). `Ok((0, _))` is end of stream.
-fn recv_with_fds(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, Vec<RawFd>)> {
-    let mut iov = ffi::iovec {
-        iov_base: buf.as_mut_ptr().cast(),
-        iov_len: buf.len(),
-    };
-    // u64 storage keeps the control buffer 8-byte aligned.
-    let mut control = [0u64; cmsg_align(CMSG_HDR + MAX_FDS * 4) / 8];
-    let mut msg = ffi::msghdr {
-        msg_name: std::ptr::null_mut(),
-        msg_namelen: 0,
-        msg_iov: &mut iov,
-        msg_iovlen: 1,
-        msg_control: control.as_mut_ptr().cast(),
-        msg_controllen: std::mem::size_of_val(&control),
-        msg_flags: 0,
-    };
-    let n = loop {
-        // SAFETY: `msg` points at a valid header whose iov and control
-        // buffers live for the call; the kernel writes within their lengths.
-        let r = unsafe { ffi::recvmsg(fd, &mut msg, MSG_CMSG_CLOEXEC) };
-        if r < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e);
-        }
-        break r as usize;
-    };
-    if msg.msg_flags & MSG_CTRUNC != 0 {
-        return Err(io::Error::other(
-            "control data truncated: file descriptors lost",
-        ));
-    }
-    let mut fds = Vec::new();
-    let base = control.as_ptr().cast::<u8>();
-    let used = msg.msg_controllen.min(std::mem::size_of_val(&control));
-    let mut off = 0;
-    while off + CMSG_HDR <= used {
-        // SAFETY: `off + CMSG_HDR <= used <= size of control`; unaligned
-        // reads need no alignment.
-        let hdr = unsafe { std::ptr::read_unaligned(base.add(off).cast::<ffi::cmsghdr>()) };
-        if hdr.cmsg_len < CMSG_HDR || off + hdr.cmsg_len > used {
-            break;
-        }
-        if hdr.cmsg_level == SOL_SOCKET && hdr.cmsg_type == SCM_RIGHTS {
-            let count = (hdr.cmsg_len - CMSG_HDR) / 4;
-            for i in 0..count {
-                // SAFETY: within `cmsg_len`, which is within `used`.
-                let v = unsafe {
-                    std::ptr::read_unaligned(base.add(off + CMSG_HDR + 4 * i).cast::<i32>())
-                };
-                fds.push(v);
-            }
-        }
-        off += cmsg_align(hdr.cmsg_len);
-    }
-    Ok((n, fds))
-}
-
-/// Write all of `data`; `fds` ride along with the first bytes (the kernel
-/// attaches them there, which is where libwayland expects them). `data`
-/// must not be empty when `fds` is not.
-fn send_all(fd: RawFd, data: &[u8], fds: &[RawFd]) -> io::Result<()> {
-    debug_assert!(!data.is_empty() || fds.is_empty());
-    if fds.len() > MAX_FDS {
-        return Err(io::Error::other("too many file descriptors in one message"));
-    }
-    let mut control = [0u64; cmsg_align(CMSG_HDR + MAX_FDS * 4) / 8];
-    let mut sent = 0;
-    let mut first = true;
-    while sent < data.len() {
-        let mut iov = ffi::iovec {
-            iov_base: data[sent..].as_ptr().cast_mut().cast(),
-            iov_len: data.len() - sent,
-        };
-        let mut msg = ffi::msghdr {
-            msg_name: std::ptr::null_mut(),
-            msg_namelen: 0,
-            msg_iov: &mut iov,
-            msg_iovlen: 1,
-            msg_control: std::ptr::null_mut(),
-            msg_controllen: 0,
-            msg_flags: 0,
-        };
-        if first && !fds.is_empty() {
-            let hdr = ffi::cmsghdr {
-                cmsg_len: CMSG_HDR + 4 * fds.len(),
-                cmsg_level: SOL_SOCKET,
-                cmsg_type: SCM_RIGHTS,
-            };
-            let base = control.as_mut_ptr().cast::<u8>();
-            // SAFETY: the control buffer holds CMSG_HDR + 4 * MAX_FDS bytes
-            // and `fds.len() <= MAX_FDS`.
-            unsafe {
-                std::ptr::write_unaligned(base.cast::<ffi::cmsghdr>(), hdr);
-                for (i, f) in fds.iter().enumerate() {
-                    std::ptr::write_unaligned(base.add(CMSG_HDR + 4 * i).cast::<i32>(), *f);
-                }
-            }
-            msg.msg_control = control.as_mut_ptr().cast();
-            msg.msg_controllen = cmsg_align(CMSG_HDR + 4 * fds.len());
-        }
-        // SAFETY: as in recv_with_fds; the kernel only reads the buffers.
-        let r = unsafe { ffi::sendmsg(fd, &msg, MSG_NOSIGNAL) };
-        if r < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e);
-        }
-        sent += r as usize;
-        first = false;
-    }
-    Ok(())
-}
-
-fn close_all(fds: &mut Vec<RawFd>) {
-    for fd in fds.drain(..) {
-        // SAFETY: fds received by recvmsg belong to this process until
-        // closed here; each is closed exactly once.
-        unsafe {
-            ffi::close(fd);
-        }
-    }
 }
 
 // ---- relaying ------------------------------------------------------------
@@ -226,18 +47,11 @@ fn pump(from: &UnixStream, to: &UnixStream, filter: &Mutex<Filter>, dir: Dir) ->
     let mut buf = vec![0u8; 64 * 1024];
     // Descriptors whose bytes have not gone out yet (a message held back
     // until it is complete, or only dropped messages so far).
-    let mut pending: Vec<RawFd> = Vec::new();
+    let mut pending: Vec<OwnedFd> = Vec::new();
     loop {
-        let (n, mut fds) = match recv_with_fds(from.as_raw_fd(), &mut buf) {
-            Ok(v) => v,
-            Err(e) => {
-                close_all(&mut pending);
-                return Err(e);
-            }
-        };
+        let (n, mut fds) = fdpass::recv(from, &mut buf)?;
         pending.append(&mut fds);
         if n == 0 {
-            close_all(&mut pending);
             return Ok(());
         }
         let out = {
@@ -255,9 +69,8 @@ fn pump(from: &UnixStream, to: &UnixStream, filter: &Mutex<Filter>, dir: Dir) ->
         if out.is_empty() {
             continue;
         }
-        let r = send_all(to.as_raw_fd(), &out, &pending);
-        close_all(&mut pending);
-        r?;
+        fdpass::send(to, &out, &pending)?;
+        pending.clear();
     }
 }
 
@@ -385,7 +198,6 @@ fn main() {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::os::fd::FromRawFd;
     use std::time::Duration;
 
     fn msg(obj: u32, op: u16, body: &[u8]) -> Vec<u8> {
@@ -463,33 +275,18 @@ mod tests {
 
         // A message carrying a file descriptor (like wl_keyboard.keymap):
         // the fd must arrive with the bytes and be usable.
-        let (pipe_r, mut pipe_w) = {
-            let mut fds = [0i32; 2];
-            unsafe extern "C" {
-                fn pipe(fds: *mut i32) -> i32;
-            }
-            // SAFETY: `fds` has room for two descriptors.
-            assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
-            // SAFETY: fresh descriptors owned here.
-            unsafe {
-                (
-                    std::fs::File::from_raw_fd(fds[0]),
-                    std::fs::File::from_raw_fd(fds[1]),
-                )
-            }
-        };
+        let (pipe_r, mut pipe_w) = io::pipe().unwrap();
         let keymap = msg(4, 0, &[1, 0, 0, 0, 7, 0, 0, 0]);
-        send_all(server.as_raw_fd(), &keymap, &[pipe_r.as_raw_fd()]).unwrap();
+        fdpass::send(&server, &keymap, &[&pipe_r]).unwrap();
         let mut buf = vec![0u8; 256];
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let (n, fds) = recv_with_fds(client.as_raw_fd(), &mut buf).unwrap();
+        let (n, mut fds) = fdpass::recv(&client, &mut buf).unwrap();
         assert_eq!(&buf[..n], &keymap[..]);
         assert_eq!(fds.len(), 1, "the keymap fd must come through");
         pipe_w.write_all(b"ok").unwrap();
-        // SAFETY: the received descriptor is ours to own.
-        let mut got = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let mut got = std::fs::File::from(fds.remove(0));
         let mut two = [0u8; 2];
         got.read_exact(&mut two).unwrap();
         assert_eq!(&two, b"ok");
@@ -504,27 +301,5 @@ mod tests {
         let _ = client.read_to_end(&mut rest);
         assert!(rest.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn send_and_receive_without_fds() {
-        let (a, b) = UnixStream::pair().unwrap();
-        send_all(a.as_raw_fd(), b"hello", &[]).unwrap();
-        let mut buf = [0u8; 16];
-        let (n, fds) = recv_with_fds(b.as_raw_fd(), &mut buf).unwrap();
-        assert_eq!(&buf[..n], b"hello");
-        assert!(fds.is_empty());
-        drop(a);
-        let (n, fds) = recv_with_fds(b.as_raw_fd(), &mut buf).unwrap();
-        assert_eq!((n, fds.len()), (0, 0));
-    }
-
-    #[test]
-    fn cmsg_sizes() {
-        assert_eq!(CMSG_HDR, 16);
-        assert_eq!(cmsg_align(16 + 4), 24);
-        assert_eq!(cmsg_align(16 + 8), 24);
-        assert_eq!(std::mem::size_of::<ffi::msghdr>(), 56);
-        assert_eq!(std::mem::size_of::<ffi::iovec>(), 16);
     }
 }

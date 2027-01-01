@@ -1,7 +1,7 @@
 //! A tiny std-only Wayland client: it speaks the wire protocol over the
 //! compositor's socket, as much of it as [`crate::toplevel`] (windows),
-//! [`crate::wlpointer`] (the Wii Remote's pointer) and [`crate::idle`] (is
-//! somebody there) need.
+//! [`crate::wlpointer`] (the Wii Remote's pointer), [`crate::overlay`] (what
+//! lies over the apps) and [`crate::idle`] (is somebody there) need.
 //!
 //! Wire format (wayland.freedesktop.org, "Wire Format"): each message is
 //! `object id: u32`, `size << 16 | opcode: u32`, then arguments; `int`,
@@ -10,8 +10,10 @@
 //! then the bytes padded to 4. Little-endian on all CatosTV targets.
 
 use crate::error::{Error, Result};
-use std::io::{ErrorKind, Read, Write};
-use std::os::fd::{AsFd, BorrowedFd};
+use crate::fdpass;
+use std::collections::VecDeque;
+use std::io::{ErrorKind, Write};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -33,7 +35,12 @@ pub(crate) type Message = (u32, u16, Vec<u8>);
 pub(crate) struct Conn {
     s: UnixStream,
     buf: Vec<u8>,
+    /// What came along with the messages (key maps), in their order.
+    fds: VecDeque<OwnedFd>,
     next_id: u32,
+    /// Objects that are gone: their numbers are used again, otherwise the
+    /// compositor's list of them grows with every frame.
+    free: Vec<u32>,
 }
 
 pub(crate) fn rd_u32(b: &[u8], at: usize) -> Option<u32> {
@@ -51,6 +58,17 @@ pub(crate) fn rd_str(b: &[u8], at: &mut usize) -> Option<String> {
     let s = b.get(*at..*at + len - 1)?;
     *at += len.div_ceil(4) * 4;
     Some(String::from_utf8_lossy(s).into_owned())
+}
+
+/// `wl_registry.global`: number, interface, version.
+pub(crate) fn rd_global(args: &[u8]) -> (u32, String, u32) {
+    let mut at = 4;
+    let interface = rd_str(args, &mut at).unwrap_or_default();
+    (
+        rd_u32(args, 0).unwrap_or(0),
+        interface,
+        rd_u32(args, at).unwrap_or(1),
+    )
 }
 
 /// An array of u32 at `*at`; advances `*at`.
@@ -108,7 +126,9 @@ impl Conn {
         Self {
             s,
             buf: Vec::new(),
+            fds: VecDeque::new(),
             next_id: REGISTRY + 1,
+            free: Vec::new(),
         }
     }
 
@@ -120,6 +140,23 @@ impl Conn {
     /// cannot be used any more (a message may have been cut off).
     pub(crate) fn write(&mut self, messages: &[u8]) -> Result<()> {
         self.s.write_all(messages).map_err(|e| failed(&e))
+    }
+
+    /// A message that hands over `fd`.
+    pub(crate) fn send_fd(
+        &mut self,
+        obj: u32,
+        op: u16,
+        args: &[Arg],
+        fd: BorrowedFd<'_>,
+    ) -> Result<()> {
+        fdpass::send(&self.s, &encode(obj, op, args), &[fd]).map_err(|e| failed(&e))
+    }
+
+    /// What a message that hands something over came with.
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the on-screen keyboard"))]
+    pub(crate) fn take_fd(&mut self) -> Option<OwnedFd> {
+        self.fds.pop_front()
     }
 
     pub(crate) fn as_fd(&self) -> BorrowedFd<'_> {
@@ -135,6 +172,19 @@ impl Conn {
     /// The next message comes when it comes.
     pub(crate) fn wait_for_ever(&mut self) {
         let _ = self.s.set_read_timeout(None);
+    }
+
+    /// Ask for the registry (the first thing to do): everything the
+    /// compositor offers, as [`rd_global`] gives it.
+    pub(crate) fn globals(&mut self) -> Result<Vec<(u32, String, u32)>> {
+        self.send(DISPLAY, 1, &[Arg::U(REGISTRY)])?;
+        let mut all = Vec::new();
+        self.roundtrip(|obj, op, args| {
+            if (obj, op) == (REGISTRY, 0) {
+                all.push(rd_global(args));
+            }
+        })?;
+        Ok(all)
     }
 
     /// Take one of the registry's globals; its object.
@@ -154,6 +204,9 @@ impl Conn {
     }
 
     pub(crate) fn new_id(&mut self) -> u32 {
+        if let Some(id) = self.free.pop() {
+            return id;
+        }
         let id = self.next_id;
         self.next_id += 1;
         id
@@ -161,27 +214,40 @@ impl Conn {
 
     /// The next message that is here already.
     fn take(&mut self) -> Result<Option<Message>> {
-        if self.buf.len() < 8 {
-            return Ok(None);
+        loop {
+            if self.buf.len() < 8 {
+                return Ok(None);
+            }
+            let obj = rd_u32(&self.buf, 0).unwrap_or(0);
+            let word = rd_u32(&self.buf, 4).unwrap_or(0);
+            let size = (word >> 16) as usize;
+            if size < 8 {
+                return Err(Error::msg("bad message from the compositor"));
+            }
+            if self.buf.len() < size {
+                return Ok(None);
+            }
+            let args = self.buf[8..size].to_vec();
+            self.buf.drain(..size);
+            let op = (word & 0xffff) as u16;
+            match (obj, op) {
+                (DISPLAY, 0) => {
+                    let msg = rd_str(&args, &mut 8).unwrap_or_default();
+                    return Err(Error::msg(format!("compositor error: {msg}")));
+                }
+                (DISPLAY, 1) => self.free.extend(rd_u32(&args, 0)),
+                _ => return Ok(Some((obj, op, args))),
+            }
         }
-        let obj = rd_u32(&self.buf, 0).unwrap_or(0);
-        let word = rd_u32(&self.buf, 4).unwrap_or(0);
-        let size = (word >> 16) as usize;
-        if size < 8 {
-            return Err(Error::msg("bad message from the compositor"));
-        }
-        if self.buf.len() < size {
-            return Ok(None);
-        }
-        let args = self.buf[8..size].to_vec();
-        self.buf.drain(..size);
-        let op = (word & 0xffff) as u16;
-        if obj == DISPLAY && op == 0 {
-            let mut at = 8;
-            let msg = rd_str(&args, &mut at).unwrap_or_default();
-            return Err(Error::msg(format!("compositor error: {msg}")));
-        }
-        Ok(Some((obj, op, args)))
+    }
+
+    /// Read what is there, or wait for it.
+    fn fill(&mut self) -> std::io::Result<usize> {
+        let mut chunk = [0u8; 4096];
+        let (n, fds) = fdpass::recv(&self.s, &mut chunk)?;
+        self.buf.extend_from_slice(&chunk[..n]);
+        self.fds.extend(fds);
+        Ok(n)
     }
 
     /// Next message, waiting for it.
@@ -190,25 +256,20 @@ impl Conn {
             if let Some(m) = self.take()? {
                 return Ok(m);
             }
-            let mut chunk = [0u8; 4096];
-            let n = self.s.read(&mut chunk).map_err(|e| failed(&e))?;
-            if n == 0 {
+            if self.fill().map_err(|e| failed(&e))? == 0 {
                 return Err(closed());
             }
-            self.buf.extend_from_slice(&chunk[..n]);
         }
     }
 
     /// Every message that has arrived, without waiting for more.
     pub(crate) fn pending(&mut self) -> Result<Vec<Message>> {
         self.s.set_nonblocking(true).map_err(|e| failed(&e))?;
-        let mut chunk = [0u8; 4096];
         let end = loop {
-            match self.s.read(&mut chunk) {
+            match self.fill() {
                 Ok(0) => break Err(closed()),
-                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break Ok(()),
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => break Err(failed(&e)),
             }
         };
@@ -301,6 +362,7 @@ fn listener(s: &UnixStream) -> Option<i32> {
 #[cfg(test)]
 pub(crate) mod fake {
     use super::*;
+    use std::io::Read;
 
     pub(crate) struct Fake {
         pub(crate) s: UnixStream,
@@ -403,6 +465,32 @@ mod tests {
         assert_eq!(c.read_msg().unwrap().0, 5);
         drop(fake);
         assert!(c.pending().is_err(), "the compositor is gone");
+    }
+
+    #[test]
+    fn numbers_of_things_that_are_gone_are_used_again() {
+        let (a, mut fake) = fake::pair();
+        let mut c = Conn::new(a);
+        let (one, two, three) = (c.new_id(), c.new_id(), c.new_id());
+        assert_eq!((one, two, three), (3, 4, 5));
+        fake.send(DISPLAY, 1, &[Arg::U(two)]);
+        fake.send(7, 0, &[]);
+        assert_eq!(c.pending().unwrap().len(), 1, "not the program's business");
+        assert_eq!((c.new_id(), c.new_id()), (two, 6));
+    }
+
+    #[test]
+    fn a_message_brings_something_along() {
+        let (a, fake) = fake::pair();
+        let mut c = Conn::new(a);
+        let null = std::fs::File::open("/dev/null").unwrap();
+        fdpass::send(&fake.s, &encode(9, 0, &[Arg::U(1)]), &[&null]).unwrap();
+        assert!(c.take_fd().is_none());
+        assert_eq!(c.read_msg().unwrap().0, 9);
+        assert!(c.take_fd().is_some() && c.take_fd().is_none());
+        c.send_fd(4, 0, &[Arg::I(64)], null.as_fd()).unwrap();
+        let (n, fds) = fdpass::recv(&fake.s, &mut [0; 64]).unwrap();
+        assert_eq!((n, fds.len()), (12, 1));
     }
 
     #[test]

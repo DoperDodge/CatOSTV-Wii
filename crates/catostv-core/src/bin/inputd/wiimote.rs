@@ -17,7 +17,6 @@
 
 use super::log;
 use super::tv::{self, Sink, Tv};
-use catostv_core::android;
 use catostv_core::evdev::{self, EVENT_SIZE};
 use catostv_core::ipc::ShellCommand;
 use catostv_core::uinput::Front;
@@ -27,6 +26,7 @@ use catostv_core::wiimote::engine::{Capture, Out, Screen};
 use catostv_core::wiimote::parts::{self, Found, Reader, State};
 use catostv_core::wiimote::seat::{Id, MAX, Outs, Seat};
 use catostv_core::wiimote::status::{self, CameraState, Control, LIGHTS_RUN, LIGHTS_STEP, Status};
+use catostv_core::{android, wait};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -74,43 +74,9 @@ const HOVER_MS: u16 = 40;
 
 const O_NONBLOCK: i32 = 0o4000;
 const O_CLOEXEC: i32 = 0o2000000;
-const POLLIN: i16 = 1;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PollFd {
-    fd: i32,
-    events: i16,
-    revents: i16,
-}
-
 unsafe extern "C" {
-    fn poll(fds: *mut PollFd, n: std::ffi::c_ulong, timeout_ms: i32) -> i32;
     fn inotify_init1(flags: i32) -> i32;
     fn inotify_add_watch(fd: i32, path: *const std::ffi::c_char, mask: u32) -> i32;
-}
-
-/// Wait until one of these can be read (or is gone); which ones.
-fn wait(fds: &[RawFd], timeout: Option<f64>) -> io::Result<Vec<bool>> {
-    let mut set: Vec<PollFd> = fds
-        .iter()
-        .map(|&fd| PollFd {
-            fd,
-            events: POLLIN,
-            revents: 0,
-        })
-        .collect();
-    let ms = timeout.map_or(-1, |t| (t.max(0.0) * 1000.0).ceil().min(3.6e6) as i32);
-    // SAFETY: `set` is an array of `set.len()` pollfds that outlives the call.
-    let r = unsafe { poll(set.as_mut_ptr(), set.len() as std::ffi::c_ulong, ms) };
-    if r < 0 {
-        let e = io::Error::last_os_error();
-        if e.kind() != ErrorKind::Interrupted {
-            return Err(e);
-        }
-        return Ok(vec![false; fds.len()]);
-    }
-    Ok(set.iter().map(|p| p.revents != 0).collect())
 }
 
 // --------------------------------------------------- changed files
@@ -1246,7 +1212,8 @@ impl<S: Sink> Service<S> {
             (t, l) => t.or(l),
         };
         let raw: Vec<RawFd> = fds.iter().map(|f| f.0).collect();
-        let ready = wait(&raw, timeout)?;
+        let timeout = timeout.and_then(|t| Duration::try_from_secs_f64(t.max(0.0)).ok());
+        let ready = wait::readable(&raw, timeout)?;
         let now = self.now();
         for (_, from) in fds.iter().zip(ready).filter(|(_, r)| *r).map(|(f, _)| *f) {
             match from {

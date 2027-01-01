@@ -601,38 +601,19 @@ pub fn parse_updates(text: &str, xml: &str) -> Vec<AppUpdate> {
 }
 
 fn release_notes(xml: &str, id: &str, version: &str) -> Vec<String> {
-    let Some(at) = xml.find(&format!("<id>{id}</id>")) else {
-        return Vec::new();
-    };
-    let Some(end) = xml[at..].find("</component>") else {
-        return Vec::new();
-    };
-    let component = &xml[at..at + end];
-    let Some(releases) = first_tag(component, "releases") else {
-        return Vec::new();
-    };
-    for (attributes, release) in all_tags(releases, "release") {
-        if attr(attributes, "version") != Some(version) {
-            continue;
-        }
-        let Some(description) = first_tag(release, "description") else {
-            return Vec::new();
-        };
-        let mut notes: Vec<_> = ["p", "li"]
-            .into_iter()
-            .flat_map(|tag| all_tags(description, tag))
-            .filter(|(attributes, _)| !attributes.contains("xml:lang"))
-            .map(|(_, text)| (description.find(text).unwrap_or(0), plain(text)))
-            .collect();
-        notes.sort_by_key(|(position, _)| *position);
-        return notes
-            .into_iter()
-            .filter(|(_, text)| !text.is_empty())
-            .take(40)
-            .map(|(_, text)| text.chars().take(2000).collect())
-            .collect();
-    }
-    Vec::new()
+    let component = component(xml, id).unwrap_or_default();
+    let releases = own(&component, "releases").map(children);
+    let release = releases
+        .into_iter()
+        .flatten()
+        .find(|(_, attrs, _)| attr(attrs, "version") == Some(version));
+    let description = release.and_then(|r| own(&children(r.2), "description"));
+    let notes = description.map(|d| paragraphs(d, "")).unwrap_or_default();
+    notes
+        .into_iter()
+        .take(40)
+        .map(|text| text.chars().take(2000).collect())
+        .collect()
 }
 
 /// Remove runtimes no installed app needs any more (after uninstalling).
@@ -936,39 +917,6 @@ fn plain(xml: &str) -> String {
     unescape(&out.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
-/// Content of the first `<tag>` (exactly, i.e. without attributes such as
-/// `xml:lang`) in `xml`.
-fn first_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let a = xml.find(&open)? + open.len();
-    let b = a + xml[a..].find(&close)?;
-    Some(&xml[a..b])
-}
-
-/// Every `<tag …>…</tag>` in `xml` as (attributes, content).
-fn all_tags<'a>(xml: &'a str, tag: &str) -> Vec<(&'a str, &'a str)> {
-    let mut v = Vec::new();
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
-    let mut rest = xml;
-    while let Some(i) = rest.find(&open) {
-        let after = &rest[i + open.len()..];
-        // `<p` must not match `<pre`, etc.
-        if !after.starts_with(['>', ' ', '\t', '\n']) {
-            rest = after;
-            continue;
-        }
-        let Some(gt) = after.find('>') else { break };
-        let attrs = &after[..gt];
-        let body = &after[gt + 1..];
-        let Some(end) = body.find(&close) else { break };
-        v.push((attrs, &body[..end]));
-        rest = &body[end + close.len()..];
-    }
-    v
-}
-
 fn attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
     let key = format!("{name}=\"");
     let a = attrs.find(&key)? + key.len();
@@ -976,44 +924,91 @@ fn attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
     Some(&attrs[a..b])
 }
 
-/// The `<component>` for `app_id` in an appstream catalogue.
-pub fn parse_app_details(xml: &str, app_id: &str) -> Option<AppDetails> {
-    let id_tag = format!("<id>{app_id}</id>");
-    let at = xml.find(&id_tag)?;
-    let start = xml[..at].rfind("<component")?;
-    let end = at + xml[at..].find("</component>")?;
-    let comp = &xml[start..end];
-    let name = first_tag(comp, "name").map(plain).unwrap_or_default();
-    let summary = first_tag(comp, "summary").map(plain).unwrap_or_default();
-    let developer = first_tag(comp, "developer_name")
-        .map(plain)
-        .or_else(|| {
-            let d = comp.find("<developer")?;
-            first_tag(&comp[d..], "name").map(plain)
-        })
-        .unwrap_or_default();
-    let description = first_tag(comp, "description")
-        .map(|d| {
-            let mut items = Vec::new();
-            for (tag, prefix) in [("p", ""), ("li", "• ")] {
-                for (attrs, body) in all_tags(d, tag) {
-                    if attrs.contains("xml:lang") {
-                        continue;
-                    }
-                    let t = plain(body);
-                    if !t.is_empty() {
-                        items.push((d.find(body).unwrap_or(0), format!("{prefix}{t}")));
-                    }
-                }
+/// An element in another one: its name, its attributes, what is in it.
+type Child<'a> = (&'a str, &'a str, &'a str);
+
+/// What stands in `xml` itself, and not in something that stands there.
+fn children(xml: &str) -> Vec<Child<'_>> {
+    let mut found = Vec::new();
+    let mut depth = 0;
+    let (mut name, mut attrs, mut start) = ("", "", 0);
+    let mut at = 0;
+    while let Some(i) = xml[at..].find('<').map(|i| at + i) {
+        let Some(end) = xml[i..].find('>').map(|e| i + e) else {
+            break;
+        };
+        at = end + 1;
+        let tag = &xml[i + 1..end];
+        if tag.starts_with('/') {
+            depth -= 1;
+            if depth == 0 {
+                found.push((name, attrs, &xml[start..i]));
             }
-            items.sort_by_key(|(pos, _)| *pos);
-            items.into_iter().map(|(_, t)| t).collect()
-        })
-        .unwrap_or_default();
+        } else if !tag.starts_with(['!', '?']) && !tag.ends_with('/') {
+            if depth == 0 {
+                (name, attrs) = tag.split_once(char::is_whitespace).unwrap_or((tag, ""));
+                start = at;
+            }
+            depth += 1;
+        }
+    }
+    found
+}
+
+/// The one called `tag`. Translations have an attribute, and don't count.
+fn own<'a>(all: &[Child<'a>], tag: &str) -> Option<&'a str> {
+    all.iter().find(|c| (c.0, c.1) == (tag, "")).map(|c| c.2)
+}
+
+/// What an appstream catalogue says about an app.
+fn component<'a>(xml: &'a str, app_id: &str) -> Option<Vec<Child<'a>>> {
+    // The Flatpak's name is in its bundle. The <id> may be a desktop file's,
+    // and apps also name others that go with them: Protontricks names Steam.
+    let bundle = format!("app/{app_id}/");
+    let is = |c: &Child| match c.0 {
+        "bundle" => c.2.trim_start().starts_with(&bundle),
+        "id" => c.2 == app_id,
+        _ => false,
+    };
+    let marks = [bundle.clone(), format!("<id>{app_id}</id>")];
+    let mut places = marks.iter().flat_map(|m| xml.match_indices(m.as_str()));
+    places.find_map(|(at, _)| {
+        let start = xml[..at].rfind("<component")?;
+        let start = start + xml[start..].find('>')? + 1;
+        let end = at + xml[at..].find("</component>")?;
+        let comp = children(&xml[start..end]);
+        comp.iter().any(is).then_some(comp)
+    })
+}
+
+/// The paragraphs of a description, and what its lists say (after `item`).
+fn paragraphs(description: &str, item: &str) -> Vec<String> {
+    let all = children(description);
+    let lines = all.iter().flat_map(|c| match c.0 {
+        "p" => vec![("", *c)],
+        "ul" | "ol" => children(c.2).into_iter().map(|c| (item, c)).collect(),
+        _ => vec![],
+    });
+    let own = lines.filter(|(_, c)| ["p", "li"].contains(&c.0) && !c.1.contains("xml:lang"));
+    own.map(|(item, c)| (item, plain(c.2)))
+        .filter(|(_, text)| !text.is_empty())
+        .map(|(item, text)| format!("{item}{text}"))
+        .collect()
+}
+
+/// What the Store's page says about `app_id`.
+pub fn parse_app_details(xml: &str, app_id: &str) -> Option<AppDetails> {
+    let comp = component(xml, app_id)?;
+    let text = |tag| own(&comp, tag).map(plain).unwrap_or_default();
+    let developer = own(&comp, "developer_name").or_else(|| {
+        let developer = comp.iter().find(|c| c.0 == "developer")?;
+        own(&children(developer.2), "name")
+    });
     let mut screenshots = Vec::new();
-    if let Some(shots) = first_tag(comp, "screenshots") {
-        for (_, shot) in all_tags(shots, "screenshot") {
-            let images = all_tags(shot, "image");
+    if let Some(shots) = own(&comp, "screenshots") {
+        for (_, _, shot) in children(shots) {
+            let mut images = children(shot);
+            images.retain(|c| c.0 == "image");
             let usable = |url: &str| {
                 url.starts_with("https://") && url.to_ascii_lowercase().ends_with(".png")
             };
@@ -1021,16 +1016,16 @@ pub fn parse_app_details(xml: &str, app_id: &str) -> Option<AppDetails> {
             // otherwise the source image.
             let thumb = images
                 .iter()
-                .filter(|(a, u)| attr(a, "type") == Some("thumbnail") && usable(u.trim()))
-                .min_by_key(|(a, _)| {
+                .filter(|(_, a, u)| attr(a, "type") == Some("thumbnail") && usable(u.trim()))
+                .min_by_key(|(_, a, _)| {
                     let w: i64 = attr(a, "width").and_then(|w| w.parse().ok()).unwrap_or(0);
                     (w - 1248).abs()
                 })
-                .map(|(_, u)| u.trim().to_string());
+                .map(|c| c.2.trim().to_string());
             let source = images
                 .iter()
-                .find(|(a, u)| attr(a, "type") != Some("thumbnail") && usable(u.trim()))
-                .map(|(_, u)| u.trim().to_string());
+                .find(|(_, a, u)| attr(a, "type") != Some("thumbnail") && usable(u.trim()))
+                .map(|c| c.2.trim().to_string());
             if let Some(url) = thumb.or(source) {
                 screenshots.push(url);
             }
@@ -1041,10 +1036,12 @@ pub fn parse_app_details(xml: &str, app_id: &str) -> Option<AppDetails> {
     }
     Some(AppDetails {
         id: app_id.to_string(),
-        name,
-        summary,
-        developer,
-        description,
+        name: text("name"),
+        summary: text("summary"),
+        developer: developer.map(plain).unwrap_or_default(),
+        description: own(&comp, "description")
+            .map(|d| paragraphs(d, "• "))
+            .unwrap_or_default(),
         screenshots,
     })
 }
@@ -1411,7 +1408,7 @@ org.example.NoVersion\tNoVersion\t\tuser
     <description>
       <p>Kodi &amp; friends play <em>everything</em>.</p>
       <p xml:lang="de">Alles abspielen.</p>
-      <ul><li>Movies</li><li>Music</li></ul>
+      <ul><li>everything</li><li>Movies</li><li>Music</li></ul>
       <pre>not a paragraph</pre>
     </description>
     <screenshots>
@@ -1438,7 +1435,12 @@ org.example.NoVersion\tNoVersion\t\tuser
         assert_eq!(d.developer, "Team Kodi");
         assert_eq!(
             d.description,
-            ["Kodi & friends play everything.", "• Movies", "• Music"]
+            [
+                "Kodi & friends play everything.",
+                "• everything",
+                "• Movies",
+                "• Music"
+            ]
         );
         assert_eq!(
             d.screenshots,
@@ -1448,6 +1450,57 @@ org.example.NoVersion\tNoVersion\t\tuser
         let other = parse_app_details(APPSTREAM, "org.other.App").unwrap();
         assert_eq!(other.name, "Other");
         assert!(other.screenshots.is_empty());
+    }
+
+    #[test]
+    fn an_app_that_goes_with_another_one_is_not_that_one() {
+        // As on Flathub: Protontricks comes first and recommends Steam.
+        let tricks = "<component type=\"desktop-application\">\
+            <id>com.github.Matoking.protontricks</id><name>Protontricks</name>\
+            <recommends><id>com.valvesoftware.Steam</id></recommends>\
+            <releases><release version=\"1\"><description><p>Tricks.</p></description></release>\
+            </releases></component>";
+        let steam = "<component type=\"desktop-application\">\
+            <launchable type=\"desktop-id\"><id>x</id></launchable>\
+            <developer id=\"steampowered.com\"><name>Valve Corporation</name></developer>\
+            <name>Steam</name><id>com.valvesoftware.Steam</id>\
+            <releases><release version=\"1\"><description><p>New.</p></description></release>\
+            </releases></component>";
+        for both in [[tricks, steam], [steam, tricks]] {
+            let xml = format!(
+                "<components origin=\"flathub\">{}</components>",
+                both.concat()
+            );
+            let found = |id| parse_app_details(&xml, id).unwrap();
+            let d = found("com.valvesoftware.Steam");
+            assert_eq!(d.name, "Steam");
+            assert_eq!(d.developer, "Valve Corporation");
+            // What is new in a version does not say what the app is.
+            assert!(d.description.is_empty(), "{:?}", d.description);
+            let new = |id| release_notes(&xml, id, "1");
+            assert_eq!(new("com.valvesoftware.Steam"), ["New."]);
+            assert_eq!(new("com.github.Matoking.protontricks"), ["Tricks."]);
+            let d = found("com.github.Matoking.protontricks");
+            assert_eq!(
+                (d.name.as_str(), d.developer.as_str()),
+                ("Protontricks", "")
+            );
+        }
+        let xml = format!("<components>{tricks}</components>");
+        assert!(parse_app_details(&xml, "com.valvesoftware.Steam").is_none());
+    }
+
+    #[test]
+    fn an_app_is_found_by_the_name_of_its_flatpak() {
+        // 142 apps on Flathub call themselves like their desktop file.
+        let xml = "<components><component type=\"desktop-application\">\
+            <id>com.anydesk.Anydesk.desktop</id><name>AnyDesk</name>\
+            <bundle type=\"flatpak\" runtime=\"org.gnome.Platform/x86_64/49\">\
+            app/com.anydesk.Anydesk/x86_64/stable</bundle></component></components>";
+        let found = |id| parse_app_details(xml, id).map(|d| d.name);
+        assert_eq!(found("com.anydesk.Anydesk").as_deref(), Some("AnyDesk"));
+        assert_eq!(found("org.gnome.Platform"), None);
+        assert_eq!(found("anydesk.Anydesk"), None);
     }
 
     #[test]

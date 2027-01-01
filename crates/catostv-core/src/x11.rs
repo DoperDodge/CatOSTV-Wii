@@ -143,20 +143,21 @@ mod tests {
                 let len = 4 * usize::from(u16::from_le_bytes([head[2], head[3]]));
                 let mut rest = vec![0u8; len - 4];
                 s.read_exact(&mut rest).unwrap();
-                let mut answer = [0u8; 32];
+                asked.push([&head[..], &rest].concat());
+                let mut answer = vec![0u8; 32];
                 answer[0] = 1;
                 match (head[0], head[1]) {
                     (QUERY_EXTENSION, _) => (answer[8], answer[9]) = (u8::from(fixes > 0), fixes),
                     (f, FIXES_VERSION) if f == fixes => answer[8] = version,
+                    (f, _) if f == fixes && error == 0 => answer.clear(),
                     (f, _) if f == fixes => (answer[0], answer[1]) = (0, error),
                     // An event comes first.
-                    _ => s.write_all(&[34; 32]).unwrap(),
+                    _ => answer.splice(..0, [34; 32]).for_each(drop),
                 }
-                let silent = head[0] == fixes && head[1] != FIXES_VERSION && error == 0;
-                if !silent {
-                    s.write_all(&answer).unwrap();
+                // Whoever was told of an error may have hung up already.
+                if s.write_all(&answer).is_err() {
+                    break;
                 }
-                asked.push([&head[..], &rest].concat());
             }
             asked
         });

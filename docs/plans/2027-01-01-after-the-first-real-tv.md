@@ -30,7 +30,7 @@ maintainer's.
 "the goal for android apps is that i want it to feel universal like the home screen wii
 hand, they should work exactly the same, same as web browser"
 
-### What is different today, and why
+### What was different in the first build, and why
 
 | On the TV | Cause in the code |
 | --- | --- |
@@ -49,7 +49,7 @@ from this table.
 | With the remote | Home | Websites, Linux apps, Store apps | Android |
 | --- | --- | --- | --- |
 | Point | Selects what is under the hand | The app's own highlight | The hand moves |
-| Press A | OK | Tap | Tap |
+| Press A | OK | Tap | Tap, or OK where a tap does nothing (see 6) |
 | Hold A and move | Scrolls | Drags and scrolls | Drags and scrolls |
 | Hold A still | Options | The app's own long press | The app's own long press |
 | B | Back | Back | Back |
@@ -78,43 +78,51 @@ from this table.
    through the same way. It opens after a press on a text box, moves out of the way of
    that box, and works with the hand, the D-pad and every other remote. Programs that
    don't report text boxes (Steam and other X11 programs) get it from Quick settings or
-   a button of the remote. In Android, Android's own keyboard opens; CatosTV makes sure
-   that it does.
+   a button of the remote. In Android it takes the place of Android's own, which ignores
+   the hand, for as long as a Wii Remote is connected.
+6. **In Android TV a finger is not enough.** Its home screen and many of its apps are made
+   for arrows and let a tap go by. A small helper inside Android (`android/hand`) says what
+   is under each hand, gives it the focus when A is pressed, and A is then OK. Found out
+   while trying the ground; it was not in the first version of this plan.
+7. **What is pointed at stays where it is.** CatosTV's own lists scrolled as if the hand
+   were an arrow key, and something else was under it a moment later. They now move only
+   when they are held, and then exactly as far as the hand (`src/scroll.rs`).
 
 ### Steps
 
-- [ ] **1.1 Try the ground** on the virtual TV: a surface over a full-screen app; a uinput
+- [x] **1.1 Try the ground** on the virtual TV: a surface over a full-screen app; a uinput
       touch screen with one and with two displays; what Firefox, CatTube, mpv and an X11
       program do with a tap, a drag and a long press; how Firefox reports a text box; how
       the pointer can be made invisible and visible again, and how long that takes.
       *Done when* each answer is in `docs/WII-REMOTE-ARCHITECTURE.md`.
-- [ ] **1.2 The overlay's ground floor**: `wayland.rs` learns to pass pictures on;
+- [x] **1.2 The overlay's ground floor**: `wayland.rs` learns to pass pictures on;
       `overlay.rs` (surfaces), `hands.rs` (messages from the service). Tests against a
       compositor made of test data, and against labwc.
-- [ ] **1.3 The hand's drawing** moves from the shell to the overlay. Tests: the same
+- [x] **1.3 The hand's drawing** moves from the shell to the overlay. Tests: the same
       picture at the same size as Home's today, at 720p, 1080p and 4K; turned, pressed,
       open, closed; fading.
-- [ ] **1.4 The finger**: a virtual touch screen in the service, one finger per remote.
+- [x] **1.4 The finger**: a virtual touch screen in the service, one finger per remote.
       Nothing stays pressed when an app changes, a remote goes or the service ends.
-- [ ] **1.5 The rules** in `Engine` and `Seat`: the hand in every app with the *CatosTV*
+- [x] **1.5 The rules** in `Engine` and `Seat`: the hand in every app with the *CatosTV*
       profile; tap, drag, long press; the D-pad puts it aside everywhere; every remote has
       its hand; a press by another hand on Home.
-- [ ] **1.6 The pointer underneath**: invisible while a hand is there, back for a mouse.
-- [ ] **1.7 Home** uses the overlay's hand and tells it when there is something to press.
+- [x] **1.6 The pointer underneath**: invisible while a hand is there, back for a mouse.
+- [x] **1.7 Home** uses the overlay's hand and tells it when there is something to press.
       Holding A and moving scrolls Home's pages too.
-- [ ] **1.8 The keyboard** over websites and apps, with the hand, the D-pad and a real
+- [x] **1.8 The keyboard** over websites and apps, with the hand, the D-pad and a real
       keyboard; the entry in Quick settings; the button action; Android's setting.
-- [ ] **1.9 Documents**: MANUAL.md, STREAMING-SERVICES.md, the architecture note, the
+- [x] **1.9 Documents**: MANUAL.md, STREAMING-SERVICES.md, the architecture note, the
       checklist for the TV.
-- [ ] **1.10 The virtual TV** with everything together: two remotes, a mouse in between, a
-      film underneath, the service and the overlay killed on purpose.
+- [x] **1.10 The virtual TV** with everything together: two remotes, a mouse in between, a
+      film underneath, the service and the overlay killed on purpose. Results:
+      [test report](../TEST-REPORT.md#9-after-the-first-real-tv).
 
 **Needs the TV:** Android (profile screen, scrolling, its keyboard), the size and the speed
 of the hand on the Samsung, two or more real remotes, a sign-in on a website.
 
-**To ask:** which Android app has the profile screen on which A did nothing. Some apps
-for Android TV ignore every kind of pointer, taps included. There only the D-pad helps,
-and the D-pad is in the design for that reason.
+**To ask:** which Android app has the profile screen on which A did nothing. Jellyfin for
+Android TV has one that ignores taps and clicks; there A works now. Another app may be made
+differently, and then it helps to know which.
 
 ---
 

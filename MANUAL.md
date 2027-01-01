@@ -5,6 +5,7 @@ doesn't match your TV, please open an issue.
 
 - [Installing](#installing)
 - [Keys and buttons](#keys-and-buttons)
+- [The on-screen keyboard](#the-on-screen-keyboard)
 - [CatTube (YouTube)](#cattube-youtube)
 - [Catfyn (Jellyfin and Plex)](#catfyn-jellyfin-and-plex)
 - [Apps that need a mouse](#apps-that-need-a-mouse)
@@ -50,7 +51,8 @@ After the restart CatosTV opens on Home. There's nothing to sign in to.
 ## Keys and buttons
 
 Hold **OK** on anything for its options. On Home that includes *Move*, to
-put your apps in the order you like.
+put your apps in the order you like: with the arrows, or with a mouse or a Wii
+Remote, which the app follows until you click.
 
 | Keyboard | Controller | Wii Remote | Does |
 |---|---|---|---|
@@ -68,6 +70,30 @@ CatosTV; the other controller buttons go to the app.
 Each controller can switch to the **Nintendo layout** (A and B swapped) or
 use other buttons in **Settings → Navigation & controllers**. Turn off
 *Use controllers in CatosTV* if you only want them in games.
+
+---
+
+## The on-screen keyboard
+
+Press a text box on a website or in an app, and a keyboard opens at the bottom
+of the screen, or at the top when the box is down there. Type with the arrows
+and OK of any remote or controller, or with the hand of a Wii Remote. Several
+hands can type at once.
+
+| Key | Does |
+|---|---|
+| **next** | Goes to the next box, from the name to the password for example |
+| **enter** | Enter: sends off a box of one line and closes the keyboard, starts a new line in a larger one |
+| **move** | Puts the keyboard at the other end of the screen |
+| **Done**, or Back | Closes the keyboard |
+
+It closes by itself when you press something else in the app or type on a real
+keyboard, and it doesn't open when you click with a real mouse. If a sign-in page
+takes a few seconds to appear after your press, press its box once.
+
+Some apps never say that they want text, Steam for example. Open the keyboard
+yourself then, with **Keyboard** in Quick settings or with a Wii Remote button
+that has the job *On-screen keyboard*. It stays until you close it.
 
 ---
 
@@ -114,7 +140,8 @@ apps, sign-ins and settings after confirmation.
 Desktop apps made for a mouse get a pointer: the arrows move it, OK clicks,
 and holding OK is a right click. **Back** puts the remote back to normal.
 It comes on by itself for apps that need it; **Mouse** in Quick settings,
-while the app is open, turns it on or off for that app for good.
+while the app is open, turns it on or off for that app for good. The hand of a
+[Wii Remote](#the-hand-in-apps) works in every app without it.
 
 ---
 
@@ -122,6 +149,9 @@ while the app is open, turns it on or off for that app for good.
 
 Use the main volume panel for Android apps too. Android's media volume is
 automatically kept at maximum, so volume and mute use the same control.
+
+The hand of a Wii Remote works in Android apps as it does
+[everywhere else](#the-hand-in-apps).
 
 Everything about Android (setup, Google Play or Aurora Store, installing
 APKs, fixing problems) is in **[the Android guide](ANDROID.md)**.
@@ -145,9 +175,10 @@ So far nothing is verified. Try a service you already have before you pay for
 one.
 
 A service with a website can be put on Home with **Add**. It then opens like an
-app, in Firefox, and you sign in with the on-screen keyboard, a real one or
-your phone. The sign-in stays on this TV. **Remove** signs you out and deletes
-everything the site stored.
+app, in Firefox, and you sign in with the
+[on-screen keyboard](#the-on-screen-keyboard), a real one or your phone. The
+sign-in stays on this TV. **Remove** signs you out and deletes everything the site
+stored.
 
 All the details, and how to record a test yourself, are in
 **[Streaming services on CatosTV](docs/STREAMING-SERVICES.md)**.
@@ -157,8 +188,8 @@ All the details, and how to record a test yourself, are in
 ## Wii Remote
 
 A Wii Remote or Wii Remote Plus controls everything a TV remote can, and with
-a sensor bar you point at the screen with a hand. The page for it is
-**Settings → Bluetooth → Wii Remote**.
+a sensor bar you point with a hand: at CatosTV, at websites and in every app. The
+page for it is **Settings → Bluetooth → Wii Remote**.
 
 You need a Bluetooth adapter that can do Bluetooth Classic (nearly all can)
 and, for pointing only, a **sensor bar with power**: the one of a Wii that is
@@ -181,9 +212,10 @@ that was used with a Wii in the meantime has forgotten the TV and needs SYNC onc
 more.
 
 Up to four remotes can be connected. The first light on the remote is player 1,
-and so on. Each has its own buttons. The hand follows the one you take up. While
-somebody points with another one, press A on yours: the first press brings the hand,
-the next one is OK.
+and so on. Each has its own buttons and its own hand, with the player's number on
+it, and all of them work at the same time. Only one thing can be selected on
+CatosTV's own pages: what the hand that moved last is on. A on another remote
+presses what that one points at.
 
 ### The sensor bar
 
@@ -211,7 +243,7 @@ hand by turning the remote. That is less exact and off at first.
 | Button | Does |
 |---|---|
 | D-pad | Moves the selection and puts the hand aside |
-| A | OK; with the hand, a click on what it points at |
+| A | OK. With the hand: press what it is on, hold and move to scroll, hold still for options |
 | B | Back |
 | Home | Home; held, Quick settings (*Control Center* in the list of actions) |
 | 1 | Options |
@@ -230,7 +262,7 @@ to twelve of your own:
 |---|---|
 | **CatosTV** | Everything here, with the hand or the D-pad |
 | **TV navigation** | D-pad and media buttons, no hand |
-| **Pointer and mouse** | Desktop apps and websites: A clicks, 2 is the right click, B held scrolls by hand |
+| **Pointer and mouse** | Programs that want a real mouse: A clicks, 2 is the right click, B held scrolls by hand |
 | **Game controller** | Games: held sideways, or with a Nunchuk |
 | **Hands off** | Games that read the remote themselves, such as Dolphin |
 
@@ -242,19 +274,38 @@ another job, hold it for a moment.
 
 ### The hand in apps
 
-In CatosTV the hand is always there when you point: A presses what it is on, and
-a tab or category also opens when the hand rests on it. In an app it only appears
-when you want it, so that it never lies on a film: switch **Mouse** on in Quick
-settings while the app is open (and off again there), or give the app the
-profile *Pointer and mouse*. It comes when you move the remote, or press A. Without
-a sensor bar the D-pad moves the pointer, as on every other remote: A shows it, and
-B switches *Mouse* off.
+It is the same hand everywhere. It comes when you move the remote, and goes when
+the remote has been still for a few seconds, so that it never lies on a film.
 
-Android apps have no *Mouse* switch, so there it takes the profile, and you see
-Android's own arrow instead of the hand.
+| | On CatosTV's pages | In an app |
+|---|---|---|
+| Press A | OK | A tap, like a finger on a phone |
+| Hold A and move | Takes the list along | Scrolls the page, or moves a slider |
+| Hold A still | Options | What the app does when a finger stays down |
+| B | Back | Back |
+| D-pad | Moves the selection | Moves the app's selection |
+
+The D-pad puts the hand aside until you move the remote again.
+
+- **Films** in CatTube, Catfyn and Files: the first press brings the controls, the
+  next one pauses. Hold the bar and move to get to another place in the film.
+- **Android** apps for TVs are made for arrows, so CatosTV presses the arrows for
+  you: a frame shows what the hand is on, A opens it, and while you hold A the row
+  comes along. If an app doesn't react at all, the D-pad and A still work.
+- **Text boxes**: press one to get the
+  [on-screen keyboard](#the-on-screen-keyboard). While a Wii Remote is connected
+  that is also the one in Android apps.
+
+For a program that wants a real mouse, give it the profile *Pointer and mouse*.
+**Pointer → Wii hand in apps** says what you see in apps: *With a Wii Remote*
+(the hand while you use one, an arrow for a mouse), *Always* or *Never*.
+
+Without a sensor bar there is no hand. Where an app needs a pointer, switch
+**Mouse** on in Quick settings while the app is open: the D-pad then moves the
+pointer, A clicks, and B switches *Mouse* off, as on every other remote.
 
 Whether a button does something in an app is up to the app: CatosTV presses keys,
-clicks, or acts as a game controller.
+taps and clicks, or acts as a game controller.
 
 ---
 
@@ -334,5 +385,6 @@ first: otherwise anyone on your network can log in as administrator.
 | The Wii Remote doesn't connect again | Press any button and wait a few seconds. If it was used with a Wii in between, connect it with SYNC once more. |
 | *No IR signal detected* | The sensor bar needs power and belongs right above or below the screen. Keep sunlight and lamps away. The buttons work without it. |
 | The hand isn't where you point | Pointer → *Calibrate*, and check that *Sensor bar* says where the bar really is. |
-| A Wii Remote button does nothing in an app | Give the app another profile: *Pointer and mouse* works in most. |
+| A Wii Remote button does nothing in an app | Try the D-pad and A. Some apps only listen to a mouse: give them the profile *Pointer and mouse*. |
+| No keyboard opens on a text box | Press the box once more, or choose *Keyboard* in Quick settings. |
 | Something else with the Wii Remote | Wii Remote → *Help* says what this TV has and what's missing. With Debug SSH, `catostv-diag wiimote` shows the same in more detail, without the remote's address. |

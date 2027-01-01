@@ -14,7 +14,8 @@ second home screen to deal with.
      has to be told about the TV once (see *Google Play certification*
      below).
    - **Aurora Store**: installs the same apps from Google Play without a
-     Google account. Some downloads are phone versions and may need a mouse.
+     Google account. Some downloads are phone versions and may need a mouse or
+     the hand of a Wii Remote.
 3. CatosTV downloads Android (about 1 GB) and sets it up. The page shows
    each step and the download as it goes. It takes a few minutes.
 
@@ -52,7 +53,8 @@ Aurora Store doesn't need any of this.
   (you can open folders); OK installs.
 
 Only apps made for Android TV, or that work well with a remote, are
-pleasant on a TV. Phone-only apps open but may expect a touch screen.
+pleasant on a TV. Phone-only apps open but expect a finger. The hand of a Wii
+Remote works as one.
 
 ## Using Android apps
 
@@ -66,11 +68,14 @@ pleasant on a TV. Phone-only apps open but may expect a touch screen.
   Android apps resume where you left them.
 - **Controllers**: while an Android app or game is in front, every button
   goes to it, except **Guide**, which is always CatosTV's Home.
-- **Wii Remote**: the D-pad, A and B work like those of a TV remote. For apps
-  that want a finger or a mouse, give them the profile *Pointer and mouse*, for
-  games *Game controller*
+- **Wii Remote**: point with the hand, as on Home. A frame shows what it is on;
+  A opens that, and holding A and moving takes a row or a page along. The D-pad,
+  A and B also work like those of a TV remote. For games there is the profile
+  *Game controller*
   ([Wii Remote](MANUAL.md#wii-remote) → Buttons → *Profiles for single apps*).
-  The pointer is Android's own arrow, not CatosTV's hand.
+- **Typing**: Android's own keyboard opens on a text box. It doesn't know the hand,
+  so while a Wii Remote is connected
+  [CatosTV's keyboard](MANUAL.md#the-on-screen-keyboard) takes its place.
 - **Quick settings** (F10, or the TV remote's Settings key) work over
   Android apps too: volume, Wi-Fi, Bluetooth, and *Back to app* / *Close*.
 - **Uninstalling**: hold OK on the app's tile → **Uninstall**.

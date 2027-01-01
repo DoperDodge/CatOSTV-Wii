@@ -184,12 +184,14 @@ closes it.
 - **The first start.** Firefox shows its own terms once per site. Point at
   **Continue** and press OK (on a keyboard: Tab, then Enter).
 - **The remote.** Websites are made for a mouse, so the arrows move a pointer
-  and OK clicks. A Wii Remote points with its hand. Play, pause and skip reach
-  the site as media keys; what it does with them is up to the site.
-- **Signing in.** Type with the on-screen keyboard, a real one or the phone
-  remote. The sign-in stays on the TV, in a Firefox profile of its own for each
-  site (`~/.local/share/catostv/firefox/`). CatosTV doesn't read it, and
-  Firefox doesn't offer to save passwords.
+  and OK clicks. With a Wii Remote you point with the hand: A presses, and holding A
+  and moving scrolls. Play, pause and skip reach the site as media keys; what it
+  does with them is up to the site.
+- **Signing in.** Press the box for the name or the password, and the
+  [on-screen keyboard](../MANUAL.md#the-on-screen-keyboard) opens. A real keyboard
+  and the phone remote work, too. The sign-in stays on the TV, in a Firefox
+  profile of its own for each site (`~/.local/share/catostv/firefox/`). CatosTV
+  doesn't read it, and Firefox doesn't offer to save passwords.
 - **Remove** deletes the app, that profile and its Widevine. It asks first.
 
 Firefox tells every site the truth: that it is Firefox, on Linux.

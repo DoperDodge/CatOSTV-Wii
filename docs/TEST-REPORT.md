@@ -1,21 +1,28 @@
 # Test report
 
-What was tried on this edition, on what, and what wasn't. 2026-12-30, commit
-`63598ca`. The base is CatosTV 1.0.3.21, commit `8d187c3`.
+What was tried on this edition, on what, and what wasn't. The base is CatosTV
+1.0.3.21, commit `8d187c3`. Sections 1 to 6 are about the first build, 2026-12-30,
+commit `63598ca`.
 
-**No real Wii Remote, sensor bar, TV or streaming account was used.** The whole
-system ran, from building the ISO to clicking in Firefox with the hand, but on a
+**No real Wii Remote, sensor bar, TV or streaming account was used for them.** The
+whole system ran, from building the ISO to clicking in Firefox with the hand, but on a
 virtual TV and with an emulated remote. Whatever depends on a radio, on infrared
-light, on a graphics card or on a streaming service is still open.
-[Trying it on a real TV](#8-trying-it-on-a-real-tv) says how to close that gap.
+light, on a graphics card or on a streaming service was open.
+
+**Then the first build ran on a real TV**, with real remotes.
+[After the first real TV](#9-after-the-first-real-tv) says what came of that, and what
+was tried of everything that has changed since.
+[Trying it on a real TV](#8-trying-it-on-a-real-tv) has the steps for the next time.
 
 | | Result |
 | --- | --- |
 | Automatic checks | 1,037 tests pass, no warnings |
 | ISO, installation, upgrade, update, going back | Work on the virtual TV |
 | Wii Remote: connecting, pointing, buttons, settings | Work on the virtual TV |
-| Real remotes, adapters, sensor bars, graphics cards, 4K screens | **Not tested** |
-| Android with a Wii Remote | **Not tested.** A stand-in for its window got the right keys |
+| The first build on a real TV, with real remotes, on one laptop with Intel graphics | Installs, starts, connects, points. [A list of faults](plans/2027-01-01-after-the-first-real-tv.md) |
+| What has changed since then | On the virtual TV only |
+| Other adapters, sensor bars, graphics cards, 4K screens | **Not tested** |
+| Android with a Wii Remote | Works on the virtual TV, with Android TV 16 |
 | Streaming services | **Not tested**, so none is verified |
 
 1. [What it ran on](#1-what-it-ran-on)
@@ -26,6 +33,7 @@ light, on a graphics card or on a streaming service is still open.
 6. [Streaming services](#6-streaming-services)
 7. [The plan's checklist](#7-the-plans-checklist)
 8. [Trying it on a real TV](#8-trying-it-on-a-real-tv)
+9. [After the first real TV](#9-after-the-first-real-tv)
 
 ## 1. What it ran on
 
@@ -270,10 +278,10 @@ real one. **Open** was not tried at all.
 | 3 | The buttons work in CatosTV and in all kinds of apps | Virtual TV | In CatosTV and Linux apps; Android is point 9 |
 | 4 | Pointing with a sensor bar; its settings stay | Virtual TV | [Pointing](#pointing); they stay after a restart and an update |
 | 5 | The hand is the Wii's, not CatosTV's | Met | Drawn new after pictures of it |
-| 6 | The same hand in CatosTV and in apps, with source and licence | Virtual TV | [Source](../assets/wii-hand/SOURCE), [licence](../assets/wii-hand/LICENSE). Android draws an arrow of its own. |
+| 6 | The same hand in CatosTV and in apps, with source and licence | Virtual TV | [Source](../assets/wii-hand/SOURCE), [licence](../assets/wii-hand/LICENSE). Since [the first real TV](#9-after-the-first-real-tv) in Android, too. |
 | 7 | Remapping and profiles never lose the way Home | Virtual TV | Without a button for it, holding Home leads there |
 | 8 | Nothing is doubled, stuck or lost | Virtual TV | [When something goes wrong](#when-something-goes-wrong) |
-| 9 | Android apps get the same controls | Open | Only with a stand-in for Android |
+| 9 | Android apps get the same controls | Virtual TV | With Android TV 16, since [the first real TV](#9-after-the-first-real-tv) |
 | 10 | The other inputs still work | Virtual TV | [Next to the others](#next-to-the-others) |
 | 11 | Every service has an honest status and a test record | Status met, records open | No accounts to test with |
 | 12 | *Verified* only after the full test | Met | Nothing is verified, and the list doesn't take it without a complete record |
@@ -286,8 +294,9 @@ released.
 
 ## 8. Trying it on a real TV
 
-About half an hour with a PC with this edition, a Bluetooth adapter, a Wii Remote and
-a sensor bar that has power. Keep a keyboard at hand: every step works with it too.
+About an hour with a PC with this edition, a Bluetooth adapter, a Wii Remote, better
+two, and a sensor bar that has power. Keep a keyboard at hand: every step works with it
+too.
 
 1. **Connect.** Settings → Bluetooth → Wii Remote → *Connect a Wii Remote*, then
    SYNC. It should say *Connected* within about five seconds and light the first
@@ -304,15 +313,27 @@ a sensor bar that has power. Keep a keyboard at hand: every step works with it t
    the buttons must go on working.
 7. **Take out a battery while you hold an arrow.** The selection must stop.
 8. **Nunchuk or Classic Controller**: plug it in and out while connected.
-9. **An app**: a website or Files with *Mouse* on, a film, a game with the profile
-   *Game controller*, an Android app.
-10. **Let it rest** on the table, once pointing at the bar. The hand should leave after
+9. **Home by hand.** While you only point, the rows stay where they are. Hold A and
+   move: the row comes along, as far as the hand goes. Hold A still on an app, choose
+   *Move* and point somewhere else: the app goes there, and A puts it down.
+10. **The hand in apps**: a website, CatTube, a film, an Android app. It should be as
+    big as on Home and do the same: A presses, holding A and moving scrolls. Does it
+    lag? Is an arrow anywhere?
+11. **An Android app that asks "Who's watching?"** Point at a profile. A frame should
+    appear around it, and A should open it. Then hold A and move along a row. If
+    nothing happens, note the app's name.
+12. **Sign in on a website** (Crunchyroll, for example). Press the box for the name: the
+    keyboard should open. Type by hand, *next*, the password, *enter*. Then the same in
+    an Android app, and once with the D-pad only.
+13. **Two remotes or more at once**, on Home, on a website, on the keyboard. Then move a
+    mouse: its arrow should come, and go again with the next movement of a remote.
+14. **A game** with the profile *Game controller*.
+15. **Let it rest** on the table, once pointing at the bar. The hand should leave after
     about ten seconds, and the remote switch itself off after 15 minutes. Press a button.
-11. **Sleep** and wake the TV, then restart it. One button press should be enough
+16. **Sleep** and wake the TV, then restart it. One button press should be enough
     each time.
-12. **The others**: keyboard, controller, phone remote, the TV's own remote, a second
-    Wii Remote.
-13. **Another resolution**: Settings → Display, with 4K if the screen has it.
+17. **The others**: keyboard, controller, phone remote, the TV's own remote.
+18. **Another resolution**: Settings → Display, with 4K if the screen has it.
 
 Then write down:
 
@@ -324,3 +345,50 @@ Then write down:
 - the Bluetooth adapter (`lsusb`), the graphics card, the screen's size and resolution,
 - what `catostv-diag wiimote` prints over [Debug SSH](../MANUAL.md#debug-ssh). The
   remote's address isn't in it.
+
+## 9. After the first real TV
+
+At the end of December 2026 the first build was installed from one USB stick onto another
+and ran on a Dell Latitude E7470 (Intel graphics) with a Samsung TV as second screen and
+real Wii Remotes. What didn't work there, and what is to be done about it, is
+[a list of its own](plans/2027-01-01-after-the-first-real-tv.md).
+
+Everything below was tried with the program as it is since then, and again on the virtual
+TV only, this time with Android TV 16 running in it. Nothing on that list counts as fixed
+before somebody has tried it on a real TV.
+
+### One hand everywhere
+
+| What | Result |
+| --- | --- |
+| The hand over Home, Firefox, CatTube, a full-screen film and Android | The same hand in the same size. No arrow next to it. |
+| Firefox, with a page that reports what it gets | A tap is a click, holding and moving scrolls, holding still opens the menu, two hands are two fingers |
+| CatTube's own pages | A presses when it is let go of, holding and moving scrolls, holding still opens the options |
+| A film (CatTube's, Catfyn's and Files' player) | Controls, pause, the bar and the lists by hand |
+| Jellyfin for Android TV: "Who's watching?", adding an account, its rows | By hand. A finger's tap and a mouse click do nothing on these profiles, which fits what was seen on the real TV. |
+| Android's file manager, a web page inside an app | By hand |
+| Home: pointing at a row, taking it along, carrying an app | A row that is only pointed at stays. One that is held goes as far as the hand. The app goes where the hand points. |
+| Two remotes | Each has its hand and presses what it is on, on Home, in Firefox, in Android and on the keyboard |
+| A mouse in between | Its arrow is back after 50 ms and goes with the next movement of a remote |
+| The program that draws the hands, or the service, is killed | Nothing stays pressed. Both are back after about 2 s. |
+| Processor time of drawing, outside the emulator, without a graphics card | While a hand sweeps about 9 % of one core at 1080p and 21 % at 4K, at rest nothing measurable |
+
+### The keyboard over apps
+
+| What | Result |
+| --- | --- |
+| A sign-in page in Firefox: name, *next*, password, *enter* | By hand, with the D-pad and A, with an ordinary remote in *Mouse*, with two hands at once |
+| A page that puts the cursor into a box by itself; a click with a real mouse | No keyboard |
+| Jellyfin for Android TV, a web page inside an Android app | By hand, with the D-pad and with a controller |
+| Home, Quick settings, the volume | The keyboard goes, and doesn't come back by itself |
+| An app that never says that it wants text | *Keyboard* in Quick settings and the button *On-screen keyboard* open it |
+
+### Still open
+
+- All of it on a real TV, with real remotes, a real graphics card and real sign-in pages.
+- Three and four hands at once were only tried in the automatic tests.
+- Other Android apps than these: some may listen to neither the hand nor the frame. The
+  D-pad and A are there for them.
+- A box that appears in an app more than 2 seconds after the press that led to it (8 for a
+  password) needs a press of its own. In a very large web page inside an Android app, a box
+  that wasn't pressed itself may not be found.

@@ -591,6 +591,7 @@ impl Helper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     const CARD: Spot = [0.28, 0.22, 0.41, 0.51];
     const AT: (f64, f64) = (0.345, 0.33);
@@ -1049,6 +1050,12 @@ mod tests {
         drop(there);
         // What it said last still counts.
         assert_eq!(h.lines().unwrap(), ["ready"]);
+        // A program that another test starts at this moment holds the other
+        // end, too, until it runs.
+        let end = Instant::now() + Duration::from_secs(5);
+        while h.lines().is_ok_and(|l| l.is_empty()) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(h.lines().is_err());
         assert!(h.say("at 1 0.5 0.5").is_err());
     }

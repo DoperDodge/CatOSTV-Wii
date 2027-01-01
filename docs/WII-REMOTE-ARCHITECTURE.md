@@ -2,7 +2,7 @@
 
 The note `PLAN.md` asks for (§5.1, §13). Sections 1 to 3 were written before any
 code: what the fork looked like, the outside facts the design relies on, and where
-the plan and the code disagreed. Sections 4 to 9 describe what was built. Base
+the plan and the code disagreed. Sections 4 to 12 describe what there is now. Base
 commit: `8d187c3` (CatosTV 1.0.3.21) plus `PLAN.md`.
 
 1. [Who owned what before](#1-who-owned-what-before)
@@ -10,10 +10,13 @@ commit: `8d187c3` (CatosTV 1.0.3.21) plus `PLAN.md`.
 3. [Where the plan and the fork disagree](#3-where-the-plan-and-the-fork-disagree)
 4. [The path from the remote to an app](#4-the-path-from-the-remote-to-an-app)
 5. [The hand](#5-the-hand)
-6. [Connecting, settings, diagnostics](#6-connecting-settings-diagnostics)
-7. [Permissions and privacy](#7-permissions-and-privacy)
-8. [Streaming services](#8-streaming-services)
-9. [Packaging, updates and where pictures come from](#9-packaging-updates-and-where-pictures-come-from)
+6. [The hand in apps](#6-the-hand-in-apps)
+7. [The hand in Android](#7-the-hand-in-android)
+8. [The on-screen keyboard](#8-the-on-screen-keyboard)
+9. [Connecting, settings, diagnostics](#9-connecting-settings-diagnostics)
+10. [Permissions and privacy](#10-permissions-and-privacy)
+11. [Streaming services](#11-streaming-services)
+12. [Packaging, updates and where pictures come from](#12-packaging-updates-and-where-pictures-come-from)
 
 ## 1. Who owned what before
 
@@ -72,6 +75,9 @@ of BlueZ 5.88, which also explains SYNC and 1+2,
 
 ## 3. Where the plan and the fork disagree
 
+As it was found. Two of these have changed since: one program draws the hand everywhere
+now ([5](#5-the-hand)), and Android has the hand as well ([7](#7-the-hand-in-android)).
+
 1. **There is no "existing CatosTV hand".** The session uses the stock Adwaita
    arrow. The Wii hand therefore ships as an XCursor theme (used by labwc and
    every app that follows the system cursor), and the shell draws the same hand
@@ -104,19 +110,21 @@ of BlueZ 5.88, which also explains SYNC and 1+2,
  hid-wiimote (kernel)          catostv-inputd                             destinations
  ┌───────────────────┐   ┌─────────────────────────────┐
  │ buttons, IR, accel│──▶│ inputd/wiimote.rs           │   shell  ── ShellCommand (nav-*, home, …)
- │ MotionPlus,       │   │  one thread, all devices    │   apps   ── uinput keyboard
- │ Nunchuk, Classic  │   │            │ time + event   │──▶        zwlr_virtual_pointer_v1
- │ rumble, LEDs, bat.│◀──│            ▼                │   Android── the same two, TV keys
- └───────────────────┘   │ catostv_core::wiimote       │   games  ── uinput gamepad (own profile)
-                         │  Seat → Engine per remote   │
+ │ MotionPlus,       │   │  one thread, all devices    │             zwlr_virtual_pointer_v1
+ │ Nunchuk, Classic  │   │            │ time + event   │──▶apps   ── uinput keyboard, touch screen
+ │ rumble, LEDs, bat.│◀──│            ▼                │   Android── the same two, TV keys, and a
+ └───────────────────┘   │ catostv_core::wiimote       │             helper that knows its screen
+                         │  Seat → Engine per remote   │   games  ── uinput gamepad (own profile)
                          │  (pure, no I/O, no clock)   │
-                         └──────────▲──────┬───────────┘
-              control datagrams     │      │ status file
-              (rumble, capture, …)  │      ▼
-                         ┌─────────────────────────────┐
-                         │ catostv-shell: Settings →   │
-                         │ Bluetooth → Wii Remote      │
-                         └─────────────────────────────┘
+                         └──────────▲──────┬───────┬───┘
+              control datagrams     │      │       │ where each hand is
+              (rumble, capture, …)  │      ▼       ▼
+                         ┌────────────────────┐  ┌─────────────────────────────┐
+                         │ catostv-shell:     │  │ catostv-overlay: the hands, │
+                         │ Settings →         │  │ the on-screen keyboard,     │
+                         │ Bluetooth →        │  │ over whatever is in front   │
+                         │ Wii Remote         │  └─────────────────────────────┘
+                         └────────────────────┘
 ```
 
 **One owner per event.** The service grabs the remote's nodes (`EVIOCGRAB`), and
@@ -132,15 +140,17 @@ simulated remote, sensor bar and TV. The device layer (`bin/inputd/wiimote.rs`,
 
 | In front | Buttons | The hand |
 | --- | --- | --- |
-| CatosTV | The shell's own commands (`nav-up`, `select`, `back`, …) | Always, drawn by the shell |
-| A Linux app | Keys from a virtual keyboard | Only with *Mouse* on for this app (Quick settings), or with a profile that wants it |
-| An Android app | The same keyboard with a TV remote's keys | Only with a profile that wants it; Android draws its own arrow |
-| A game with the *Game controller* profile | A virtual Xbox-style controller | No |
+| CatosTV | The shell's own commands (`nav-up`, `select`, `back`, …) | Moves the pointer; A is a click |
+| A website, a Linux app, a Store app | Keys from a virtual keyboard | A finger on a touch screen; the pointer goes along unseen |
+| An Android app | The same keyboard with a TV remote's keys | A finger, or what a TV remote would do there |
+| Anything with the profile *Pointer and mouse* | As above | A mouse |
+| A game with the *Game controller* profile | A virtual Xbox-style controller | None |
 
-**Nothing stays pressed.** Every held key, mouse button, controller button and the
-rumble motor are let go of when the app in front changes, the remote disconnects,
-the profile changes or the service ends. If the service is killed, the kernel does
-it for the keyboard and controller and the compositor for the pointer.
+**Nothing stays pressed.** Every held key, mouse button, finger, controller button and
+the rumble motor are let go of when the app in front changes, the remote disconnects,
+the profile changes or the service ends. If the service is killed, the kernel does it
+for the keyboard, the touch screen and the controller, and the compositor for the
+pointer.
 
 A remote that only falls silent, because a battery fell out or somebody carried it
 away, is reported by Bluetooth after 20 seconds. So a remote that holds something
@@ -152,14 +162,13 @@ waits one second for the answer; if none comes, everything is let go of.
 goes there when the Home button is held for 1.5 seconds.
 
 **Several remotes** (`seat.rs`): up to four, one per player light. Each has its own
-buttons and its own game controller. There is one hand, and it belongs to the remote it
-was last asked for with. Moving a remote asks for it, unless it only drifts, so one that
-is taken up has it at once, and one that lies there never gets it, whatever happens in
-front of it. While somebody points with another remote it takes a press that may need
-the hand, such as OK; the volume, Back or Home leave it to them. If that one sees the
-bar and this one doesn't, the hand stays where it is, and the D-pad of this one puts it
-aside in CatosTV: it would take the selection back. OK on another one that sees the bar
-only brings its hand: it would press what the first one has selected.
+buttons, its own hand, its own finger in apps and its own game controller, and behaves as
+if it were alone. Two things exist only once, the system's pointer and what it selects on
+CatosTV's pages, so one hand leads: the one that was asked for last. Moving a remote asks
+for it, unless it only drifts, so one that is taken up has it at once, and one that lies
+there never gets it. On CatosTV's pages a press with another hand takes the lead first and
+then presses what that hand is on. The D-pad puts all hands aside there, or the pointer
+would take the selection back.
 
 The place of the system's pointer goes from one remote to the next (and stays with the
 seat when a remote is switched off), so that it is put out of sight when an app opens,
@@ -213,22 +222,40 @@ switches it off. With one bar of four left, a note says so once per connection.
 The kernel only reports what has changed. No report means the same picture again, so
 the hand still arrives where the remote points when nothing more comes.
 
-The result goes to the compositor as an absolute position on the chosen display
-through `zwlr_virtual_pointer_v1` (`wlpointer.rs`). A uinput mouse moves by steps and
+The pointer gets the result as an absolute position on the chosen display, through
+`zwlr_virtual_pointer_v1` (`wlpointer.rs`). A uinput mouse moves by steps and
 goes through pointer acceleration, and an absolute uinput device would be a tablet to
 libinput. Its events carry the system's monotonic time, as those of real devices do.
 Firefox relies on that and tells websites, and those made with Vue 2 ignore a click
 that seems older than the button it hits.
 
-**Who draws it.** On CatosTV's own screens the shell draws the hand (`src/hand.rs`),
-so that it turns with the remote, presses, shows its player number and fades, and
-turns the compositor's cursor off meanwhile: there is never a second one. Everywhere
-else the compositor draws the same hand from the cursor theme `CatosTV-Wii`
-(`wiimote/theme.rs`): while a Wii Remote is connected, one line more in labwc's
-`environment` file names that theme, and taking it out again brings back what was
-there. With HDR on, labwc goes by a copy of that file, which gets the line as well.
-The hand is about a tenth of the screen's height, as on the Wii, and follows the
-display's scale.
+**Who draws it.** `catostv-overlay`, a program of its own (`src/overlay.rs`), draws the
+hand of every remote, over Home as over every app. So there is one hand in the code, and
+it looks the same everywhere: the same size (about a tenth of the screen's height, as on
+the Wii), turned with the remote, closed while it presses or holds on to something, with
+its player's number, fading when it goes. Each hand is a small picture on the
+compositor's layer *overlay*, which it moves about and which lets all input through.
+(labwc takes the layer below, *top*, away under full-screen windows.) It is drawn again
+only when it looks different. Without a hand there is nothing on the screen, and a film
+goes straight to the display as before.
+
+`catostv-inputd` tells it where each hand is (`hands.rs`). One message is the whole state
+of a hand, so a lost one doesn't matter, and a hand nobody has spoken of for 1.6 seconds
+goes by itself. CatosTV's pages tell whether there is something to press under the hand
+that leads: if not, it opens.
+
+**The system's pointer** is where the leading hand is, except in Android, and must not
+be seen. It gets a cursor theme of clear pixels, `CatosTV-Unseen` (`wiimote/theme.rs`):
+one line more in labwc's `environment` file, and taking it out again brings back what was
+there. With HDR on, labwc goes by a copy of that file, which gets the line as well. A
+running Firefox had lost its arrow after 40 ms and had it back after 50. Programs for X11
+draw the arrow themselves; the X server hides it for everybody while CatosTV asks it to
+(`x11.rs`).
+
+Whoever moves a mouse or a touchpad gets the arrow back, and the next movement of a
+remote takes it away again (`inputd/mice.rs`). Where the overlay can't draw, the pointer
+itself is the hand, from the theme `CatosTV-Wii`. *Pointer → Wii hand in apps* can turn
+the hand off in apps (an ordinary arrow moves there then) or keep it for mice as well.
 
 **The screensaver** ends with any button and with a movement (`src/pointer.rs`).
 Whoever chooses *Sleep* with the hand still holds the remote, so movements only count
@@ -274,7 +301,150 @@ them.
 **The settings page** says "IR signal detected" or "No IR signal detected", never
 "sensor bar connected": the bar is nothing but two lights.
 
-## 6. Connecting, settings, diagnostics
+## 6. The hand in apps
+
+**The hand is a finger.** Apps know what a finger on a screen means: a tap presses, moving
+drags or scrolls and runs out, holding still is a long press. So A puts a finger down where
+the hand points, and nobody has to know which of these an app will make of it. The finger
+belongs to a virtual touch screen (`touch.rs`, `/dev/uinput`) with one finger for each
+remote. To the compositor it is a real one. It lies over all displays together, so a place
+on one of them is worked out for the whole arrangement (`outputs.rs`).
+
+The pointer goes along unseen with the hand that leads, so what is under it lights up as
+it does under a mouse. While a finger is down it waits where that came down: what
+scrolls by lights up nowhere.
+
+What was found out on the virtual TV, with a real kernel, labwc 0.20.3 and real programs:
+
+* Firefox gets touches. A tap is a click, holding for 1.2 s opens its context menu and is
+  no click, dragging scrolls and runs out, and two hands arrive as two fingers.
+* A program that knows no touch gets a mouse from labwc: a movement, the left button, a
+  drag.
+* mpv makes mouse clicks of touches by itself. It needs `input-builtin-dragging=no`, or a
+  finger would move its window.
+* labwc hides its own pointer at a touch and shows it again when the pointer moves.
+
+Three kinds of windows are treated in their own way:
+
+* **CatTube's own pages** follow the pointer with their selection, like CatosTV's do. A
+  finger that drags would open what it ends on. There A is a click when it is let go of,
+  holding and moving is the wheel, and holding still is *Options* (`gamepad::FOLLOWING`).
+* **The film players** (CatTube's, Catfyn's, the one of Files) were made for OK and the
+  arrows. `player-hand.lua` teaches them a finger: a tap brings the controls, the next one
+  pauses, the bar can be held and moved, lists can be pulled.
+* **The profile *Pointer and mouse*** makes the remote a mouse, with a left and a right
+  button and a wheel. It is for programs that want exactly that.
+
+CatosTV's own pages don't use the finger. There the hand moves and clicks with the
+pointer, as it always did, and a page that is held follows the hand (`src/pointer.rs`):
+the selection goes on by one whenever the hand has come far enough, and the list with it.
+A list that is only pointed at stays where it is, or something else would be under the
+hand a moment later (`src/scroll.rs`).
+
+## 7. The hand in Android
+
+CatosTV installs Android TV, and its apps are made for a remote with arrows. On the
+virtual TV, with Android TV 16 and Jellyfin for Android TV:
+
+| | A finger taps | OK on what has the focus |
+| --- | --- | --- |
+| Android's settings | Opens it | Opens it |
+| The file manager, a web page in an app | Opens it | Opens most of it |
+| A card of the home screen, a profile in Jellyfin's "Who's watching?" | **Nothing happens** | Opens it |
+
+A mouse click does nothing on those cards and profiles either. They are made with the
+toolkit for TV apps (Leanback), so other apps made with it may be the same. Its rows don't
+follow a finger: they move when the focus does.
+
+So there is **a helper inside Android** (`android/hand/Hand.java`, 13 kB, no app and
+nothing to install). It tells what lies under each hand and gives it the focus when A is
+pressed, and the service makes of that what a remote would do (`android_hand.rs`):
+
+* On something that takes the focus, A is OK, and holding A is OK held down.
+* A list that is held follows the hand, by moving the focus.
+* On web pages, sliders, games and apps for phones, where a finger does the right thing,
+  A stays a finger. So it does while the helper isn't there or doesn't answer within a
+  second.
+
+TV apps show what has the focus, not what a hand is on. So the overlay draws a frame in
+the player's colour around that.
+
+The helper uses Android's interface for test programs (`UiAutomation`), which shows the
+places of things on the screen and what they can do. It runs as Android's own user
+`shell`, the one that *adb* uses. Only root can start something in Android's container, so
+a unit does (`catostv-android-hand@.service`), when the service connects to its socket, which
+only the TV account can open. It ends with that connection. Android has only one such
+interface: while a hand is used there, a test program that wants it has to wait.
+
+Worth knowing for whoever works on this:
+
+* All of Android shows in one window, whatever app is in front. CatosTV can't tell them
+  apart from outside.
+* Android draws an arrow where a mouse moves. So nothing moves the pointer there, and there
+  is no second cursor.
+* Android answers questions about an app from a copy, and a web page renews that only
+  while somebody asks. The helper has the copy cleared before it believes it
+  (`clearCache`).
+* A web page inside an app (WebView) is one thing for Android and never says which of its
+  boxes has the focus. Every part of it that is looked at takes 15 to 20 ms on the virtual
+  TV. So the helper looks at what lies under the press first, and goes through the rest
+  only now and then, for 0.3 s at most. In a very large page, a box that wasn't pressed
+  itself may not be found.
+* Game controllers reach Android on a way of their own (`android-pads`), not through the
+  compositor.
+* On an image without Google's services, Android's first screen was LineageOS's own setup.
+  `android-tv-density` switches that off at every start of Android.
+
+## 8. The on-screen keyboard
+
+Websites and apps get the keyboard CatosTV's own pages have. `catostv-overlay` draws it
+(`src/overlay/keyboard.rs`), and its rules are in `app_keyboard.rs`.
+
+**When it opens.** When a press led to a text box. Programs tell the compositor when one of
+their text boxes waits for text (`zwp_input_method_v2`), but they also do that when a window
+comes back to the front or a page puts the cursor somewhere by itself. So a box counts only
+within 2 seconds after a press in the app, and a password box within 8, because many sites
+ask for it on a second page. A click with a real mouse doesn't open it: there is a real
+keyboard, too. In Android the helper tells it. Programs that tell nobody (those for X11,
+such as Steam, and those made with Chromium) get it from **Keyboard** in Quick settings, or
+from a button with the job *On-screen keyboard*, and then it stays until it is closed.
+
+**When it goes.** With Back, *Done* or Return, a press elsewhere in the app, when the text
+box is gone, and with everything that brings CatosTV to the front: Home, Quick settings,
+the volume. And as soon as somebody types on a real keyboard.
+
+**How it types.** As the keys of a keyboard (`zwp_virtual_keyboard_v1`), with the US key map
+and the numbers real keys have. That reaches everything: Wayland programs, X11 programs,
+and Android, which looks at nothing but the numbers. While it is open, the arrows, OK and
+Back of every remote, controller and keyboard work on it: the input method may hold all
+other keyboards, and passes on what it has no use for. In Android controllers are held as
+well, because they have their own way in.
+
+It lies at the bottom, or at the top when the text box is below. The hand presses its keys,
+up to four hands at once.
+
+**Android's own keyboard** ignores a finger, so it couldn't be used with the hand. While the
+helper runs, it is off, and CatosTV's opens in its place. Android switches it on again
+whenever an app is ended and no keyboard is left; the helper looks at each press. When the
+helper ends, Android's keyboard is what it was.
+
+What the trials showed:
+
+* The program that holds the keyboards still sees the keys it pressed itself on a *second*
+  connection, so both are on one.
+* labwc's own key combinations come before all of this. That is good: Home always works.
+* A key that was pressed before it takes hold is let go of afterwards, and that has to be
+  passed on. One that is pressed meanwhile and let go of later gives the program a release
+  without a press. So it holds on until nothing has been pressed for 0.3 s.
+* In Firefox a press next to a text box says "text box" and "no text box" in the same
+  moment, and going from one box to the next says both, too. So it waits 60 ms before it
+  opens and 250 ms before it goes.
+* Return in a form sends it and says nothing about the text box.
+
+What is typed is not kept and not logged, by nobody in this chain. The helper in Android
+doesn't read what is in a text box, only where it is.
+
+## 9. Connecting, settings, diagnostics
 
 **Pairing** (`wii-pair`, `wiimote/pairing.rs`). The helper runs only while the dialog
 *Connect a Wii Remote* is open, at most 45 seconds, and ends when its stdin closes;
@@ -314,11 +484,17 @@ parts and the service's view of them, without addresses. The *Help* page in Sett
 shows the same in plain words and says what is missing. The service's log says when a
 remote comes and goes and what didn't work.
 
-## 7. Permissions and privacy
+## 10. Permissions and privacy
 
 * The service is `catostv-inputd`, which already ran as the TV account with the group
-  `input`. **No new root service.** It reads `/dev/input`, writes `/dev/uinput` and
-  the remote's rumble, all of which that group already could.
+  `input`. It reads `/dev/input`, writes `/dev/uinput` and the remote's rumble, all of
+  which that group already could. `catostv-overlay` is an ordinary program of the TV
+  account.
+* **One thing needs root**: starting the helper in Android's container
+  (`catostv-android-hand@.service`). The unit does only that. It takes no arguments, and
+  the helper itself runs as Android's `shell`, not as root. Its socket can be opened by
+  the TV account alone. What goes through it are places on the screen and what can be done
+  there, never text.
 * The four player lights belong to root. `70-catostv-wiimote.rules` gives the group
   `input` their brightness and nothing else.
 * Opening a service's page in Google Play is a root unit (`catostv-android-store@`),
@@ -326,9 +502,9 @@ remote comes and goes and what didn't work.
   the TV account, with a checked package name.
 * Nothing leaves the TV: no account, no server, no telemetry.
 * Logs name the kind of remote, never its Bluetooth address, and never which buttons
-  were pressed.
+  were pressed or what was typed on the on-screen keyboard.
 
-## 8. Streaming services
+## 11. Streaming services
 
 `catostv_core::providers::PROVIDERS` holds one entry per service: its ways (CatosTV
 app, Android TV app, website), what each needs, the input it takes, the copy
@@ -355,7 +531,7 @@ any other Firefox; CatosTV ships none.
 **What CatosTV doesn't do**: pass itself off as a certified device or another browser,
 ship or change a DRM module, or call a blocked way supported.
 
-## 9. Packaging, updates and where pictures come from
+## 12. Packaging, updates and where pictures come from
 
 * Everything ships in `target-root/`, which the installer, updates and
   `scripts/deploy.sh` copy. No package was added: the kernel driver, BlueZ and
@@ -363,6 +539,10 @@ ship or change a DRM module, or call a blocked way supported.
 * The cursor theme's other names (`pointer`, `text`, …) are links. `wii-cursors` makes
   them in `post-install`, because neither the repository nor an update package
   carries links.
+* The pointer that can't be seen is a second theme, `CatosTV-Unseen`: clear pixels under
+  the same names.
+* The helper in Android is one small `.jar`, built from `android/hand` with Android's own
+  tools (`scripts/build-android-hand.sh`) and no library.
 * **Editions.** CatosTV's update server only has the original's releases. The next one
   would have replaced this fork's programs and taken the Wii Remote away.
   `updates.conf` now names the edition (`edition = wii`), releases can name theirs, and

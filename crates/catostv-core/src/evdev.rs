@@ -5,10 +5,12 @@
 //!
 //! * **Passive.** Devices are opened read-only and not grabbed, so the
 //!   compositor and apps still receive every key. Several readers of one
-//!   evdev node each get their own copy of events. The one exception is
-//!   mouse mode ([`crate::cursor`]): while it is on, keyboards and remotes
-//!   are held ([`Watcher::grab`]) and their keys come as [`DeviceMsg::Raw`]
-//!   so `catostv-inputd` can pass them on; game controllers are never held.
+//!   evdev node each get their own copy of events. There are two exceptions
+//!   ([`Watcher::grab`]). While mouse mode ([`crate::cursor`]) is on,
+//!   keyboards and remotes are held, and their keys come as
+//!   [`DeviceMsg::Raw`] so `catostv-inputd` can pass them on. Game controllers
+//!   are held only while the on-screen keyboard is open over an app
+//!   ([`crate::app_keyboard`]).
 //! * **No ioctl.** Which devices are interesting is decided from sysfs
 //!   (`/sys/class/input/eventN/device/capabilities/{ev,key}`), parsed by
 //!   pure, tested functions.
@@ -514,12 +516,16 @@ impl Watcher {
 
     /// The keyboards and remotes being read (not controllers).
     pub fn keyboards(&self) -> Vec<String> {
-        let mut v: Vec<String> = self
-            .files
-            .iter()
-            .filter(|(_, (_, pad))| !pad)
-            .map(|(id, _)| id.clone())
-            .collect();
+        self.read(false)
+    }
+
+    pub fn controllers(&self) -> Vec<String> {
+        self.read(true)
+    }
+
+    fn read(&self, controllers: bool) -> Vec<String> {
+        let files = self.files.iter().filter(|(_, f)| f.1 == controllers);
+        let mut v: Vec<String> = files.map(|(id, _)| id.clone()).collect();
         v.sort();
         v
     }
@@ -533,15 +539,12 @@ impl Watcher {
             .is_some_and(|keys| keys.iter().any(|w| *w != 0))
     }
 
-    /// Hold (`on`) or let go of a keyboard or remote: while held, only
-    /// this program gets its keys. Controllers are never held.
+    /// Hold (`on`) or let go of a device: while held, only this program gets
+    /// what it says.
     pub fn grab(&self, id: &str, on: bool) -> std::io::Result<()> {
-        let Some((f, pad)) = self.files.get(id) else {
+        let Some((f, _)) = self.files.get(id) else {
             return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
         };
-        if *pad {
-            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-        }
         hold(f, on)
     }
 

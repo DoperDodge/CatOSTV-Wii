@@ -28,7 +28,6 @@ use crate::overlay::Who;
 use crate::typing::{Event, KEY_BACKSPACE, KEY_ENTER, KEY_TAB};
 use crate::wiimote::seat::Id;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 
 /// Seconds after a press in which a text box counts as its work.
 pub const LEADS: f64 = 2.0;
@@ -49,6 +48,9 @@ const MOVES: (f64, f64) = (0.4, 0.1);
 /// never comes up doesn't hold them for ever.
 const QUIET: f64 = 0.3;
 const STUCK: f64 = 3.0;
+/// Ctrl, Shift, Alt and Logo. CatosTV itself uses them to switch between its
+/// screen and the apps, so alone they are no typing yet.
+const MODIFIERS: [u16; 8] = [29, 42, 54, 56, 97, 100, 125, 126];
 
 /// How large it is, and how far from the edge (design units: the display is
 /// 720 high), and what is around its keys.
@@ -444,6 +446,7 @@ impl Keyboard {
                 self.shut();
                 true
             }
+            Role::Typing if MODIFIERS.contains(&code) => false,
             Role::Typing => {
                 self.shut();
                 false
@@ -646,32 +649,34 @@ impl Keyboard {
     }
 }
 
-/// `$XDG_RUNTIME_DIR/catostv-keyboard`: where the keyboard is while it is
-/// open, for `catostv-inputd`: a hand there is a plain finger, and mouse mode
-/// has a break.
-pub fn state_path() -> PathBuf {
-    crate::env::runtime_dir().join("catostv-keyboard")
-}
+/// The display the keyboard is on while it is open, and its left, top, right
+/// and lower side (shares of that).
+pub type Spot = (String, [f64; 4]);
 
-/// Write it: the display, and the sides in shares of it.
-pub fn say(at: Option<(&str, [f64; 4])>) {
-    let path = state_path();
-    let Some((display, [l, t, r, b])) = at else {
-        let _ = std::fs::remove_file(path);
-        return;
-    };
+/// The name of the file in `$XDG_RUNTIME_DIR` with that, for `catostv-inputd`:
+/// a hand there is a plain finger, and mouse mode has a break.
+pub const STATE: &str = "catostv-keyboard";
+
+/// Write it. Empty: it is not open.
+pub fn say(at: Option<&Spot>) {
+    let path = crate::env::runtime_dir().join(STATE);
     let tmp = path.with_extension("tmp");
-    let text = format!("{display} {l:.4} {t:.4} {r:.4} {b:.4}\n");
-    if std::fs::write(&tmp, text).is_ok() {
+    if std::fs::write(&tmp, write(at)).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }
 }
 
-pub fn said() -> Option<(String, [f64; 4])> {
-    parse(&std::fs::read_to_string(state_path()).ok()?)
+pub fn said() -> Option<Spot> {
+    parse(&std::fs::read_to_string(crate::env::runtime_dir().join(STATE)).ok()?)
 }
 
-fn parse(text: &str) -> Option<(String, [f64; 4])> {
+fn write(at: Option<&Spot>) -> String {
+    at.map_or(String::new(), |(display, [l, t, r, b])| {
+        format!("{display} {l:.4} {t:.4} {r:.4} {b:.4}\n")
+    })
+}
+
+fn parse(text: &str) -> Option<Spot> {
     let mut words = text.split_ascii_whitespace();
     let display = words.next()?;
     let sides: Vec<f64> = words.map(|w| w.parse().ok()).collect::<Option<_>>()?;
@@ -1057,8 +1062,9 @@ mod tests {
         let key = |code, down| Event::Key { code, down };
         // Shift, h, i; the last two overlap.
         k.hear(key(42, true), 2.0);
-        assert!(!k.is_open());
+        assert!(k.is_open());
         k.hear(key(35, true), 2.1);
+        assert!(!k.is_open());
         k.hear(key(23, true), 2.2);
         for (code, at) in [(35, 2.25), (42, 2.3), (23, 2.5)] {
             k.hear(key(code, false), at);
@@ -1180,6 +1186,16 @@ mod tests {
         let text = "HDMI-A-1 0.1000 0.5000 0.9000 1.0000\n";
         assert_eq!(parse(text), Some(("HDMI-A-1".into(), sides)));
         for text in ["", "HDMI-A-1", "A 1 2 3", "A 1 2 3 x", "A 1 2 3 4 5"] {
+            assert_eq!(parse(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn where_it_is_can_be_written_down() {
+        let at = ("HDMI-A-1".to_string(), [0.125, 0.5, 0.875, 1.0]);
+        assert_eq!(parse(&write(Some(&at))), Some(at));
+        assert_eq!(parse(&write(None)), None);
+        for text in ["", "HDMI-A-1", "HDMI-A-1 0.1 0.2 0.3", "HDMI-A-1 a b c d"] {
             assert_eq!(parse(text), None, "{text:?}");
         }
     }

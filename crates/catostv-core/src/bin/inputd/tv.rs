@@ -21,7 +21,7 @@ use catostv_core::wiimote::{
     theme::{self, Look},
 };
 use catostv_core::wlpointer::VirtualPointer;
-use catostv_core::{android, apps, bluetooth, compositor, cursor, gamepad, x11};
+use catostv_core::{android, app_keyboard, apps, bluetooth, compositor, cursor, gamepad, x11};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
@@ -53,8 +53,8 @@ pub trait Sink {
     fn pad(&mut self, id: Id, wanted: bool);
     /// Width divided by height of a display.
     fn aspect(&mut self, display: &str) -> Option<f64>;
-    /// This is in front from now on.
-    fn front(&mut self, front: Front);
+    /// This is on the screen from now on.
+    fn screen(&mut self, screen: &Screen);
     /// Things to wait for, and what to do then. Returns whether the displays
     /// may have changed.
     fn fds(&self) -> Vec<RawFd>;
@@ -149,6 +149,8 @@ pub struct Tv {
     /// When to ask for it (again), or to let it go.
     helper_at: Instant,
     android: bool,
+    /// The on-screen keyboard over the app.
+    keyboard: Option<app_keyboard::Spot>,
     /// What they are on, and whose OK is down.
     frames: HashMap<Id, Spot>,
     oks: HashSet<Id>,
@@ -186,6 +188,7 @@ impl Tv {
             helper: None,
             helper_at: now,
             android: false,
+            keyboard: None,
             frames: HashMap::new(),
             oks: HashSet::new(),
             display: String::new(),
@@ -325,6 +328,18 @@ impl Tv {
         }
     }
 
+    /// The hands in Android need to know where the keyboard is, if it is on
+    /// their display.
+    fn place_keyboard(&mut self) {
+        let here = |name: &str| {
+            let p = self.pointer.as_ref();
+            p.is_none_or(|p| p.layout().choose(name) == p.layout().choose(&self.display))
+        };
+        let keyboard = self.keyboard.as_ref().filter(|k| here(&k.0));
+        let at = keyboard.map(|k| k.1);
+        self.reach(|r, now| r.keyboard(at, now));
+    }
+
     fn without_helper(&mut self, why: &io::Error) -> Vec<Do> {
         if why.kind() != io::ErrorKind::UnexpectedEof {
             log(&format!("the hands' helper in Android: {why}"));
@@ -420,6 +435,7 @@ impl Sink for Tv {
     fn act(&mut self, id: Id, out: Out, display: &str) {
         if self.display != display {
             self.display = display.into();
+            self.place_keyboard();
         }
         match out {
             Out::Shell(cmd) => {
@@ -461,9 +477,13 @@ impl Sink for Tv {
             Out::Launch(app) => _ = self.acts.send(Act::Launch(app)),
             Out::Profile(name) => self.note("Wii Remote", &name),
             Out::MouseMode(on) => cursor::set_on(on),
+            Out::Keyboard => self.draw(&News::Keyboard(None)),
             Out::MouseEnds => cursor::end(),
             Out::Key { code, down } => self.key(code, down),
             Out::Mouse { button, down } => {
+                if button == MouseButton::Left && down {
+                    self.draw(&News::Click);
+                }
                 let code = match button {
                     MouseButton::Left => BTN_LEFT,
                     MouseButton::Right => BTN_RIGHT,
@@ -507,8 +527,12 @@ impl Sink for Tv {
         self.pointer()?.layout().aspect(display)
     }
 
-    fn front(&mut self, front: Front) {
-        let android = front == Front::Android;
+    fn screen(&mut self, screen: &Screen) {
+        if self.keyboard != screen.keyboard {
+            self.keyboard.clone_from(&screen.keyboard);
+            self.place_keyboard();
+        }
+        let android = screen.front == Front::Android;
         if android == self.android {
             return;
         }
@@ -609,10 +633,12 @@ pub fn look() -> Screen {
             .map(|p| format!("android-{}", apps::slug(&p)))
             .or_else(uinput::front_app),
     };
+    let keyboard = app_keyboard::said();
     Screen {
         front,
         app,
-        mouse: front == Front::App && cursor::is_on(),
+        mouse: front == Front::App && keyboard.is_none() && cursor::is_on(),
+        keyboard,
         ours: front == Front::App && gamepad::keys_on(),
         follows: front == Front::App
             && uinput::front_window().is_some_and(|w| gamepad::FOLLOWING.contains(&w.as_str())),

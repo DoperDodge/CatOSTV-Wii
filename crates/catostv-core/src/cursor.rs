@@ -118,6 +118,13 @@ impl Told {
         let read = self.at.is_some_and(|t| now.duration_since(t) >= NOTE);
         self.off = (read && !by_user).then_some(now);
     }
+
+    /// It has a break while somebody types, however long that takes.
+    pub fn waits(&mut self, now: Instant) {
+        if let Some(off) = &mut self.off {
+            *off = now;
+        }
+    }
 }
 
 // ----------------------------------------------------------- which apps
@@ -519,6 +526,12 @@ mod tests {
         // On Home for a while.
         told.off(false, at(700));
         assert!(told.on(film(), at(700) + KNOWS));
+        // A long name and a password in between are no such while.
+        told.off(false, at(800));
+        for t in 800..900 {
+            told.waits(at(t));
+        }
+        assert!(!told.on(film(), at(901)));
     }
 
     #[test]

@@ -27,6 +27,10 @@
 //! button, Back ends it) and passes every other key on through its own
 //! keyboard. Controllers move the pointer with the left stick or D-pad.
 //!
+//! While the on-screen keyboard is open over an app
+//! (`catostv_core::app_keyboard`), mouse mode has a break and the controllers
+//! are held: they type on it like every remote, and the app doesn't see them.
+//!
 //! Key Mapper capture (`catostv_core::key_mapper`): while Settings → Key
 //! Mapper waits for a key (the shell keeps `$XDG_RUNTIME_DIR/catostv-key-capture`
 //! fresh) and CatosTV is in front, inputd sends a fresh press to the shell
@@ -55,10 +59,11 @@ use catostv_core::cursor::{self, Click, Clicker, Dir, Motion, Role};
 use catostv_core::evdev::{self, DeviceMsg, ScanNotice, Watcher};
 use catostv_core::gamepad::{self, PadMapper, PadOut};
 use catostv_core::gesture::{self, Detector, Gesture};
+use catostv_core::hands::{self, News};
 use catostv_core::ipc::{self, ShellCommand};
 use catostv_core::process::{Cmd, Runner, SystemRunner};
 use catostv_core::uinput::{self, BTN_LEFT, BTN_RIGHT, Front, VirtualKeyboard, VirtualMouse};
-use catostv_core::{compositor, key_mapper, prefs};
+use catostv_core::{app_keyboard, compositor, key_mapper, prefs};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::{Duration, Instant};
@@ -215,6 +220,29 @@ fn remote_app_in_front() -> bool {
 
 // ------------------------------------------------------------ mouse mode
 
+/// Hold these devices, if they aren't yet. One with a key down waits (holding
+/// it now would leave that key stuck for everyone).
+fn hold_all(watcher: &Watcher, devices: &[String], held: &mut HashSet<String>) {
+    for id in devices {
+        if held.contains(id) || watcher.keys_held(id) {
+            continue;
+        }
+        match watcher.grab(id, true) {
+            Ok(()) => {
+                held.insert(id.clone());
+            }
+            Err(e) => log(&format!("cannot hold {id}: {e}")),
+        }
+    }
+    held.retain(|id| devices.contains(id));
+}
+
+fn let_go(watcher: &Watcher, held: &mut HashSet<String>) {
+    for id in held.drain() {
+        let _ = watcher.grab(&id, false);
+    }
+}
+
 /// How often the mouse mode file is looked at.
 const MOUSE_CHECK: Duration = Duration::from_millis(150);
 /// Pointer updates while it moves (about 120 a second).
@@ -323,7 +351,10 @@ impl Mouse {
             return;
         }
         self.next_check = Some(now + MOUSE_CHECK);
-        let want = cursor::is_on() && uinput::front() == Front::App;
+        let here = cursor::is_on() && uinput::front() == Front::App;
+        // The arrows move on the keyboard then.
+        let waits = here && app_keyboard::said().is_some();
+        let want = here && !waits;
         if want && !self.on {
             if !self.devices() {
                 cursor::set_on(false);
@@ -352,25 +383,10 @@ impl Mouse {
             self.leave(watcher, pads, cursor::has_ended());
         }
         if self.on {
-            self.hold_all(watcher);
+            hold_all(watcher, &watcher.keyboards(), &mut self.held);
+        } else if waits {
+            self.told.waits(now);
         }
-    }
-
-    /// Hold every keyboard and remote not held yet. One with a key down
-    /// waits (holding it now would leave that key stuck for everyone).
-    fn hold_all(&mut self, watcher: &Watcher) {
-        for id in watcher.keyboards() {
-            if self.held.contains(&id) || watcher.keys_held(&id) {
-                continue;
-            }
-            match watcher.grab(&id, true) {
-                Ok(()) => {
-                    self.held.insert(id);
-                }
-                Err(e) => log(&format!("mouse mode: cannot hold {id}: {e}")),
-            }
-        }
-        self.held.retain(|id| watcher.keyboards().contains(id));
     }
 
     /// Mouse mode off: let go of everything. `by_user`: Back, a letter or
@@ -387,9 +403,7 @@ impl Mouse {
                 let _ = k.key(code, false);
             }
         }
-        for id in self.held.drain() {
-            let _ = watcher.grab(&id, false);
-        }
+        let_go(watcher, &mut self.held);
         watcher.set_raw(false);
         for m in pads.values_mut() {
             m.reset();
@@ -431,6 +445,10 @@ impl Mouse {
 
     fn click(&mut self, c: Click) {
         if let Some(m) = self.mouse.as_mut() {
+            if c == Click::Left {
+                // (A text box opens the keyboard only if somebody clicked.)
+                let _ = hands::tell(&News::Click);
+            }
             let _ = m.click(match c {
                 Click::Left => BTN_LEFT,
                 Click::Right => BTN_RIGHT,
@@ -634,6 +652,38 @@ impl Mouse {
     }
 }
 
+// ------------------------------------------------- the on-screen keyboard
+
+/// Controllers while the keyboard is open over an app: they type on it, and
+/// the app doesn't get them.
+#[derive(Default)]
+struct Typing {
+    on: bool,
+    held: HashSet<String>,
+    next_check: Option<Instant>,
+}
+
+impl Typing {
+    fn check(&mut self, watcher: &Watcher, mouse: &mut Mouse, navigates: bool) {
+        let now = Instant::now();
+        if self.next_check.is_some_and(|t| now < t) {
+            return;
+        }
+        self.next_check = Some(now + MOUSE_CHECK);
+        let pads = watcher.controllers();
+        self.on = navigates
+            && !pads.is_empty()
+            && uinput::front() != Front::Shell
+            && app_keyboard::said().is_some()
+            && mouse.devices();
+        if self.on {
+            hold_all(watcher, &pads, &mut self.held);
+        } else {
+            let_go(watcher, &mut self.held);
+        }
+    }
+}
+
 // ------------------------------------------------------- key capture
 
 /// The same key from two of a remote's devices this close together is one
@@ -716,11 +766,13 @@ fn run(watcher: &mut Watcher, dry_run: bool) -> ! {
     let mut next_scan = Instant::now();
     let mut said_none = false;
     let mut mouse = Mouse::default();
+    let mut typing = Typing::default();
     let mut capture = Capture::default();
     loop {
         // Mouse mode follows the shell (never in a dry run).
         if !dry_run {
             mouse.check(watcher, &mut pads);
+            typing.check(watcher, &mut mouse, ui.pad_nav);
         }
         capture.check(watcher, &mut detector);
         if Instant::now() >= next_scan {
@@ -851,12 +903,12 @@ fn run(watcher: &mut Watcher, dry_run: bool) -> ! {
                     // state stays right); over an Android app its output is
                     // dropped and only Guide acts.
                     let outs = m.on_event(event, time);
-                    if over_android() {
+                    if over_android() && !typing.on {
                         if let Some(out) = gamepad::over_android(event) {
                             pad(out, dry_run);
                         }
                     } else {
-                        let keys = remote_app_in_front();
+                        let keys = typing.on || remote_app_in_front();
                         for out in outs {
                             match gamepad::key_for(out).filter(|_| keys && !dry_run) {
                                 Some(code) => mouse.tap(code),
@@ -879,6 +931,7 @@ fn run(watcher: &mut Watcher, dry_run: bool) -> ! {
                 log(&format!("stopped watching {device}: {reason}"));
                 mouse.held.remove(&device);
                 mouse.sticks.remove(&device);
+                typing.held.remove(&device);
                 // A key held on that device will never report its release.
                 detector.reset();
                 pads.remove(&device);
@@ -895,8 +948,8 @@ fn run(watcher: &mut Watcher, dry_run: bool) -> ! {
         let repeats: Vec<PadOut> = pads.values_mut().filter_map(|m| m.tick(now)).collect();
         // A held direction never acts over an Android app, nor in mouse
         // mode (it moves the pointer there).
-        if !repeats.is_empty() && !over_android() && !mouse.on {
-            let keys = remote_app_in_front();
+        if !repeats.is_empty() && (typing.on || !over_android()) && !mouse.on {
+            let keys = typing.on || remote_app_in_front();
             for out in repeats {
                 match gamepad::key_for(out).filter(|_| keys && !dry_run) {
                     Some(code) => mouse.tap(code),

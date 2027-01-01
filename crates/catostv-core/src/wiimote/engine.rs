@@ -22,6 +22,7 @@ use super::config::{Config, HandLook};
 use super::device::{Extension, Node};
 use super::pointer::{Pose, Source, Tracker};
 use super::profile::{Builtin, Hand, Profile, StickUse};
+use crate::app_keyboard;
 use crate::cursor::{Dir, Motion};
 use crate::gamepad::{REPEAT_DELAY, REPEAT_EVERY};
 use crate::input::LONG_PRESS_SECS;
@@ -70,8 +71,11 @@ pub struct Screen {
     pub front: Front,
     /// The app in front, by its id on Home.
     pub app: Option<String>,
-    /// Mouse mode is on for it (`crate::cursor`).
+    /// Mouse mode is on for it (`crate::cursor`). It has a break while the
+    /// keyboard is open: the arrows move on that then.
     pub mouse: bool,
+    /// The on-screen keyboard over the app, while it is open.
+    pub keyboard: Option<app_keyboard::Spot>,
     /// It is one of CatosTV's own remote apps (`gamepad::REMOTE_APPS`).
     pub ours: bool,
     /// Its window is one of `gamepad::FOLLOWING`.
@@ -86,6 +90,7 @@ impl Default for Screen {
             front: Front::Shell,
             app: None,
             mouse: false,
+            keyboard: None,
             ours: false,
             follows: false,
             aspect: 16.0 / 9.0,
@@ -201,6 +206,8 @@ pub enum Out {
     Hand(Option<HandState>),
     /// Mouse mode for the app in front.
     MouseMode(bool),
+    /// Open the on-screen keyboard over the app, or close it.
+    Keyboard,
     /// It is off, with Back.
     MouseEnds,
     /// Open an app on Home.
@@ -450,11 +457,12 @@ impl Engine {
         if self.screen.aspect != screen.aspect {
             self.tracker.configure(&self.config.pointer, screen.aspect);
         }
-        let only_shape = Screen {
+        let same = Screen {
             aspect: screen.aspect,
+            keyboard: screen.keyboard.clone(),
             ..self.screen.clone()
         } == *screen;
-        if only_shape {
+        if same {
             self.screen = screen.clone();
         } else {
             out = self.release(now);
@@ -923,6 +931,13 @@ impl Engine {
             // mouse mode is on.
             Action::Pointer if self.screen.front == Front::App && !self.points() => {
                 out.push(Out::MouseMode(!self.screen.mouse));
+                Holding::Nothing
+            }
+            // (CatosTV's own pages have theirs.)
+            Action::Keyboard => {
+                if self.screen.front != Front::Shell {
+                    out.push(Out::Keyboard);
+                }
                 Holding::Nothing
             }
             Action::Pointer => {
@@ -1930,7 +1945,9 @@ const AXES: [PadAxis; 6] = [
 mod tests {
     use super::super::sim::{Remote, Room, Somebody};
     use super::*;
-    use crate::cursor::{KEY_BACK, KEY_COMPOSE, KEY_ENTER, KEY_ESC, KEY_F2, KEY_MENU, KEY_UP};
+    use crate::cursor::{
+        KEY_BACK, KEY_COMPOSE, KEY_ENTER, KEY_ESC, KEY_F2, KEY_MENU, KEY_RIGHT, KEY_UP,
+    };
 
     const DT: f64 = 0.01;
 
@@ -3470,6 +3487,83 @@ mod tests {
 
     /// Battery bars switch themselves off, others lose their power with the
     /// TV: who turns mouse mode on with the D-pad then gets to use it.
+    #[test]
+    fn the_keyboard_takes_no_hand_away() {
+        let keyboard = Some(("HDMI-A-1".to_string(), [0.2, 0.6, 0.8, 1.0]));
+        for mouse in [false, true] {
+            let before = in_app("firefox", mouse);
+            let open = Screen {
+                keyboard: keyboard.clone(),
+                ..in_app("firefox", false)
+            };
+            let mut rig = Rig::new(Config::default(), before.clone());
+            rig.point(0.5, 0.7);
+            for screen in [open.clone(), before.clone(), open.clone()] {
+                rig.all();
+                rig.show(screen);
+                assert_eq!(rig.pointer(), vec![], "{mouse}");
+                assert!(rig.e.hand().is_some(), "{mouse}");
+                rig.tap(Button::A);
+                assert!(taps(&mut rig), "{mouse}");
+            }
+            // B is Back there, never the end of mouse mode.
+            rig.tap(Button::B);
+            assert_eq!(rig.did(), key(KEY_ESC));
+        }
+        // What is held while it opens stays held: another hand may have
+        // opened it.
+        let mut rig = Rig::new(Config::default(), in_app("firefox", false));
+        rig.point(0.5, 0.3);
+        rig.down(Button::A);
+        rig.all();
+        rig.show(Screen {
+            keyboard: keyboard.clone(),
+            ..in_app("firefox", false)
+        });
+        assert_eq!(rig.did(), vec![]);
+        rig.up(Button::A);
+        assert_eq!(rig.did(), vec![Out::Finger(None)]);
+        // The arrows that move the pointer in mouse mode move on the keys.
+        let mut rig = Rig::new(Config::default(), in_app("firefox", true));
+        rig.room.off = true;
+        rig.run(0.5);
+        rig.tap(Button::Right);
+        assert!(rig.e.hand().is_some());
+        rig.show(Screen {
+            keyboard,
+            ..in_app("firefox", false)
+        });
+        assert!(rig.e.hand().is_none());
+        rig.all();
+        rig.tap(Button::Right);
+        rig.tap(Button::A);
+        assert_eq!(rig.did(), [key(KEY_RIGHT), key(KEY_ENTER)].concat());
+        rig.show(in_app("firefox", true));
+        rig.tap(Button::Right);
+        assert!(rig.e.hand().is_some());
+        assert_eq!(rig.did(), vec![]);
+    }
+
+    #[test]
+    fn a_button_can_open_the_keyboard_over_an_app() {
+        let mut c = Config::default();
+        let bindings = &mut c.get_mut("standard").unwrap().bindings;
+        bindings.retain(|b| b.trigger != Trigger::press(&[Button::One]));
+        bindings.push(Binding {
+            trigger: Trigger::press(&[Button::One]),
+            action: Action::Keyboard,
+        });
+        for (screen, opens) in [
+            (in_app("firefox", false), true),
+            (on_android(), true),
+            (in_shell(), false),
+        ] {
+            let mut rig = Rig::new(c.clone(), screen);
+            rig.tap(Button::One);
+            assert_eq!(rig.did().contains(&Out::Keyboard), opens);
+        }
+    }
+
     #[test]
     fn mouse_mode_goes_by_what_the_remote_does_now() {
         let mut rig = Rig::new(Config::default(), in_shell());

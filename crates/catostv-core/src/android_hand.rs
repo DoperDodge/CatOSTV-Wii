@@ -11,6 +11,9 @@
 //! helper isn't there, a finger stays a finger. It also tells when a press led
 //! to a text box, for the keyboard.
 //!
+//! The on-screen keyboard over an app is no business of Android's: a hand there
+//! is a plain finger, and the helper doesn't hear of it.
+//!
 //! [`Reach`] is where that is decided. The engine's fingers and the helper's
 //! lines go in with a time in seconds, [`Do`]s come out; there are no devices
 //! and no clock. [`Helper`] is the line to it.
@@ -115,6 +118,7 @@ pub struct Reach {
     hands: BTreeMap<Id, Hand>,
     /// It spoke of a text box.
     text: bool,
+    keyboard: Option<Spot>,
 }
 
 fn place(word: &str, n: Id, at: (f64, f64)) -> Do {
@@ -153,7 +157,7 @@ impl Reach {
     /// (`engine::Out::Finger`).
     pub fn finger(&mut self, n: Id, at: Option<(f64, f64)>, now: f64) -> Vec<Do> {
         let mut out = Vec::new();
-        let ready = self.ready;
+        let ready = self.ready && !at.is_some_and(|at| within(self.keyboard, at));
         let Some(h) = self.hands.get_mut(&n) else {
             out.push(Do::Finger(n, at));
             return out;
@@ -219,11 +223,34 @@ impl Reach {
         out
     }
 
-    /// The helper hears where a hand is, unless it just did.
+    /// The keyboard is there now, or nowhere.
+    pub fn keyboard(&mut self, at: Option<Spot>, now: f64) -> Vec<Do> {
+        let mut out = Vec::new();
+        if self.keyboard != at {
+            self.keyboard = at;
+            for n in self.hands.keys().copied().collect::<Vec<_>>() {
+                self.tell(n, now, &mut out);
+            }
+        }
+        out
+    }
+
+    /// The helper hears where a hand is, unless it just did, or that it is on
+    /// the keyboard now.
     fn tell(&mut self, n: Id, now: f64, out: &mut Vec<Do>) {
+        let keyboard = self.keyboard;
         let Some(h) = self.hands.get_mut(&n).filter(|_| self.ready) else {
             return;
         };
+        if h.types(keyboard) {
+            if h.told.take().is_some() {
+                out.push(Do::Say(format!("off {n}")));
+            }
+            if let Under::Spot(_) = std::mem::replace(&mut h.under, Under::Finger) {
+                out.push(Do::Frame(n, None));
+            }
+            return;
+        }
         let Some(word) = h.word() else {
             return;
         };
@@ -263,6 +290,8 @@ impl Reach {
             return out;
         };
         match (words[0], &words[2..]) {
+            // (Too late: it is on the keyboard by now.)
+            ("spot", _) if h.told.is_none() => {}
             ("spot", rest) => {
                 let under = match rest {
                     [] => Under::Nothing,
@@ -405,12 +434,18 @@ impl Reach {
             .filter_map(|h| h.press.and_then(Press::due));
         let moves = (self.hands.values())
             .filter(|h| self.ready && h.told != Some(h.at) && h.word().is_some())
+            .filter(|h| !h.types(self.keyboard))
             .map(|h| h.told_at + EVERY);
         presses.chain(moves).min_by(f64::total_cmp)
     }
 }
 
 impl Hand {
+    /// It is on the keyboard, and not busy with something in the app.
+    fn types(&self, keyboard: Option<Spot>) -> bool {
+        self.word() == Some("at") && within(keyboard, self.at)
+    }
+
     /// How the helper is told where it is now, if that is of any use.
     fn word(&self) -> Option<&'static str> {
         match self.press {
@@ -463,6 +498,10 @@ fn touch(n: Id, from: (f64, f64), up: bool, now: f64, out: &mut Vec<Do>) -> Opti
         true => Press::Tap { until: now + TAP },
         false => Press::Finger,
     })
+}
+
+fn within(spot: Option<Spot>, (x, y): (f64, f64)) -> bool {
+    spot.is_some_and(|[l, t, r, b]| (l..r).contains(&x) && (t..b).contains(&y))
 }
 
 /// Nothing of it stays down.
@@ -737,6 +776,58 @@ mod tests {
             r.hand(1, Some((0.21, 0.33)), 1.6),
             [say("at 1 0.2100 0.3300")]
         );
+    }
+
+    #[test]
+    fn on_the_keyboard_a_hand_is_a_finger() {
+        let mut r = on_a_card();
+        let keys = Some([0.2, 0.2, 0.8, 0.6]);
+        // It opens under the hand.
+        assert_eq!(r.keyboard(keys, 1.0), [say("off 1"), Do::Frame(1, None)]);
+        assert_eq!(r.keyboard(keys, 1.1), []);
+        assert_eq!(r.heard("spot 1 0.28 0.22 0.41 0.51", 1.1), [], "too late");
+        let q = Some((0.4, 0.4));
+        assert_eq!(r.hand(1, q, 1.2), []);
+        assert_eq!(r.next(), None);
+        for at in [q, None] {
+            assert_eq!(r.finger(1, at, 1.3), [Do::Finger(1, at)]);
+        }
+        // Next to it, and under it once it is gone, is the app.
+        let beside = Some((0.1, 0.1));
+        assert_eq!(r.hand(1, beside, 2.0), [say("at 1 0.1000 0.1000")]);
+        assert_eq!(
+            r.heard("spot 1 0.0 0.0 0.15 0.15", 2.1),
+            [Do::Frame(1, Some([0.0, 0.0, 0.15, 0.15]))]
+        );
+        assert_eq!(r.finger(1, beside, 2.2), []);
+        assert_eq!(r.finger(1, None, 2.3), [say("aim 1 0.1000 0.1000")]);
+        r.heard("aimed 1 ok", 2.4);
+        assert_eq!(r.hand(1, Some(AT), 3.0), [say("off 1"), Do::Frame(1, None)]);
+        assert_eq!(r.keyboard(None, 3.1), [say("at 1 0.3450 0.3300")]);
+    }
+
+    #[test]
+    fn what_began_in_the_app_goes_on_over_the_keyboard() {
+        let mut r = on_a_card();
+        r.finger(1, Some(AT), 1.0);
+        r.finger(1, Some((0.345, 0.4)), 1.1);
+        r.heard("held 1 list", 1.15);
+        assert_eq!(r.keyboard(Some([0.1, 0.5, 0.9, 1.0]), 1.2), []);
+        assert_eq!(
+            r.finger(1, Some((0.345, 0.7)), 1.3),
+            [say("drag 1 0.3450 0.7000")]
+        );
+        assert_eq!(r.finger(1, None, 1.4), [say("drop 1")]);
+        assert_eq!(
+            r.hand(1, Some((0.345, 0.7)), 1.5),
+            [say("off 1"), Do::Frame(1, None)]
+        );
+        // And the other way round: no list is taken along from there.
+        let (q, up) = (Some((0.3, 0.6)), Some((0.3, 0.3)));
+        r.finger(1, q, 2.0);
+        r.heard("spot 1 0.28 0.22 0.41 0.51", 2.1);
+        assert_eq!(r.finger(1, up, 2.2), [Do::Finger(1, up)]);
+        assert_eq!(r.finger(1, None, 2.3), [Do::Finger(1, None)]);
     }
 
     #[test]

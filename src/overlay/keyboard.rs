@@ -8,7 +8,7 @@ use super::{Painter, Shown};
 use crate::canvas::{Canvas, ease_out};
 use crate::raster::{Area, Painting};
 use crate::{i18n, theme, widgets};
-use catostv_core::app_keyboard::{self, Do, HEIGHT, Keyboard, On, PADDING, Place, WIDTH};
+use catostv_core::app_keyboard::{self, Do, HEIGHT, Keyboard, On, PADDING, Place, Spot, WIDTH};
 use catostv_core::hands::{self, News};
 use catostv_core::osk::{At, KeyCap};
 use catostv_core::outputs::{Layout, Output};
@@ -138,7 +138,7 @@ pub(super) struct Panel {
     /// What is where on it.
     on: BTreeMap<Who, On>,
     /// What the service was told.
-    said: Option<(String, [f64; 4])>,
+    said: Option<Spot>,
 }
 
 fn towards(v: &mut f32, to: f32, step: f64) -> bool {
@@ -196,6 +196,7 @@ impl Panel {
     /// Returns whether it matters where the pointer is.
     pub fn told(&mut self, news: &News, now: f64) -> bool {
         match *news {
+            News::Click if uinput::front() == Front::Shell => return false,
             News::Click => self.rules.click(now),
             News::Text(text) => self.rules.in_android(text, now),
             News::Keyboard(open) => self.rules.ask(open, now),
@@ -333,10 +334,7 @@ impl Panel {
             Some((o.name.clone(), [x / w, y / h, (x + kw) / w, (y + kh) / h]))
         });
         if at != self.said {
-            app_keyboard::say(
-                at.as_ref()
-                    .map(|(display, sides)| (display.as_str(), *sides)),
-            );
+            app_keyboard::say(at.as_ref());
             self.said = at;
         }
     }

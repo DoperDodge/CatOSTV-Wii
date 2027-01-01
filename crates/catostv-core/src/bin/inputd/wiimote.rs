@@ -92,13 +92,14 @@ enum Changed {
     Screen,
 }
 
-/// The files the shell and Android's watcher write (`look`).
-const SCREEN_FILES: [&str; 6] = [
+/// The files the shell, the keyboard and Android's watcher write (`look`).
+const SCREEN_FILES: [&str; 7] = [
     "catostv-front",
     "catostv-front-app",
     "catostv-front-window",
     "catostv-pointer",
     "catostv-pad-keys",
+    catostv_core::app_keyboard::STATE,
     "android-top",
 ];
 
@@ -595,7 +596,7 @@ impl<S: Sink> Service<S> {
             // Presses wait in the device while the keyboard is made.
             self.sink.active(true);
             self.look(now);
-            self.sink.front(self.seat.current_screen().front);
+            self.sink.screen(self.seat.current_screen());
         }
         // It connects because somebody has pressed a button on it.
         let outs = self.seat.with(id, now, |e| e.is_there());
@@ -1013,11 +1014,10 @@ impl<S: Sink> Service<S> {
                 .unwrap_or(self.seat.current_screen().aspect),
         };
         if screen != *self.seat.current_screen() {
-            let front = screen.front;
             let outs = self.seat.screen(screen, now);
             self.act(outs);
             // (Whatever was held was let go of where it was held.)
-            self.sink.front(front);
+            self.sink.screen(self.seat.current_screen());
             self.news = true;
         }
     }
@@ -1451,10 +1451,10 @@ mod tests {
         fn aspect(&mut self, _: &str) -> Option<f64> {
             Some(16.0 / 9.0)
         }
-        fn front(&mut self, front: Front) {
+        fn screen(&mut self, screen: &Screen) {
             let mut l = self.0.borrow_mut();
             let before = l.outs.len();
-            l.fronts.push((front, before));
+            l.fronts.push((screen.front, before));
         }
         fn fds(&self) -> Vec<RawFd> {
             Vec::new()

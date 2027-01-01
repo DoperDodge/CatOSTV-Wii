@@ -152,6 +152,8 @@ pub enum Action {
     Recenter,
     /// Hand pointer on or off in the app in front.
     Pointer,
+    /// The on-screen keyboard over the app in front, open or closed.
+    Keyboard,
     NextProfile,
     /// A keyboard key (evdev code).
     Key(u16),
@@ -200,7 +202,7 @@ impl Group {
         use Action::*;
         match self {
             Self::Navigation => vec![Select, Back, Options, Up, Down, Left, Right],
-            Self::System => vec![Home, Quick, Power, NextProfile],
+            Self::System => vec![Home, Quick, Power, Keyboard, NextProfile],
             Self::Media => vec![
                 PlayPause, Stop, Rewind, Forward, Previous, Next, VolumeUp, VolumeDown, Mute,
             ],
@@ -294,7 +296,7 @@ pub const KEYS: &[(u16, &str)] = &[
 ];
 
 /// The actions written as one word.
-const WORDS: [(Action, &str, &str); 28] = [
+const WORDS: [(Action, &str, &str); 29] = [
     (Action::Up, "up", "Up"),
     (Action::Down, "down", "Down"),
     (Action::Left, "left", "Left"),
@@ -322,6 +324,7 @@ const WORDS: [(Action, &str, &str); 28] = [
     (Action::Grab, "grab", "Scroll by hand"),
     (Action::Recenter, "recenter", "Centre the pointer"),
     (Action::Pointer, "pointer", "Hand pointer on / off"),
+    (Action::Keyboard, "keyboard", "On-screen keyboard"),
     (Action::NextProfile, "next-profile", "Next button profile"),
 ];
 

@@ -257,9 +257,11 @@ impl Seat {
             if request == Request::Arrows {
                 // Somebody chooses with the D-pad. The others' hands would
                 // take that back with the next tremor.
-                for r in self.remotes.iter_mut().filter(|r| r.id != id) {
-                    let aside = r.engine.step_aside();
-                    outs.extend(aside.into_iter().map(|out| (r.id, out)));
+                let others = self.remotes.iter_mut().filter(|r| r.id != id);
+                let aside: Vec<(Id, Vec<Out>)> =
+                    others.map(|r| (r.id, r.engine.step_aside())).collect();
+                for (id, o) in aside {
+                    outs.extend(self.shared(id, o));
                 }
             }
             if self.owner == Some(id) {
@@ -594,6 +596,31 @@ mod tests {
                 assert!((at.0 - x).abs() < 0.03, "{at:?}");
                 assert!(matches!(first, Some((_, Out::Move { .. }))), "{outs:?}");
             }
+        }
+    }
+
+    /// Somebody's arrows put the other one's hand aside, and it lets go.
+    #[test]
+    fn what_a_hand_let_go_of_can_be_pressed_again() {
+        let (mut rig, mut sims) = two(in_app("vlc", false));
+        rig.run(&[(1, &sims[0]), (2, &sims[1])], 0.5);
+        let right = |down| Out::Mouse {
+            button: MouseButton::Right,
+            down,
+        };
+        assert!(did(&rig.button(1, Button::One, true)).contains(&right(true)));
+        assert!(did(&rig.button(2, Button::Down, true)).contains(&right(false)));
+        rig.button(2, Button::Down, false);
+        rig.button(1, Button::One, false);
+        for (s, x) in sims.iter_mut().zip([0.5, 0.9]) {
+            s.aim_at(&rig.room, x, 0.3);
+        }
+        rig.run(&[(1, &sims[0]), (2, &sims[1])], 0.5);
+        for id in [1, 2] {
+            let mut outs = rig.button(id, Button::One, true);
+            outs.extend(rig.button(id, Button::One, false));
+            let clicks = did(&outs);
+            assert!(clicks.ends_with(&[right(true), right(false)]), "{clicks:?}");
         }
     }
 
@@ -1525,6 +1552,7 @@ mod tests {
                     Out::Key { code, down: d } => down.insert(format!("key {code}"), *d),
                     Out::Mouse { button, down: d } => down.insert(format!("{button:?}"), *d),
                     Out::Finger(at) => down.insert(format!("finger {id}"), at.is_some()),
+                    Out::Lost => down.insert(format!("finger {id}"), false),
                     Out::Drag { .. } => down.insert(format!("page {id}"), true),
                     Out::DragEnd => down.insert(format!("page {id}"), false),
                     Out::Pad { button, down: d } => down.insert(format!("{id} {button:?}"), *d),
@@ -1538,6 +1566,8 @@ mod tests {
             assert!(down.is_empty(), "{down:?} stays down: {story:?}");
             let holds = |id| rig.seat.engine(id).is_some_and(|e| e.holds());
             assert!(!holds(1) && !holds(2), "{story:?}");
+            let counted = rig.seat.down.iter().find(|(_, n)| **n > 0);
+            assert_eq!(counted, None, "nobody holds it: {story:?}");
 
             // Home leads home, pressed or held, with each remote.
             if rig.seat.current_screen().front == Front::Shell {

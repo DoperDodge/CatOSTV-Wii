@@ -149,6 +149,23 @@ fn acts(rx: Receiver<Act>) {
     }
 }
 
+/// Who holds OK. It is one key, down as long as anybody holds it: the hands in
+/// Android, or buttons (`None`, which the remotes have counted already).
+#[derive(Debug, Default)]
+struct Holders(HashSet<Option<Id>>);
+
+impl Holders {
+    /// Whether the key goes down or up with that.
+    fn changes(&mut self, hand: Option<Id>, down: bool) -> bool {
+        let before = self.0.is_empty();
+        match down {
+            true => _ = self.0.insert(hand),
+            false => _ = self.0.remove(&hand),
+        }
+        before != self.0.is_empty()
+    }
+}
+
 /// The compositor, `/dev/uinput`, the program that draws the hands, and the
 /// shell.
 pub struct Tv {
@@ -178,9 +195,9 @@ pub struct Tv {
     android: bool,
     /// The on-screen keyboard over the app.
     keyboard: Option<app_keyboard::Spot>,
-    /// What they are on, and whose OK is down.
+    /// What they are on.
     frames: HashMap<Id, Spot>,
-    oks: HashSet<Id>,
+    ok: Holders,
     display: String,
     start: Instant,
     acts: Sender<Act>,
@@ -217,7 +234,7 @@ impl Tv {
             android: false,
             keyboard: None,
             frames: HashMap::new(),
-            oks: HashSet::new(),
+            ok: Holders::default(),
             display: String::new(),
             start: now,
             acts: tx,
@@ -303,6 +320,13 @@ impl Tv {
         }
     }
 
+    /// OK, pressed by a hand in Android or with a button.
+    fn ok(&mut self, hand: Option<Id>, down: bool) {
+        if self.ok.changes(hand, down) {
+            self.key(KEY_ENTER, down);
+        }
+    }
+
     // ------------------------------------------------- inside Android
 
     /// Seconds, for who has no clock.
@@ -327,16 +351,7 @@ impl Tv {
                     let display = self.display.clone();
                     self.touch(id, at, &display);
                 }
-                Do::Ok(id, down) => {
-                    let before = self.oks.is_empty();
-                    match down {
-                        true => _ = self.oks.insert(id),
-                        false => _ = self.oks.remove(&id),
-                    }
-                    if before != self.oks.is_empty() {
-                        self.key(KEY_ENTER, down);
-                    }
-                }
+                Do::Ok(id, down) => self.ok(Some(id), down),
                 Do::Frame(id, spot) => {
                     match spot {
                         Some(s) => _ = self.frames.insert(id, s),
@@ -435,7 +450,7 @@ impl Sink for Tv {
             self.keys = None;
             self.pointer = None;
             self.pads.clear();
-            self.oks.clear();
+            self.ok = Holders::default();
             self.helper_at = Instant::now() + HELPER_RESTS;
             return;
         }
@@ -499,6 +514,9 @@ impl Sink for Tv {
             }
             Out::Finger(at) if self.android => self.reach(|r, now| r.finger(id, at, now)),
             Out::Finger(at) => self.touch(id, at, display),
+            Out::Lost if self.android => self.reach(|r, _| r.lost(id)),
+            // (The compositor knows no finger that only goes away.)
+            Out::Lost => self.touch(id, None, display),
             Out::Raise(cmd) => _ = self.acts.send(Act::Raise(cmd)),
             Out::Home => _ = self.acts.send(Act::Raise(ShellCommand::Home)),
             Out::Launch(app) => _ = self.acts.send(Act::Launch(app)),
@@ -506,12 +524,16 @@ impl Sink for Tv {
             Out::MouseMode(on) => cursor::set_on(on),
             Out::Keyboard => self.draw(&News::Keyboard(None)),
             Out::MouseEnds => cursor::end(),
-            Out::Key { code, down } => {
-                self.key(code, down);
-                if self.android && code == KEY_ENTER && !down {
+            Out::Key {
+                code: KEY_ENTER,
+                down,
+            } => {
+                self.ok(None, down);
+                if self.android && !down {
                     self.reach(|r, _| r.ok());
                 }
             }
+            Out::Key { code, down } => self.key(code, down),
             Out::Mouse { button, down } => {
                 if button == MouseButton::Left && down {
                     self.draw(&News::Click);
@@ -681,6 +703,18 @@ pub fn look() -> Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn somebody_elses_ok_does_not_end_a_long_press() {
+        let mut ok = Holders::default();
+        assert!(ok.changes(Some(1), true));
+        for who in [None, Some(2)] {
+            assert!(!ok.changes(who, true) && !ok.changes(who, false));
+        }
+        assert!(ok.changes(Some(1), false));
+        // Whoever it was has let go already.
+        assert!(!ok.changes(Some(1), false));
+    }
 
     #[test]
     fn a_look_that_labwc_did_not_take_comes_up_again() {

@@ -223,6 +223,16 @@ impl Reach {
         out
     }
 
+    /// The finger is gone without having been let go of: no press.
+    pub fn lost(&mut self, n: Id) -> Vec<Do> {
+        let mut out = Vec::new();
+        match self.hands.get_mut(&n) {
+            Some(h) => end(n, h.press.take(), &mut out),
+            None => out.push(Do::Finger(n, None)),
+        }
+        out
+    }
+
     /// OK of a remote was let go of, without a hand: the helper sees to the
     /// text box that this may have led to, too.
     pub fn ok(&self) -> Vec<Do> {
@@ -420,6 +430,8 @@ impl Reach {
                     }
                     Some(Press::Aims { from, up, .. }) => touch(n, from, up, now, &mut out),
                     Some(Press::Takes { from, at, .. }) => {
+                        // It may take hold of the list yet.
+                        out.push(Do::Say(format!("drop {n}")));
                         out.extend([Do::Finger(n, Some(from)), Do::Finger(n, Some(at))]);
                         Some(Press::Finger)
                     }
@@ -765,6 +777,51 @@ mod tests {
         assert_eq!(outs[..2], [Do::Ok(1, true), Do::Ok(1, false)]);
     }
 
+    /// Android leaves the front while A is down, somebody takes the D-pad, or
+    /// the remote is silent.
+    #[test]
+    fn a_press_that_is_cut_short_is_none() {
+        let mut r = on_a_card();
+        let stages: [(&str, f64, Vec<Do>); 6] = [
+            ("", 0.1, vec![]),
+            ("aimed 1 ok", 0.5, vec![Do::Ok(1, false)]),
+            ("aimed 1 short", 0.5, vec![]),
+            ("aimed 1 click", 0.5, vec![]),
+            ("aimed 1 touch", 0.5, vec![Do::Finger(1, None)]),
+            ("held 1 list", 0.5, vec![say("drop 1")]),
+        ];
+        for (i, (line, held, want)) in stages.into_iter().enumerate() {
+            let t = 10.0 * i as f64;
+            r.finger(1, Some(AT), t);
+            r.tick(t + held);
+            if line.starts_with("held") {
+                r.finger(1, Some((0.32, 0.33)), t + held);
+            }
+            r.heard(line, t + held);
+            assert_eq!(r.lost(1), want, "{line:?}");
+            // The answer comes too late, or never; and A goes up at last.
+            assert_eq!(r.heard("aimed 1 ok", t + 1.0), [], "{line:?}");
+            assert_eq!(r.tick(t + 5.0), [], "{line:?}");
+            r.hand(1, Some(AT), t + 5.5);
+        }
+    }
+
+    /// The app took so long that a finger does it. Then the answer comes.
+    #[test]
+    fn a_list_that_answers_too_late_is_let_go_of() {
+        let mut r = on_a_card();
+        r.finger(1, Some(AT), 1.0);
+        r.finger(1, Some((0.32, 0.33)), 1.1);
+        let outs = r.tick(1.1 + PATIENCE);
+        assert_eq!(outs[0], say("drop 1"));
+        assert_eq!(
+            outs[1..3],
+            [Do::Finger(1, Some(AT)), Do::Finger(1, Some((0.32, 0.33)))]
+        );
+        assert_eq!(r.heard("held 1 list", 3.0), []);
+        assert_eq!(r.finger(1, None, 3.1), [Do::Finger(1, None)]);
+    }
+
     #[test]
     fn a_hand_that_holds_ok_down_still_points() {
         let mut r = on_a_card();
@@ -1017,6 +1074,10 @@ mod tests {
                     1 => r.hand(1, Some(at), t),
                     2 => r.tick(t),
                     3 if dice(20) == 0 => r.gone(t),
+                    3 if down => {
+                        down = false;
+                        r.lost(1)
+                    }
                     _ => r.heard(lines[dice(lines.len() as u64) as usize], t),
                 };
                 follow(outs);

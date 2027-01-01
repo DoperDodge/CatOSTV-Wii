@@ -184,6 +184,10 @@ pub enum Out {
     /// The hand's finger touches the screen here, or moves there; `None` = it
     /// lifts.
     Finger(Option<(f64, f64)>),
+    /// The finger is gone without having been lifted: the button is still
+    /// down, but the app or the hand is not there any more. That is no press,
+    /// for everybody who can tell the difference.
+    Lost,
     /// Wheel notches, up is positive.
     Wheel(i32),
     /// Scroll with the hand: shares of the screen, right and down are
@@ -1182,6 +1186,12 @@ impl Engine {
                     out.push(Out::Key { code, down: false });
                 }
             }
+            Holding::Finger { .. }
+            | Holding::Grab {
+                moved: true,
+                finger: true,
+                ..
+            } => out.push(Out::Finger(None)),
             what => self.end(what, now, out),
         }
         self.show_look(out);
@@ -1200,13 +1210,13 @@ impl Engine {
                 down: false,
             }),
             Holding::Steer(d) => self.steer.release(d, now),
-            Holding::Finger { .. } => out.push(Out::Finger(None)),
+            Holding::Finger { .. } => out.push(Out::Lost),
             Holding::Grab {
                 moved: true,
                 finger,
                 ..
             } => out.push(match finger {
-                true => Out::Finger(None),
+                true => Out::Lost,
                 false => Out::DragEnd,
             }),
             Holding::Nothing
@@ -1571,16 +1581,13 @@ impl Engine {
                     });
                     h.what = Holding::Nothing;
                 }
-                Holding::Finger { .. } => {
-                    out.push(Out::Finger(None));
-                    h.what = Holding::Nothing;
-                }
-                Holding::Grab {
+                Holding::Finger { .. }
+                | Holding::Grab {
                     moved: true,
                     finger: true,
                     ..
                 } => {
-                    out.push(Out::Finger(None));
+                    out.push(Out::Lost);
                     h.what = Holding::Nothing;
                 }
                 Holding::Grab { at, moved, .. } => {
@@ -2115,6 +2122,7 @@ mod tests {
                 Out::Drag { .. } => ("page".into(), true),
                 Out::DragEnd => ("page".into(), false),
                 Out::Finger(at) => ("finger".into(), at.is_some()),
+                Out::Lost => ("finger".into(), false),
                 _ => continue,
             };
             down.retain(|d| *d != name);
@@ -3106,7 +3114,7 @@ mod tests {
             rig.r.yaw = 1.2;
             rig.run(1.0);
             let did = rig.did();
-            assert_eq!(did[0], Out::Finger(None), "{note}");
+            assert_eq!(did[0], Out::Lost, "{note}");
             assert_eq!(did[1..], if android { vec![] } else { vec![Out::Park] });
             rig.up(Button::A);
             assert_eq!(rig.did(), vec![], "{note}");

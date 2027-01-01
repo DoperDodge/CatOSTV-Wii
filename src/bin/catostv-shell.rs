@@ -220,8 +220,8 @@ struct Watch {
     /// Mouse mode was on when the app was last in front (Back in the app
     /// turns it off): what the Control Center's Mouse button shows.
     mouse_live: bool,
-    /// The keyboard opens as soon as the app is in front again.
-    keyboard: bool,
+    /// The keyboard opens as soon as this app is in front again.
+    keyboard: Option<String>,
     /// Last time the shell drew a frame; old = the shell is hidden.
     last_frame: Option<Instant>,
     /// Or it has switched the display off (`ShellApp::blank_since`).
@@ -289,7 +289,10 @@ impl Watch {
     /// The on-screen keyboard was asked for, and the app can be typed in now.
     /// `keys`: CatosTV's own window still has them.
     fn opens_keyboard(&mut self, front: uinput::Front, keys: bool) -> bool {
-        front != uinput::Front::Shell && !keys && std::mem::take(&mut self.keyboard)
+        // (The app may have ended meanwhile.)
+        self.keyboard
+            .take_if(|app| self.foreground.as_ref() != Some(app));
+        front != uinput::Front::Shell && !keys && self.keyboard.take().is_some()
     }
 
     /// Somebody presses something, and the display comes on.
@@ -3765,7 +3768,10 @@ impl ShellApp {
                     self.tell_apps();
                 }
             }
-            Effect::AppKeyboard => lock(&self.watch).keyboard = true,
+            Effect::AppKeyboard => {
+                let mut w = lock(&self.watch);
+                w.keyboard = w.foreground.clone();
+            }
             Effect::AppWindow(action) => {
                 use catostv_core::toplevel::WindowAction;
                 let closes = action == WindowAction::Close;
@@ -6466,16 +6472,23 @@ mod tests {
     #[test]
     fn the_keyboard_waits_for_the_app() {
         use uinput::Front;
+        let app = Some("firefox".to_string());
         let mut w = Watch {
-            keyboard: true,
+            foreground: app.clone(),
+            keyboard: app.clone(),
             ..Watch::default()
         };
         assert!(!w.opens_keyboard(Front::Shell, true));
         assert!(!w.opens_keyboard(Front::App, true), "not in front yet");
         assert!(w.opens_keyboard(Front::App, false));
         assert!(!w.opens_keyboard(Front::App, false), "only once");
-        w.keyboard = true;
-        assert!(w.opens_keyboard(Front::Android, false));
+        // The app ends before it is there: that was it, for the next one and
+        // for itself.
+        w.keyboard = app.clone();
+        w.foreground = None;
+        assert!(!w.opens_keyboard(Front::Shell, true));
+        w.foreground = app;
+        assert!(!w.opens_keyboard(Front::App, false));
     }
 
     /// The shell as it runs, without a screen: frame after frame, with what is

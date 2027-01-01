@@ -43,6 +43,7 @@
 //! events with [`Instant`] when `read()` returns instead; the delay is far
 //! below the gesture thresholds.
 
+use crate::gamepad::{ABS_HAT0X, ABS_HAT0Y, ABS_X, ABS_Y};
 use crate::gesture::{BackKey, KeyAction, KeyClass, KeyEvent};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -530,13 +531,17 @@ impl Watcher {
         v
     }
 
-    /// Is any key of this device down right now? Holding a device with a
-    /// key down would leave that key stuck for everyone else.
-    pub fn keys_held(&self, id: &str) -> bool {
-        self.files
-            .get(id)
-            .and_then(|(f, _)| keys_down(f))
-            .is_some_and(|keys| keys.iter().any(|w| *w != 0))
+    /// Is anything of this device pressed or pushed right now? Holding it
+    /// then would leave that stuck for everyone else.
+    pub fn is_used(&self, id: &str) -> bool {
+        let Some((f, gamepad)) = self.files.get(id) else {
+            return false;
+        };
+        keys_down(f).is_some_and(|keys| keys.iter().any(|w| *w != 0))
+            || *gamepad
+                && PUSHED
+                    .iter()
+                    .any(|&a| abs_info(f, a).is_some_and(|i| is_pushed(a, i[0], i[1], i[2])))
     }
 
     /// Hold (`on`) or let go of a device: while held, only this program gets
@@ -669,9 +674,30 @@ fn abs_range(file: &File, abs: u16) -> Option<(i32, i32)> {
         .map(|i| (i[1], i[2]))
 }
 
+/// A controller's sticks, triggers and D-pad.
+const PUSHED: [u16; 8] = [
+    ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_HAT0X, ABS_HAT0Y,
+];
+
+/// Is this axis away from where it rests? That is its middle, but a trigger
+/// (Z and RZ, which are the right stick on some) rests at its lower end.
+fn is_pushed(abs: u16, value: i32, min: i32, max: i32) -> bool {
+    /// Of the way to the end: a worn-out stick doesn't come back further.
+    const RESTS: f64 = 0.25;
+    let half = (f64::from(max) - f64::from(min)) / 2.0;
+    if half <= 0.0 {
+        return false;
+    }
+    let at = (f64::from(value) - f64::from(min)) / half - 1.0;
+    let trigger = matches!(abs, ABS_Z | ABS_RZ) && at < RESTS - 1.0;
+    at.abs() > RESTS && !trigger
+}
+
 /// Controller sticks reported in mouse mode: left X / Y, right X / Y.
 const ABS_RX: u16 = 0x03;
 const ABS_RY: u16 = 0x04;
+const ABS_Z: u16 = 0x02;
+const ABS_RZ: u16 = 0x05;
 
 /// What a reader thread knows about its device and the watcher.
 struct Reader {
@@ -707,7 +733,7 @@ fn captured(ev: &RawEvent, device: &str) -> Option<DeviceMsg> {
 
 /// Reader thread body: blocking reads until error/EOF.
 fn read_device(file: Arc<File>, ctx: Reader) {
-    use crate::gamepad::{ABS_X, ABS_Y, EV_ABS, PadEvent, stick_dir};
+    use crate::gamepad::{EV_ABS, PadEvent, stick_dir};
     let Reader {
         id,
         gamepad,
@@ -877,6 +903,32 @@ mod tests {
         let ev = parse_key_bitmap(AT_KBD_EV);
         assert!(has_key(&ev, EV_KEY));
         assert!(!has_key(&parse_key_bitmap("4"), EV_KEY)); // EV_REL only
+    }
+
+    #[test]
+    fn a_stick_that_is_pushed_is_told_from_one_at_rest() {
+        // An Xbox controller, and a D-pad that reports 0 to 255.
+        for (abs, rest, pushed, (min, max)) in [
+            (
+                ABS_X,
+                [0, 2900, -3000].as_slice(),
+                [32767, -32768, 15000],
+                (-32768, 32767),
+            ),
+            (ABS_RY, &[128, 120, 140], [255, 0, 190], (0, 255)),
+            (ABS_HAT0X, &[0], [1, -1, 1], (-1, 1)),
+            // A trigger; the same axis as the right stick of another one.
+            (ABS_RZ, &[0, 3], [1023, 300, 800], (0, 1023)),
+            (ABS_Z, &[128, 0], [255, 60, 200], (0, 255)),
+        ] {
+            for &v in rest {
+                assert!(!is_pushed(abs, v, min, max), "{abs}: {v}");
+            }
+            for v in pushed {
+                assert!(is_pushed(abs, v, min, max), "{abs}: {v}");
+            }
+        }
+        assert!(!is_pushed(ABS_X, 7, 0, 0), "an axis without a range");
     }
 
     #[test]

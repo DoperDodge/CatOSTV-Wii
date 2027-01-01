@@ -220,11 +220,11 @@ fn remote_app_in_front() -> bool {
 
 // ------------------------------------------------------------ mouse mode
 
-/// Hold these devices, if they aren't yet. One with a key down waits (holding
-/// it now would leave that key stuck for everyone).
+/// Hold these devices, if they aren't yet. One with a key down or a stick
+/// pushed waits (holding it now would leave that stuck for everyone).
 fn hold_all(watcher: &Watcher, devices: &[String], held: &mut HashSet<String>) {
     for id in devices {
-        if held.contains(id) || watcher.keys_held(id) {
+        if held.contains(id) || watcher.is_used(id) {
             continue;
         }
         match watcher.grab(id, true) {

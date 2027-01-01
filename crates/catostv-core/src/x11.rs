@@ -7,7 +7,8 @@
 //!   left behind.
 //! * Their windows ([`windows`]): which process one belongs to, whether its
 //!   size may be changed, and what it says it is. The compositor passes none
-//!   of that on.
+//!   of that on. And only an X11 program can say where one of them should be
+//!   ([`put`]).
 //!
 //! Just enough of the X11 protocol for that, without a library.
 
@@ -19,16 +20,22 @@ use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_millis(500);
 
-const QUERY_EXTENSION: u8 = 98;
-const GET_INPUT_FOCUS: u8 = 43;
+const CONFIGURE_WINDOW: u8 = 12;
+const GET_GEOMETRY: u8 = 14;
 const INTERN_ATOM: u8 = 16;
+const GET_ATOM_NAME: u8 = 17;
 const GET_PROPERTY: u8 = 20;
+const GET_INPUT_FOCUS: u8 = 43;
+const QUERY_EXTENSION: u8 = 98;
 /// Requests of the XFIXES extension (version 4 and later).
 const FIXES_VERSION: u8 = 0;
 const FIXES_HIDE_CURSOR: u8 = 29;
 /// Of X-Resource: which client a window belongs to; its process.
 const RES_CLIENT_IDS: u8 = 4;
 const RES_PID: u32 = 2;
+/// Of RANDR (version 1.5 and later): where the screens are.
+const RANDR_VERSION: u8 = 0;
+const RANDR_MONITORS: u8 = 42;
 
 /// Names every X server knows by number.
 const WM_NAME: u32 = 39;
@@ -91,28 +98,66 @@ fn hide_on(s: UnixStream) -> Result<Hidden> {
 pub enum Kind {
     /// The window of a program.
     Normal,
-    /// A dialog, a splash screen, a box with tools.
-    Small,
+    /// It asks something.
+    Dialog,
+    /// A picture while a program starts. It has no title.
+    Splash,
+    /// A box with tools, a message in the corner: it has a place of its own.
+    Aside,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Area {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
 }
 
 /// An X11 program's window.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Window {
+    /// Its number on the X server.
+    pub id: u32,
     /// What the compositor calls its app.
     pub class: String,
     pub title: String,
     pub pid: Option<u32>,
-    /// It is made for one size.
-    pub fixed: bool,
+    /// The one size it is made for.
+    pub fixed: Option<(i32, i32)>,
     /// Older programs don't say.
     pub kind: Option<Kind>,
     /// It belongs to another window.
     pub belongs: bool,
+    /// The compositor is to draw a title for it. (Steam does that itself.)
+    pub titled: bool,
+    pub at: Area,
+    /// The screen it is on.
+    pub screen: Area,
 }
 
-/// The windows there are now. Only while the server runs ([`is_running`]).
+/// The windows there are now, the oldest first. Only while the server runs
+/// ([`is_running`]).
 pub fn windows() -> Result<Vec<Window>> {
     windows_on(connect()?)
+}
+
+/// Move a window, as the program it belongs to would. The compositor has the
+/// last word.
+pub fn put(window: u32, x: i32, y: i32) -> Result<()> {
+    put_on(connect()?, window, x, y)
+}
+
+fn put_on(s: UnixStream, window: u32, x: i32, y: i32) -> Result<()> {
+    let mut server = Server::on(s)?;
+    // Which values follow: the first two, x and y.
+    let mut ask = vec![CONFIGURE_WINDOW, 0, 5, 0];
+    for n in [window, 0b11, x as u32, y as u32] {
+        ask.extend(n.to_le_bytes());
+    }
+    // It only answers if that went wrong; this one it always does.
+    ask.extend([GET_INPUT_FOCUS, 0, 1, 0]);
+    server.ask(&ask).map(drop)
 }
 
 fn windows_on(s: UnixStream) -> Result<Vec<Window>> {
@@ -120,9 +165,10 @@ fn windows_on(s: UnixStream) -> Result<Vec<Window>> {
     let list = x.atom("_NET_CLIENT_LIST")?;
     let name = x.atom("_NET_WM_NAME")?;
     let kind = x.atom("_NET_WM_WINDOW_TYPE")?;
-    let normal = x.atom("_NET_WM_WINDOW_TYPE_NORMAL")?;
+    let frame = x.atom("_MOTIF_WM_HINTS")?;
     // (Without it nothing is said about processes.)
     let resources = x.extension("X-Resource").ok();
+    let screens = x.screens()?;
     let all = numbers(&x.property(x.root, list)?);
     let mut found = Vec::new();
     for id in all {
@@ -136,19 +182,22 @@ fn windows_on(s: UnixStream) -> Result<Vec<Window>> {
             }
             let kinds = numbers(&x.property(id, kind)?);
             let hints = numbers(&x.property(id, WM_NORMAL_HINTS)?);
+            let at = x.area(id)?;
             Ok(Window {
+                id,
                 // "instance\0class\0"
                 class: text(class.split(|b| *b == 0).nth(1).unwrap_or_default()),
                 title: text(title.split(|b| *b == 0).next().unwrap_or_default()),
                 pid: resources.and_then(|r| x.process(r, id).ok().flatten()),
-                fixed: is_fixed(&hints),
-                kind: (!kinds.is_empty()).then(|| match kinds.contains(&normal) {
-                    true => Kind::Normal,
-                    false => Kind::Small,
-                }),
+                fixed: fixed(&hints),
+                // The one it would like best comes first.
+                kind: kinds.iter().find_map(|k| called(&x.name(*k).ok()?)),
                 belongs: numbers(&x.property(id, WM_TRANSIENT_FOR)?)
                     .first()
-                    .is_some_and(|w| *w != 0),
+                    .is_some_and(|w| ![0, id, x.root].contains(w)),
+                titled: titled(&numbers(&x.property(id, frame)?)),
+                at,
+                screen: screen_of(at, &screens),
             })
         };
         found.extend(look());
@@ -156,14 +205,43 @@ fn windows_on(s: UnixStream) -> Result<Vec<Window>> {
     Ok(found)
 }
 
-/// `WM_NORMAL_HINTS`: flags, place, size, the smallest size, the largest.
-fn is_fixed(hints: &[u32]) -> bool {
+/// A type of window by its name. (KDE has some of its own.)
+fn called(name: &str) -> Option<Kind> {
+    Some(match name.strip_prefix("_NET_WM_WINDOW_TYPE_")? {
+        "NORMAL" => Kind::Normal,
+        "DIALOG" => Kind::Dialog,
+        "SPLASH" => Kind::Splash,
+        _ => Kind::Aside,
+    })
+}
+
+/// `_MOTIF_WM_HINTS`: what is given, what it can do, what it wants around it
+/// (everything; or an edge, …, a title).
+fn titled(hints: &[u32]) -> bool {
     match hints {
-        [flags, _, _, _, _, min_w, min_h, max_w, max_h, ..] => {
-            flags & SIZES == SIZES && *max_w > 0 && (min_w, min_h) == (max_w, max_h)
-        }
-        _ => false,
+        [given, _, wants, ..] => given & 2 == 0 || wants & 1 != 0 || wants & 0b1010 == 0b1010,
+        _ => true,
     }
+}
+
+/// `WM_NORMAL_HINTS`: flags, place, size, the smallest size, the largest.
+fn fixed(hints: &[u32]) -> Option<(i32, i32)> {
+    match *hints {
+        [flags, _, _, _, _, min_w, min_h, max_w, max_h, ..]
+            if flags & SIZES == SIZES && max_w > 0 && (min_w, min_h) == (max_w, max_h) =>
+        {
+            Some((max_w as i32, max_h as i32))
+        }
+        _ => None,
+    }
+}
+
+/// The one its middle is on. The first one, if it is on none.
+fn screen_of(at: Area, screens: &[Area]) -> Area {
+    let (x, y) = (at.x + at.w / 2, at.y + at.h / 2);
+    let on = |s: &&Area| (s.x..s.x + s.w).contains(&x) && (s.y..s.y + s.h).contains(&y);
+    let screen = screens.iter().find(on).or(screens.first());
+    screen.copied().unwrap_or_default()
 }
 
 /// This session's.
@@ -234,6 +312,18 @@ impl Server {
         number(&answer, 8).ok_or_else(|| Error::msg("an X server without names"))
     }
 
+    fn name(&mut self, atom: u32) -> Result<String> {
+        let mut ask = vec![GET_ATOM_NAME, 0, 2, 0];
+        ask.extend(atom.to_le_bytes());
+        let answer = self.ask(&ask)?;
+        let len = usize::from(u16::from_le_bytes([answer[8], answer[9]]));
+        Ok(answer[32..]
+            .iter()
+            .take(len)
+            .map(|b| char::from(*b))
+            .collect())
+    }
+
     /// Empty if the window doesn't have it.
     fn property(&mut self, window: u32, name: u32) -> Result<Vec<u8>> {
         let mut ask = vec![GET_PROPERTY, 0, 6, 0];
@@ -244,6 +334,32 @@ impl Server {
         // So many units of 8, 16 or 32 bits.
         let len = number(&answer, 16).unwrap_or_default() as usize * usize::from(answer[1]) / 8;
         Ok(answer[32..].iter().take(len).copied().collect())
+    }
+
+    /// Where a window is. None of them is in a frame here, so that says it.
+    fn area(&mut self, window: u32) -> Result<Area> {
+        let mut ask = vec![GET_GEOMETRY, 0, 2, 0];
+        ask.extend(window.to_le_bytes());
+        area(&self.ask(&ask)?, 12).ok_or_else(|| Error::msg("a window that is nowhere"))
+    }
+
+    /// Where the screens are.
+    fn screens(&mut self) -> Result<Vec<Area>> {
+        let randr = self.extension("RANDR")?;
+        self.ask(&[randr, RANDR_VERSION, 3, 0, 1, 0, 0, 0, 5, 0, 0, 0])?;
+        let mut ask = vec![randr, RANDR_MONITORS, 3, 0];
+        ask.extend(self.root.to_le_bytes());
+        // Only those that are lit.
+        ask.extend([1, 0, 0, 0]);
+        let answer = self.ask(&ask)?;
+        let (mut found, mut at) = (Vec::new(), 32);
+        // Name, two switches, how many outputs; the area; its size in
+        // millimetres; the outputs.
+        while let (Some(screen), Some(more)) = (area(&answer, at + 8), number(&answer, at + 4)) {
+            found.push(screen);
+            at += 24 + 4 * (more >> 16) as usize;
+        }
+        Ok(found)
     }
 
     /// The process of a window.
@@ -282,6 +398,18 @@ fn named(request: u8, name: &str) -> Vec<u8> {
 fn number(bytes: &[u8], at: usize) -> Option<u32> {
     let four = bytes.get(at..at + 4)?;
     Some(u32::from_le_bytes([four[0], four[1], four[2], four[3]]))
+}
+
+/// Four numbers of 16 bits.
+fn area(bytes: &[u8], at: usize) -> Option<Area> {
+    let (place, size) = (number(bytes, at)?, number(bytes, at + 4)?);
+    let signed = |n: u32| i32::from(n as u16 as i16);
+    Some(Area {
+        x: signed(place),
+        y: signed(place >> 16),
+        w: (size & 0xffff) as i32,
+        h: (size >> 16) as i32,
+    })
 }
 
 fn numbers(bytes: &[u8]) -> Vec<u32> {
@@ -372,13 +500,15 @@ mod tests {
     /// Windows, as Steam, an old game and an installer have them.
     #[test]
     fn windows_say_what_they_are() {
-        const NAMES: [&str; 6] = [
+        const NAMES: [&str; 8] = [
+            "_MOTIF_WM_HINTS",
             "_NET_CLIENT_LIST",
             "_NET_WM_NAME",
             "_NET_WM_WINDOW_TYPE",
             "_NET_WM_WINDOW_TYPE_NORMAL",
             "_NET_WM_WINDOW_TYPE_DIALOG",
-            "",
+            "_NET_WM_WINDOW_TYPE_NOTIFICATION",
+            "_KDE_NET_WM_WINDOW_TYPE_OVERRIDE",
         ];
         let atom = |name: &str| 500 + NAMES.iter().position(|n| *n == name).unwrap() as u32;
         let words = |w: &[u32]| {
@@ -394,24 +524,37 @@ mod tests {
             (h[5], h[6], h[7], h[8]) = (min[0], min[1], max[0], max[1]);
             words(&h)
         };
-        let normal = words(&[atom("_NET_WM_WINDOW_TYPE_NORMAL")]);
+        // (Without a frame, KDE's own word says first.)
+        let normal = words(&[
+            atom("_KDE_NET_WM_WINDOW_TYPE_OVERRIDE"),
+            atom("_NET_WM_WINDOW_TYPE_NORMAL"),
+        ]);
         let of = move |window: u32, name: u32| match (window, name) {
-            (0x4a5, n) if n == atom("_NET_CLIENT_LIST") => words(&[7, 8, 9, 10]),
+            (0x4a5, n) if n == atom("_NET_CLIENT_LIST") => words(&[7, 8, 9, 10, 11]),
             (7, WM_CLASS) => text("steamwebhelper\0steam\0"),
             (7, n) if n == atom("_NET_WM_NAME") => text("Steam – Anmelden"),
             (7, WM_NAME) => text("?"),
             (7, n) if n == atom("_NET_WM_WINDOW_TYPE") => normal.clone(),
             (7, WM_NORMAL_HINTS) => hints(0x30, [700, 440], [700, 440]),
+            (7, n) if n == atom("_MOTIF_WM_HINTS") => words(&[2, 0, 0, 0, 0]),
+            (8, n) if n == atom("_MOTIF_WM_HINTS") => words(&[3, 1, 1, 0, 0]),
             (8, WM_CLASS) => text("game.exe\0game.exe\0"),
             (8, WM_NAME) => text("Red Alert\0"),
             (8, WM_NORMAL_HINTS) => hints(0x30, [640, 480], [0, 0]),
-            (10, n) if n == atom("_NET_WM_WINDOW_TYPE") => {
-                words(&[atom("_NET_WM_WINDOW_TYPE_DIALOG")])
-            }
+            (10, n) if n == atom("_NET_WM_WINDOW_TYPE") => words(&[
+                atom("_NET_WM_WINDOW_TYPE_DIALOG"),
+                atom("_NET_WM_WINDOW_TYPE_NORMAL"),
+            ]),
             (10, WM_TRANSIENT_FOR) => words(&[8]),
             (10, WM_NORMAL_HINTS) => hints(0x10, [300, 200], [300, 200]),
+            (11, n) if n == atom("_NET_WM_WINDOW_TYPE") => {
+                words(&[atom("_NET_WM_WINDOW_TYPE_NOTIFICATION")])
+            }
+            // For the root window: for the whole program, that is.
+            (11, WM_TRANSIENT_FOR) => words(&[0x4a5]),
             _ => (0, vec![]),
         };
+        let short = |n: [i16; 4]| n.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<u8>>();
         let (ours, run) = serve(move |asks| {
             let n = |i: usize| number(asks, 4 * i).unwrap();
             let name = || {
@@ -420,10 +563,44 @@ mod tests {
             };
             match (asks[0], asks[1]) {
                 (QUERY_EXTENSION, _) => {
-                    assert_eq!(name(), "X-Resource");
-                    says(&[u32::from_le_bytes([1, 150, 0, 0])], &[])
+                    let major = match name() {
+                        "X-Resource" => 150,
+                        "RANDR" => 139,
+                        other => panic!("{other}"),
+                    };
+                    says(&[u32::from_le_bytes([1, major, 0, 0])], &[])
+                }
+                (139, RANDR_VERSION) => says(&[1, 6], &[]),
+                // The laptop's own screen, with two outputs, and the TV.
+                (139, RANDR_MONITORS) => {
+                    assert_eq!((n(1), n(2)), (0x4a5, 1));
+                    let all = [
+                        words(&[70, 0x2_0001]).1,
+                        short([-1366, 0, 1366, 768]),
+                        words(&[310, 170, 61, 62]).1,
+                        words(&[71, 0x1_0000]).1,
+                        short([0, 0, 1920, 1080]),
+                        words(&[1200, 680, 63]).1,
+                    ];
+                    says(&[0, 2, 3], &all.concat())
+                }
+                (GET_GEOMETRY, _) => {
+                    let at = match n(1) {
+                        7 => [0, 0, 1920, 1080],
+                        8 => [-1366, 0, 640, 480],
+                        _ => [5000, 30, 300, 200],
+                    };
+                    let at = words(&numbers(&short(at))).1;
+                    says(
+                        &[0x4a5, number(&at, 0).unwrap(), number(&at, 4).unwrap()],
+                        &[],
+                    )
                 }
                 (INTERN_ATOM, _) => says(&[atom(name())], &[]),
+                (GET_ATOM_NAME, _) => {
+                    let name = NAMES[n(1) as usize - 500];
+                    says(&[name.len() as u32], name.as_bytes())
+                }
                 // Window 9 closes in this moment.
                 (GET_PROPERTY, _) if n(1) == 9 => {
                     let mut a = says(&[], &[]);
@@ -445,25 +622,74 @@ mod tests {
             }
         });
         let found = windows_on(ours).unwrap();
+        let area = |x, y, w, h| Area { x, y, w, h };
+        let (tv, laptop) = (area(0, 0, 1920, 1080), area(-1366, 0, 1366, 768));
         let steam = Window {
+            id: 7,
             class: "steam".into(),
             title: "Steam – Anmelden".into(),
             pid: Some(4711),
-            fixed: true,
+            fixed: Some((700, 440)),
             kind: Some(Kind::Normal),
             belongs: false,
+            titled: false,
+            at: tv,
+            screen: tv,
         };
         let game = Window {
+            id: 8,
             class: "game.exe".into(),
             title: "Red Alert".into(),
+            titled: true,
+            at: area(-1366, 0, 640, 480),
+            screen: laptop,
             ..Window::default()
         };
         let asks = Window {
-            kind: Some(Kind::Small),
+            id: 10,
+            kind: Some(Kind::Dialog),
             belongs: true,
+            titled: true,
+            at: area(5000, 30, 300, 200),
+            // (It is on none of them.)
+            screen: laptop,
             ..Window::default()
         };
-        assert_eq!(found, [steam, game, asks]);
+        let message = Window {
+            id: 11,
+            kind: Some(Kind::Aside),
+            belongs: false,
+            ..asks.clone()
+        };
+        assert_eq!(found, [steam, game, asks, message]);
+        run.join().unwrap();
+    }
+
+    #[test]
+    fn a_window_is_put_where_it_should_be() {
+        let answers = |error: u8| {
+            serve(move |asks| match asks[0] {
+                CONFIGURE_WINDOW if error == 0 => vec![],
+                CONFIGURE_WINDOW => {
+                    let mut a = says(&[], &[]);
+                    (a[0], a[1]) = (0, error);
+                    a
+                }
+                _ => says(&[], &[]),
+            })
+        };
+        let (ours, run) = answers(0);
+        put_on(ours, 0x140_0036, 290, -5).unwrap();
+        let asked = run.join().unwrap();
+        let numbers = |i: usize| number(&asked[1], 4 * i).unwrap();
+        assert_eq!(asked[1][..4], [12, 0, 5, 0]);
+        assert_eq!(
+            [1, 2, 3, 4].map(numbers),
+            [0x140_0036, 3, 290, -5i32 as u32]
+        );
+        // It has closed meanwhile.
+        let (ours, run) = answers(3);
+        assert!(put_on(ours, 7, 0, 0).is_err());
         run.join().unwrap();
     }
 

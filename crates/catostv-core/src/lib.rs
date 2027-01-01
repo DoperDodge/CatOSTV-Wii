@@ -46,6 +46,7 @@ pub mod input;
 pub mod key_mapper;
 pub mod osk;
 
+pub mod backdrop;
 pub mod cursor;
 pub mod evdev;
 pub mod fdpass;

@@ -2,12 +2,14 @@
 <!--
   CatosTV appliance compositor configuration (installed system).
 
-  labwc must stay invisible: no panels, menus, decorations or workspace
-  popups ever reach the TV user.
+  labwc must stay invisible: no panels, menus or workspace popups ever reach
+  the TV user. All that is seen of it is the title above a small window, which
+  closes it.
 
     desktop 1 "CatosTV"  catostv-shell
-    desktop 2 "App"    the running app, maximized and undecorated
-
+    desktop 2 "App"    the running apps: each fills the TV, without a title.
+                       Dialogs, and windows that are made for one size, keep
+                       theirs, in the middle, with a title and an X.
 
   DO NOT remove the reserved W-A-F11 / W-A-F12 bindings: the shell presses
   them with `wtype` to switch desktops (crates/catostv-core/src/compositor.rs).
@@ -29,11 +31,26 @@
   </desktops>
 
   <theme>
-    <!-- No window decorations: apps draw edge to edge. Close and Mouse
-         live in CatosTV's Control Center, usable with a remote. -->
+    <!-- /usr/local/share/themes/CatosTV: the title of small windows. -->
+    <name>CatosTV</name>
+    <cornerRadius>10</cornerRadius>
+    <titlebar>
+      <layout>:close</layout>
+      <showTitle>yes</showTitle>
+    </titlebar>
+    <font place="ActiveWindow"><name>sans</name><size>13</size></font>
+    <font place="InactiveWindow"><name>sans</name><size>13</size></font>
+    <!-- Nothing around an app that fills the TV: it draws edge to edge. Close
+         and Mouse live in CatosTV's Control Center, usable with a remote. -->
     <keepBorder>no</keepBorder>
     <maximizedDecoration>none</maximizedDecoration>
   </theme>
+
+  <!-- Small windows come up in the middle (a dialog: in the middle of the
+       window it belongs to). -->
+  <placement>
+    <policy>center</policy>
+  </placement>
 
   <keyboard>
     <!-- HOME always belongs to CatosTV, even if a running app is frozen. -->
@@ -166,10 +183,38 @@
        desktop right-click menu (Terminal / Reconfigure / Exit). Clicks inside
        app windows are unaffected. -->
   <mouse>
+    <!-- Not for the plain window behind a small one (catostv_core::backdrop):
+         it would come to the front. -->
     <context name="Client">
+      <mousebind button="Left" action="Press">
+        <action name="If">
+          <query identifier="catostv-backdrop" />
+          <else><action name="Focus" /><action name="Raise" /></else>
+        </action>
+      </mousebind>
+      <mousebind button="Middle" action="Press">
+        <action name="If">
+          <query identifier="catostv-backdrop" />
+          <else><action name="Focus" /><action name="Raise" /></else>
+        </action>
+      </mousebind>
+      <mousebind button="Right" action="Press">
+        <action name="If">
+          <query identifier="catostv-backdrop" />
+          <else><action name="Focus" /><action name="Raise" /></else>
+        </action>
+      </mousebind>
+    </context>
+    <!-- The title of a small window. The Wii hand counts as the left button
+         here, as every touch on it does. -->
+    <context name="TitleBar">
       <mousebind button="Left" action="Press"><action name="Focus" /><action name="Raise" /></mousebind>
-      <mousebind button="Middle" action="Press"><action name="Focus" /><action name="Raise" /></mousebind>
-      <mousebind button="Right" action="Press"><action name="Focus" /><action name="Raise" /></mousebind>
+    </context>
+    <context name="Title">
+      <mousebind button="Left" action="Drag"><action name="Move" /></mousebind>
+    </context>
+    <context name="Close">
+      <mousebind button="Left" action="Click"><action name="Close" /></mousebind>
     </context>
     <context name="Root">
       <mousebind button="Left" action="Press"><action name="None" /></mousebind>
@@ -179,40 +224,36 @@
   </mouse>
 
   <windowRules>
-    <!-- Every normal app window: App desktop, maximized, no decorations
-         (the Control Center's app row replaces window buttons).
-         Maximize (not ToggleFullscreen) is idempotent, so apps that start
-         fullscreen themselves (Firefox kiosk, Steam) are not toggled back
-         to windowed. Apps that support it get a fullscreen flag in apps.toml. -->
-    <windowRule identifier="*" type="normal">
-      <!-- Android (Waydroid) windows go to the App desktop WITHOUT switching
-           to it: Android may open or re-open a window on its own (boot,
-           crash, updater) and must never pull the TV away from CatosTV. The
-           shell switches desktops itself when you open an Android app.
-           Waydroid's app ids: "waydroid.<package>" (multi-window) and
-           "Waydroid" (full UI); matching is case-insensitive. -->
-      <action name="If">
-        <query identifier="waydroid*" />
-        <then>
-          <!-- No Maximize for Android: its windows already come at the
-               display's size, and every configure event with a size is a
-               display re-plug to Waydroid's HAL. labwc's initial
-               configure for an unsized window is 0x0, which the HAL
-               ignores. -->
-          <action name="SendToDesktop" to="2" follow="no" />
-          <action name="SetDecorations" decorations="none" />
-        </then>
-        <else>
-          <!-- Not followed here either: CatosTV switches to the new window
-               itself, after clearing its own screen, so its last picture
-               never flashes up when you come back. -->
-          <action name="SendToDesktop" to="2" follow="no" />
-          <action name="SetDecorations" decorations="none" />
-          <action name="Maximize" />
-        </else>
-      </action>
+    <!-- Every window of a program, large or small: App desktop, WITHOUT
+         switching to it. CatosTV does that itself, after clearing its own
+         screen, so its last picture never flashes up when you come back. And
+         Android may open or re-open a window on its own (boot, crash,
+         updater), which must never pull the TV away from CatosTV. -->
+    <windowRule identifier="*">
+      <action name="SendToDesktop" to="2" follow="no" />
       <!-- TV output window placement -->
       <!-- End TV output window placement -->
+    </windowRule>
+
+    <!-- A program's own window fills the TV. Maximize (not ToggleFullscreen)
+         is idempotent, so apps that start fullscreen themselves (Firefox
+         kiosk, Steam) are not toggled back to windowed. Apps that support it
+         get a fullscreen flag in apps.toml.
+         "normal" are Wayland windows without a parent whose size can be
+         changed, and X11 windows that say so. Of those, CatosTV gives the
+         ones that are made for one size theirs back: labwc's rules cannot
+         see that (catostv_core::desk::fit). -->
+    <windowRule identifier="*" type="normal">
+      <action name="If">
+        <!-- No Maximize for Android: its windows already come at the
+             display's size, and every configure event with a size is a
+             display re-plug to Waydroid's HAL. labwc's initial configure for
+             an unsized window is 0x0, which the HAL ignores. Waydroid's app
+             ids: "waydroid.<package>" (multi-window) and "Waydroid" (full
+             UI); matching is case-insensitive. -->
+        <query identifier="waydroid*" />
+        <else><action name="Maximize" /></else>
+      </action>
     </windowRule>
 
     <!-- CatosTV's own window (app_id catostv-shell) stays on the CatosTV desktop.
@@ -224,12 +265,15 @@
          does nothing on Home until the first app has been opened. -->
     <windowRule identifier="catostv-shell" serverDecoration="no">
       <action name="SendToDesktop" to="1" follow="yes" />
-      <action name="SetDecorations" decorations="none" />
       <action name="Focus" />
     </windowRule>
 
-    <!-- Nobody gets server-side decorations. -->
-    <windowRule identifier="*" serverDecoration="no" />
+    <!-- A title is for windows that ask the compositor for one (most draw
+         their own), and not for these. -->
+    <windowRule identifier="waydroid*" serverDecoration="no" />
+    <windowRule identifier="catostv-backdrop" serverDecoration="no" />
+    <windowRule identifier="*" type="splash" serverDecoration="no" />
+    <windowRule identifier="*" type="notification" serverDecoration="no" />
   </windowRules>
 
   <!-- Mouse mode's pointer and the phone's touchpad move exactly as far as

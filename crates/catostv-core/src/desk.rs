@@ -7,6 +7,10 @@
 //! choices under ([`stranger`]), its own card in Recents, and knows which app
 //! it was opened from, which is where it leads back to.
 //!
+//! A program's own window fills the TV. Dialogs, and windows that are made for
+//! one size, keep theirs. Behind a small one stands a large one of its app, or
+//! nothing ([`Desk::under`]): never the app that happens to be open, too.
+//!
 //! Android is not part of this: all its apps show in one window, and which of
 //! them is in front only Android knows.
 
@@ -116,6 +120,66 @@ fn is_android(window: &Window) -> bool {
     matches(&window.app_id, "waydroid*")
 }
 
+fn fills(window: &Window) -> bool {
+    window.maximized || window.fullscreen
+}
+
+/// What an X11 window still needs. The compositor's rules see what it says it
+/// is, which old programs don't, and not that it is made for one size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    /// The whole TV.
+    Fill,
+    /// Its own size, and this place.
+    Own(Option<(i32, i32)>),
+}
+
+/// Room for the title above a small window: as high as in CatosTV's theme for
+/// the compositor.
+pub const TITLE: i32 = 49;
+
+/// `None`: it is right as it is.
+pub fn fit(w: &Window, x: &x11::Window) -> Option<Fit> {
+    let splash = x.kind == Some(x11::Kind::Splash);
+    let small = x.belongs || x.fixed.is_some() || splash || x.kind == Some(x11::Kind::Dialog);
+    if w.fullscreen {
+        return None;
+    }
+    if x.kind == Some(x11::Kind::Aside) {
+        return w.maximized.then_some(Fit::Own(None));
+    }
+    if !small {
+        return (!w.maximized).then_some(Fit::Fill);
+    }
+    let Some((wide, high)) = x.fixed.or((!w.maximized).then_some((x.at.w, x.at.h))) else {
+        return Some(Fit::Own(None));
+    };
+    let tv = x.screen;
+    // A game without a frame around it, or there is no room for it.
+    if (wide, high) == (tv.w, tv.h) {
+        return (!w.maximized).then_some(Fit::Fill);
+    }
+    if wide > tv.w || high > tv.h {
+        return None;
+    }
+    let title = if x.titled && !splash && high + TITLE <= tv.h {
+        TITLE
+    } else {
+        0
+    };
+    let x_y = (tv.x + (tv.w - wide) / 2, tv.y + (tv.h - high + title) / 2);
+    let there = (x.at.x - x_y.0).abs() < 3 && (x.at.y - x_y.1).abs() < 3;
+    (w.maximized || !there).then_some(Fit::Own(Some(x_y)))
+}
+
+/// What has to be behind a small window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Under {
+    Window(u64),
+    /// Nothing of its own: a plain screen.
+    Plain,
+}
+
 fn asks(window: &Window) -> bool {
     ASKING.iter().any(|a| matches(&window.app_id, a))
 }
@@ -130,6 +194,11 @@ pub struct Open {
     pub from: Option<String>,
     /// Its process, where the X server says so ([`Desk::hears`]).
     pub pid: Option<u32>,
+    /// A message in the corner, a box with tools: nobody has to look at it.
+    pub aside: bool,
+    /// The first one of an app that was just started: that one has to be
+    /// looked at, whatever it is.
+    first: bool,
     /// So often the X server was asked about it.
     asked: u8,
 }
@@ -161,7 +230,7 @@ pub struct Now<'a> {
 /// What follows from a look at the windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// A new window while CatosTV is in front: go there.
+    /// A new window while CatosTV is in front: go there ([`Desk::sift`]).
     Opened(u64),
     /// Another window is in front, or it counts as another app now.
     Front(Open),
@@ -220,7 +289,7 @@ impl Desk {
         }
         let from = home_app(&self.open, &o.app);
         let hidden = |a: &App| a.hidden && [&o.app, &from].contains(&&a.id);
-        (!apps.iter().any(hidden)).then_some(Place::Window(o.window.id))
+        (!o.aside && !apps.iter().any(hidden)).then_some(Place::Window(o.window.id))
     }
 
     /// Is it there to be looked at?
@@ -264,7 +333,7 @@ impl Desk {
     /// Which window to show for this app: the one that plays a video, or the
     /// one that was used last.
     pub fn window_of(&self, app: &App) -> Option<u64> {
-        let mine = |o: &&Open| o.app == app.id || app.owns(&o.window);
+        let mine = |o: &&Open| !o.aside && (o.app == app.id || app.owns(&o.window));
         let player = |o: &&Open| o.window.app_id.ends_with("-player");
         let all = || self.ranked().filter(mine);
         all()
@@ -298,19 +367,63 @@ impl Desk {
     }
 
     /// What the X server says ([`x11::windows`]): about these windows it is
-    /// known from now on.
-    pub fn hears(&mut self, all: &[x11::Window]) -> Vec<(u64, x11::Window)> {
-        let mut found = Vec::new();
+    /// known from now on, and what they need ([`fit`]).
+    pub fn hears(&mut self, all: &[x11::Window]) -> Vec<(u64, x11::Window, Fit)> {
+        // Both lists are in the order in which the windows came. Of those with
+        // the same name the last one here is the last one there.
+        let name = |o: &Open| (o.window.app_id.clone(), o.window.title.clone());
+        let mut ids: Vec<_> = self.open.iter().map(|o| (o.window.id, name(o))).collect();
+        ids.sort_unstable();
+        let mut needs = Vec::new();
         for o in self.open.iter_mut().filter(|o| o.asked < ASKS) {
             o.asked += 1;
+            let later = |(id, n): &&(u64, _)| *id > o.window.id && *n == name(o);
             let is = |x: &&x11::Window| (&x.class, &x.title) == (&o.window.app_id, &o.window.title);
-            if let Some(x) = all.iter().find(is) {
+            let later = ids.iter().filter(later).count();
+            if let Some(x) = all.iter().rev().filter(is).nth(later) {
                 o.asked = ASKS;
                 o.pid = x.pid;
-                found.push((o.window.id, x.clone()));
+                o.aside = x.kind == Some(x11::Kind::Aside) && !o.first;
+                let fit = fit(&o.window, x);
+                needs.extend(fit.map(|fit| (o.window.id, x.clone(), fit)));
             }
         }
-        found
+        needs
+    }
+
+    /// … and this one has got it.
+    fn is_now(&mut self, id: u64, maximized: bool) {
+        if let Some(o) = self.open.iter_mut().find(|o| o.window.id == id) {
+            o.window.maximized = maximized;
+        }
+    }
+
+    /// What has to be behind this window: the large one of its app that was
+    /// used last, or of the app it was opened from. `None`: it fills the TV
+    /// itself.
+    pub fn under(&self, id: u64) -> Option<Under> {
+        let small = self.get(id).filter(|o| !fills(&o.window))?;
+        let its = |o: &&Open| {
+            let of = [Some(&small.app), small.from.as_ref()];
+            fills(&o.window) && !o.window.minimized && of.contains(&Some(&o.app))
+        };
+        let large = self.ranked().find(its);
+        Some(large.map_or(Under::Plain, |o| Under::Window(o.window.id)))
+    }
+
+    /// Of several windows that were opened together only the last one is gone
+    /// to, and to none that nobody has to look at.
+    pub fn sift(&self, mut news: Vec<Event>) -> Vec<Event> {
+        let mut done = false;
+        news.retain(|e| match e {
+            Event::Opened(id) => {
+                let goes = !done && !self.get(*id).is_some_and(|o| o.aside);
+                done |= goes;
+                goes
+            }
+            _ => true,
+        });
+        news
     }
 
     /// Look at the windows there are (`all`: the one used last first).
@@ -318,14 +431,14 @@ impl Desk {
         let mut events = Vec::new();
         let before = std::mem::take(&mut self.open);
         let nameless = |w: &Window| w.app_id.is_empty() && w.title.is_empty();
-        let mut new = None;
+        let mut new = Vec::new();
         for w in all {
             if w.app_id == SHELL || is_android(w) || nameless(w) {
                 continue;
             }
             let old = before.iter().find(|o| o.window.id == w.id);
-            if old.is_none() && self.looked && new.is_none() {
-                new = Some(w.id);
+            if old.is_none() && self.looked {
+                new.push(w.id);
             }
             let old = old.filter(|o| o.window.app_id == w.app_id);
             if old.is_none() && self.must_be_of_the_new_app(w, &before, all, now) {
@@ -341,8 +454,12 @@ impl Desk {
             let app = self.owner(w, all, now);
             let app = app
                 .or_else(|| old.map(|o| o.app.clone()))
-                .unwrap_or_else(|| match &from {
-                    Some(from) if asks(w) => from.clone(),
+                .unwrap_or_else(|| match (&from, now.starting) {
+                    (Some(from), _) if asks(w) => from.clone(),
+                    // Steam's first window does not even say that it is Steam.
+                    (_, Some(app)) if w.app_id.is_empty() && !has_one(app, &before, all) => {
+                        app.to_string()
+                    }
                     _ => stranger(w),
                 });
             // Where its first window was opened from counts for the next one
@@ -356,8 +473,13 @@ impl Desk {
             self.open.push(Open {
                 window: w.clone(),
                 from: from.filter(|f| *f != app),
+                first: old.map_or_else(
+                    || now.starting == Some(&app) && !has_one(&app, &before, all),
+                    |o| o.first,
+                ),
                 app,
                 pid: old.and_then(|o| o.pid),
+                aside: old.is_some_and(|o| o.aside),
                 asked: old.map_or(0, |o| o.asked),
             });
         }
@@ -377,20 +499,21 @@ impl Desk {
         let there = was.as_ref().is_some_and(|w| self.shows(w.window.id));
         if !now.behind {
             self.away = !there;
-            events.extend(new.map(Event::Opened));
+            events.extend(new.into_iter().map(Event::Opened));
             return events;
         }
         let active = self.open.iter().find(|o| o.window.activated).cloned();
         if let Some(was) = &was
             && !there
             && !self.away
-            && new.is_none()
+            && new.is_empty()
         {
             // What the compositor shows instead may be anything that was
-            // behind it.
+            // behind it. And anything may be behind that, if it is small.
             let next = self.next(was);
             let shown = active.as_ref().map(|o| o.window.id);
-            if next.is_none() || next != shown {
+            let small = next.is_some_and(|id| self.under(id).is_some());
+            if next.is_none() || next != shown || small {
                 events.push(next.map_or_else(
                     || Event::Nothing {
                         app: was.app.clone(),
@@ -440,9 +563,7 @@ impl Desk {
         let Some(app) = now.starting else {
             return false;
         };
-        let there = |o: &Open| all.iter().any(|w| w.id == o.window.id);
-        let has_one = before.iter().any(|o| o.app == app && there(o));
-        !has_one
+        !has_one(app, before, all)
             && !asks(w)
             && w.parent.is_none()
             && !w.app_id.is_empty()
@@ -483,10 +604,16 @@ impl Desk {
             o.app == gone.app || opener || opened
         };
         self.ranked()
-            .filter(|o| !o.window.minimized && o.window.id != gone.window.id)
+            .filter(|o| !o.window.minimized && !o.aside && o.window.id != gone.window.id)
             .find(related)
             .map(|o| o.window.id)
     }
+}
+
+/// This app had a window already, and has it still.
+fn has_one(app: &str, before: &[Open], all: &[Window]) -> bool {
+    let there = |o: &Open| all.iter().any(|w| w.id == o.window.id);
+    before.iter().any(|o| o.app == app && there(o))
 }
 
 /// Where this app was opened from: a game's launcher, or itself.
@@ -511,6 +638,8 @@ pub struct Screen {
     windows: Option<Windows>,
     /// The last number of a window on an earlier connection.
     last_id: u64,
+    /// The plain window went wrong: small ones do without it.
+    no_plain: bool,
     pub desk: Desk,
 }
 
@@ -546,10 +675,32 @@ impl Screen {
         windows.as_fd().try_clone_to_owned().ok()
     }
 
-    /// Put a window in front. `false`: it is gone.
+    /// Put a window in front, and behind a small one what belongs there.
+    /// `false`: it is gone.
     pub fn show(&mut self, id: u64) -> bool {
         self.desk.goes_to(id);
+        match self.desk.under(id) {
+            Some(Under::Window(large)) => {
+                self.act(large, Act::Show);
+            }
+            Some(Under::Plain) if !self.no_plain => {
+                if let Some(Err(e)) = self.windows.as_mut().map(Windows::cover) {
+                    eprintln!("catostv: no plain window behind a small one: {e}");
+                    self.no_plain = true;
+                    self.lost();
+                }
+            }
+            _ => {}
+        }
         self.act(id, Act::Show)
+    }
+
+    /// Give an X11 window the size it needs. Its place comes after that
+    /// ([`x11::put`]): the compositor moves no window that fills the TV.
+    pub fn resize(&mut self, id: u64, fit: Fit) {
+        let fill = fit == Fit::Fill;
+        self.desk.is_now(id, fill);
+        self.act(id, Act::Maximize(fill));
     }
 
     /// Do that to a window. `false`: it is gone.
@@ -599,7 +750,10 @@ pub fn cards(open: &[Open], used: &[Place], apps: &[App], home: &[AppView]) -> V
         let parent = |p: u64| open.iter().any(|o| o.window.id == p);
         o.window.parent.is_some_and(parent)
     };
-    let seen = |o: &&Open| !dialog(o) && !hidden(&o.app) && !hidden(&home_app(open, &o.app));
+    let seen = |o: &&Open| {
+        let secret = hidden(&o.app) || hidden(&home_app(open, &o.app));
+        !dialog(o) && !o.aside && !secret
+    };
     let title = |o: &Open| match o.window.title.trim() {
         "" => o.window.app_id.clone(),
         title => title.to_string(),
@@ -674,8 +828,17 @@ pub fn cards(open: &[Open], used: &[Place], apps: &[App], home: &[AppView]) -> V
 mod tests {
     use super::*;
     use crate::apps::AppEntry;
+    use crate::x11::{Area, Kind};
 
+    /// It fills the TV, as a program's own window does.
     fn window(id: u64, app_id: &str) -> Window {
+        Window {
+            maximized: true,
+            ..small(id, app_id)
+        }
+    }
+
+    fn small(id: u64, app_id: &str) -> Window {
         Window {
             id,
             app_id: app_id.into(),
@@ -1277,26 +1440,287 @@ mod tests {
         let mut tv = Tv::new(&[in_front(launcher())], "modrinth");
         assert!(tv.desk.asks());
         assert!(tv.desk.hears(&[]).is_empty());
+        let pid = |tv: &Tv| {
+            let all = all_cards(&tv.desk);
+            all.iter()
+                .find(|c| c.name.starts_with("Minecraft"))
+                .and_then(|c| c.pid)
+        };
         // The game comes, and gets its title a moment later.
         let mut early = in_front(game());
         early.title.clear();
         tv.look(&[early, launcher()]);
         let says = [x("Minecraft* 1.21.4", "Minecraft* 1.21.4 2", 4711)];
-        assert!(tv.desk.hears(&says).is_empty());
+        tv.desk.hears(&says);
+        assert_eq!(pid(&tv), None);
         tv.look(&[in_front(game()), launcher()]);
-        assert_eq!(tv.desk.hears(&says), [(2, says[0].clone())]);
+        tv.desk.hears(&says);
+        assert_eq!(pid(&tv), Some(4711));
         // It says it once. The title may change after that.
         let mut playing = in_front(game());
         playing.title = "Minecraft* 1.21.4 - Singleplayer".into();
         tv.look(&[playing, launcher()]);
         assert!(tv.desk.hears(&says).is_empty());
-        assert_eq!(named(&all_cards(&tv.desk), "Minecraft").pid, Some(4711));
+        assert_eq!(pid(&tv), Some(4711));
         // The launcher is no X11 program. Nobody asks for ever.
         for _ in 0..ASKS {
             tv.desk.hears(&says);
         }
         assert!(!tv.desk.asks());
         assert_eq!(named(&all_cards(&tv.desk), "Modrinth").pid, None);
+    }
+
+    /// An X11 window of this size on a Full HD TV.
+    fn x11(w: &Window, kind: Option<Kind>, at: [i32; 4]) -> x11::Window {
+        let area = |[x, y, w, h]: [i32; 4]| Area { x, y, w, h };
+        x11::Window {
+            class: w.app_id.clone(),
+            title: w.title.clone(),
+            kind,
+            titled: true,
+            at: area(at),
+            screen: area(TV),
+            ..x11::Window::default()
+        }
+    }
+
+    const TV: [i32; 4] = [1366, 0, 1920, 1080];
+
+    #[test]
+    fn x11_windows_get_the_size_they_are_made_for() {
+        let normal = Some(Kind::Normal);
+        let steam = window(1, "steam");
+        // Steam's sign-in window, stretched by the compositor's rule.
+        let mut sign_in = x11(&steam, normal, TV);
+        sign_in.fixed = Some((700, 440));
+        let middle = 1366 + (1920 - 700) / 2;
+        let top = (1080 - 440 + TITLE) / 2;
+        assert_eq!(fit(&steam, &sign_in), Some(Fit::Own(Some((middle, top)))));
+        // It draws its title itself, so nothing is above it.
+        sign_in.titled = false;
+        assert_eq!(fit(&steam, &sign_in), Some(Fit::Own(Some((middle, 320)))));
+        // At its own size it is right, if it is in the middle.
+        let small = small(1, "steam");
+        sign_in.at = Area {
+            x: middle,
+            y: 321,
+            w: 700,
+            h: 440,
+        };
+        assert_eq!(fit(&small, &sign_in), None);
+        sign_in.at.x = 1366;
+        assert_eq!(fit(&small, &sign_in), Some(Fit::Own(Some((middle, 320)))));
+        // No room for a title: the picture comes first.
+        let mut old = x11(&steam, None, TV);
+        old.fixed = Some((1440, 1080));
+        assert_eq!(fit(&steam, &old), Some(Fit::Own(Some((1606, 0)))));
+        // As large as the TV: that one fills it. Larger: nobody can help it.
+        old.fixed = Some((1920, 1080));
+        assert_eq!(fit(&steam, &old), None);
+        assert_eq!(fit(&small, &old), Some(Fit::Fill));
+        for size in [(1280, 1100), (2560, 720)] {
+            old.fixed = Some(size);
+            assert_eq!(fit(&steam, &old), None, "{size:?}");
+            assert_eq!(fit(&small, &old), None, "{size:?}");
+        }
+        // Full screen is full screen.
+        let mut film = steam.clone();
+        film.fullscreen = true;
+        sign_in.belongs = true;
+        assert_eq!(fit(&film, &sign_in), None);
+    }
+
+    #[test]
+    fn x11_programs_fill_the_tv_and_their_dialogs_do_not() {
+        let (small, large) = (small(1, "xterm"), window(1, "xterm"));
+        let at = [1400, 50, 484, 316];
+        // An old program does not say what its window is.
+        assert_eq!(fit(&small, &x11(&small, None, at)), Some(Fit::Fill));
+        assert_eq!(fit(&large, &x11(&large, None, TV)), None);
+        assert_eq!(fit(&large, &x11(&large, Some(Kind::Normal), TV)), None);
+        // A question, by what it says or by whose it is.
+        let middle = Some(Fit::Own(Some((1366 + 718, (1080 - 316 + TITLE) / 2))));
+        let asks = x11(&small, Some(Kind::Dialog), at);
+        assert_eq!(fit(&small, &asks), middle);
+        // A picture while it starts has no title.
+        let splash = x11(&small, Some(Kind::Splash), at);
+        let higher = Fit::Own(Some((1366 + 718, (1080 - 316) / 2)));
+        assert_eq!(fit(&small, &splash), Some(higher));
+        let mut its = x11(&small, None, at);
+        its.belongs = true;
+        assert_eq!(fit(&small, &its), middle);
+        // How large it was before the rule stretched it, nobody knows.
+        its.kind = Some(Kind::Normal);
+        its.at = Area {
+            x: 1366,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        assert_eq!(fit(&large, &its), Some(Fit::Own(None)));
+        // What has a place of its own stays there.
+        let toast = x11(&small, Some(Kind::Aside), at);
+        assert_eq!(fit(&small, &toast), None);
+        assert_eq!(fit(&large, &toast), Some(Fit::Own(None)));
+    }
+
+    #[test]
+    fn windows_of_the_same_name_are_told_apart() {
+        // Steam's first window and its large one are both called Steam.
+        let steam = |id| Window {
+            title: "Steam".into(),
+            ..small(id, "steam")
+        };
+        let mut tv = Tv::new(&[in_front(steam(1))], "steam");
+        let said = |kind, pid| x11::Window {
+            pid: Some(pid),
+            ..x11(&steam(1), kind, [1400, 50, 480, 176])
+        };
+        let first = said(Some(Kind::Dialog), 1);
+        let second = said(None, 2);
+        tv.look(&[in_front(steam(2)), steam(1)]);
+        let needs = tv.desk.hears(&[first.clone(), second.clone()]);
+        let needs: Vec<_> = needs.iter().map(|(id, x, f)| (*id, x.pid, *f)).collect();
+        let middle = Fit::Own(Some((1366 + 720, (1080 - 176 + TITLE) / 2)));
+        assert_eq!(needs, [(2, Some(2), Fit::Fill), (1, Some(1), middle)]);
+        // The first one is gone by the time anybody asks.
+        let mut tv = Tv::new(&[in_front(steam(1))], "steam");
+        tv.look(&[in_front(steam(2))]);
+        assert_eq!(tv.desk.hears(&[first, second])[0].1.pid, Some(2));
+    }
+
+    #[test]
+    fn behind_a_small_window_is_its_own_app_or_nothing() {
+        let fox = window(1, "org.mozilla.firefox");
+        let mut tv = Tv::new(&[in_front(fox.clone())], "firefox");
+        assert_eq!(tv.desk.under(1), None, "it fills the TV");
+        // Steam is opened from Home: nothing but the browser is there.
+        (tv.behind, tv.front) = (false, None);
+        let sign_in = small(2, "steam");
+        assert_eq!(tv.look(&[sign_in.clone(), fox.clone()]), [Event::Opened(2)]);
+        assert_eq!(tv.desk.under(2), Some(Under::Plain));
+        // Later it has a large one. Its list of friends is small again.
+        let (large, friends) = (window(3, "steam"), small(4, "steam"));
+        tv.behind = true;
+        tv.look(&[in_front(large.clone()), sign_in, fox.clone()]);
+        tv.look(&[in_front(friends.clone()), large.clone(), fox.clone()]);
+        assert_eq!(tv.desk.under(4), Some(Under::Window(3)));
+        let put_away = Window {
+            minimized: true,
+            ..large.clone()
+        };
+        tv.look(&[in_front(friends.clone()), put_away, fox.clone()]);
+        assert_eq!(tv.desk.under(4), Some(Under::Plain));
+        // A game's own small window comes over Steam, where it was started.
+        tv.look(&[in_front(large.clone()), friends.clone(), fox.clone()]);
+        let asks = small(5, "launcher.exe");
+        tv.look(&[in_front(asks), large, friends, fox]);
+        assert_eq!(tv.desk.under(5), Some(Under::Window(3)));
+        assert_eq!(tv.desk.under(99), None);
+    }
+
+    #[test]
+    fn a_window_without_a_name_is_that_of_the_new_app() {
+        let mut tv = Tv::new(&[], "");
+        (tv.behind, tv.front) = (false, None);
+        tv.starting = Some("steam".into());
+        let updater = Window {
+            title: "Steam".into(),
+            ..window(1, "")
+        };
+        tv.look(std::slice::from_ref(&updater));
+        assert_eq!(tv.desk.open()[0].app, "steam");
+        // It stays that, and somebody else's is not.
+        tv.starting = None;
+        let other = Window {
+            title: "Setup".into(),
+            ..window(2, "")
+        };
+        tv.look(&[other.clone(), updater.clone()]);
+        let apps: Vec<_> = tv.desk.open().iter().map(|o| o.app.as_str()).collect();
+        assert_eq!(apps, ["window:setup", "steam"]);
+        // Once it has a window of its own, the next one is not its first.
+        tv.starting = Some("steam".into());
+        let third = Window {
+            id: 3,
+            title: "Notes".into(),
+            ..other
+        };
+        tv.look(&[third, updater]);
+        assert_eq!(tv.desk.open()[0].app, "window:notes");
+    }
+
+    #[test]
+    fn a_small_window_that_comes_up_by_itself_gets_what_belongs_behind_it() {
+        let (large, friends) = (window(1, "steam"), small(2, "steam"));
+        let fox = window(3, "org.mozilla.firefox");
+        let all = [in_front(large), friends.clone(), fox.clone()];
+        let mut tv = Tv::new(&all, "steam");
+        // The large one is closed: that leaves the small one over the browser.
+        let left = [in_front(friends), fox];
+        assert_eq!(tv.look(&left), [Event::Next(2)]);
+        assert_eq!(tv.desk.under(2), Some(Under::Plain));
+        tv.desk.goes_to(2);
+        assert!(tv.look(&left).is_empty());
+    }
+
+    #[test]
+    fn of_windows_that_open_together_the_last_one_is_gone_to() {
+        let (splash, main) = (small(1, "gimp"), small(2, "gimp"));
+        let mut tv = Tv::new(&[], "");
+        (tv.behind, tv.front) = (false, None);
+        let both = [main.clone(), splash];
+        let news = tv.look(&both);
+        assert_eq!(tv.desk.sift(news.clone()), [Event::Opened(2)]);
+        // That one is a box with tools.
+        tv.desk
+            .hears(&[x11(&main, Some(Kind::Aside), [1400, 50, 200, 600])]);
+        assert_eq!(tv.desk.sift(news), [Event::Opened(1)]);
+        assert_eq!(tv.desk.sift(vec![Event::Next(2)]), [Event::Next(2)]);
+    }
+
+    #[test]
+    fn an_app_that_has_only_a_box_with_tools_is_shown_all_the_same() {
+        let box_ = small(1, "steam");
+        let says = [x11(&box_, Some(Kind::Aside), [1400, 50, 200, 600])];
+        let opened = |starting: Option<&str>| {
+            let mut tv = Tv::new(&[], "");
+            (tv.behind, tv.front) = (false, None);
+            tv.starting = starting.map(str::to_string);
+            let news = tv.look(std::slice::from_ref(&box_));
+            tv.desk.hears(&says);
+            (tv.desk.sift(news), tv.window_of("steam"))
+        };
+        assert_eq!(opened(Some("steam")), (vec![Event::Opened(1)], Some(1)));
+        // It was open already, somewhere in the background.
+        assert_eq!(opened(None), (vec![], None));
+        assert_eq!(opened(Some("firefox")), (vec![], None));
+    }
+
+    #[test]
+    fn a_message_in_the_corner_is_no_window_to_go_to() {
+        let (front, toast) = (in_front(window(1, "steam")), small(2, "steam"));
+        let mut tv = Tv::new(std::slice::from_ref(&front), "steam");
+        tv.look(&[toast.clone(), front.clone()]);
+        let aside = |tv: &Tv| {
+            let all = tv.desk.open().iter().filter(|o| o.aside);
+            all.map(|o| o.window.id).collect::<Vec<_>>()
+        };
+        assert!(aside(&tv).is_empty());
+        tv.desk
+            .hears(&[x11(&toast, Some(Kind::Aside), [3000, 900, 280, 120])]);
+        assert_eq!(aside(&tv), [2]);
+        tv.look(&[toast.clone(), front]);
+        assert_eq!(aside(&tv), [2], "it stays one");
+        let all = all_cards(&tv.desk);
+        let windows = all.iter().filter(|c| matches!(c.place, Place::Window(_)));
+        assert_eq!(windows.count(), 1);
+        // With only that left, its app is over.
+        let gone = [Event::Nothing {
+            app: "steam".into(),
+            minimized: false,
+        }];
+        assert_eq!(tv.look(&[in_front(toast)]), gone);
     }
 
     #[test]

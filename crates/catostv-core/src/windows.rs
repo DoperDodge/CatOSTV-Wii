@@ -8,6 +8,7 @@
 //! any more. So each window has a number here, for as long as it exists, by
 //! which it is brought back, put away and closed.
 
+use crate::backdrop::{self, Backdrop};
 use crate::error::{Error, Result};
 use crate::toplevel::MANAGER_INTERFACE;
 use crate::wayland::{Arg, Conn, connect, rd_str, rd_u32, rd_u32_array};
@@ -139,6 +140,9 @@ pub struct Windows {
     conn: Conn,
     seat: u32,
     list: List,
+    /// What the compositor can do (its number, its name, its version).
+    globals: Vec<(u32, String, u32)>,
+    backdrop: Option<Backdrop>,
 }
 
 impl Windows {
@@ -158,8 +162,9 @@ impl Windows {
                 "the compositor does not say which windows there are",
             ));
         };
-        let seat = conn.bind(*seat, "wl_seat", 1)?;
-        let manager = conn.bind(*manager, MANAGER_INTERFACE, (*version).min(3))?;
+        let (seat, manager, version) = (*seat, *manager, (*version).min(3));
+        let seat = conn.bind(seat, "wl_seat", 1)?;
+        let manager = conn.bind(manager, MANAGER_INTERFACE, version)?;
         let mut all = Self {
             conn,
             seat,
@@ -168,6 +173,8 @@ impl Windows {
                 last_id: after,
                 ..List::default()
             },
+            globals,
+            backdrop: None,
         };
         all.sync()?;
         // Whoever opens this looks at the list first.
@@ -183,7 +190,25 @@ impl Windows {
     /// Every window, the one used last first.
     pub fn all(&self) -> Vec<Window> {
         let ready = self.list.all.iter().filter(|e| e.ready);
+        let ready = ready.filter(|e| e.now.app_id != backdrop::APP_ID);
         ready.map(|e| e.now.clone()).collect()
+    }
+
+    /// Cover everything with a plain window ([`crate::backdrop`]), for a
+    /// small one that comes next.
+    pub fn cover(&mut self) -> Result<()> {
+        if self.backdrop.is_none() {
+            self.backdrop = Backdrop::open(&mut self.conn, &self.globals)?;
+            // Its first size, and when that is drawn the one it is to have.
+            self.sync()?;
+            self.sync()?;
+        }
+        let all = &self.list.all;
+        let Some(e) = all.iter().find(|e| e.told.app_id == backdrop::APP_ID) else {
+            return Ok(());
+        };
+        self.conn.send(e.handle, 4, &[Arg::U(self.seat)])?;
+        self.sync()
     }
 
     /// Take in what has happened, without waiting. Has anything changed?
@@ -191,6 +216,9 @@ impl Windows {
     pub fn update(&mut self) -> Result<bool> {
         for (obj, op, args) in self.conn.pending()? {
             self.list.take(obj, op, &args);
+            if let Some(backdrop) = &mut self.backdrop {
+                backdrop.take(obj, op, &args);
+            }
         }
         self.give_back()?;
         Ok(std::mem::take(&mut self.list.changed))
@@ -230,15 +258,22 @@ impl Windows {
 
     /// Everything asked for has been done, and what came of it is known.
     fn sync(&mut self) -> Result<()> {
-        let list = &mut self.list;
-        self.conn
-            .roundtrip(|obj, op, args| list.take(obj, op, args))?;
+        let (list, backdrop) = (&mut self.list, &mut self.backdrop);
+        self.conn.roundtrip(|obj, op, args| {
+            list.take(obj, op, args);
+            if let Some(backdrop) = backdrop {
+                backdrop.take(obj, op, args);
+            }
+        })?;
         self.give_back()
     }
 
     fn give_back(&mut self) -> Result<()> {
         for handle in std::mem::take(&mut self.list.closed) {
             self.conn.send(handle, 7, &[])?;
+        }
+        if let Some(backdrop) = &mut self.backdrop {
+            backdrop.answer(&mut self.conn)?;
         }
         Ok(())
     }
@@ -408,6 +443,149 @@ mod tests {
         assert_eq!(asked(Act::Maximize(false), false), [(B, 1, None)]);
         assert_eq!(asked(Act::Fullscreen(true), false), [(B, 8, Some(0))]);
         assert_eq!(asked(Act::Fullscreen(false), false), [(B, 9, None)]);
+    }
+
+    #[test]
+    fn a_plain_window_covers_the_others() {
+        const HANDLE: u32 = C;
+        let (ours, mut fake) = pair();
+        // Answer requests until so many questions for an echo have come:
+        // before the echo of question n, `tell` says what has happened.
+        fn serve(
+            fake: &mut Fake,
+            echoes: usize,
+            mut tell: impl FnMut(&mut Fake, usize, &[(u32, u16, Vec<u8>)]),
+        ) -> Vec<(u32, u16, Vec<u8>)> {
+            let mut all = Vec::new();
+            for n in 0..echoes {
+                loop {
+                    let m = fake.read();
+                    if (m.0, m.1) == (DISPLAY, 0) {
+                        tell(fake, n, &all);
+                        fake.send(rd_u32(&m.2, 0).unwrap(), 0, &[Arg::U(1)]);
+                        break;
+                    }
+                    all.push(m);
+                }
+            }
+            all
+        }
+        let run = thread::spawn(move || {
+            let hello = |fake: &mut Fake, n: usize, _: &[_]| {
+                let about = [
+                    ("wl_seat", 7),
+                    (MANAGER_INTERFACE, 9),
+                    ("wl_compositor", 11),
+                    ("xdg_wm_base", 12),
+                    ("wp_viewporter", 13),
+                    ("wp_single_pixel_buffer_manager_v1", 14),
+                ];
+                for (interface, global) in about.into_iter().filter(|_| n == 0) {
+                    fake.send(REGISTRY, 0, &[Arg::U(global), Arg::S(interface), Arg::U(6)]);
+                }
+            };
+            serve(&mut fake, 2, hello);
+            fake
+        });
+        let mut w = Windows::on(ours, 0).unwrap();
+        let mut fake = run.join().unwrap();
+        fake.window(A, "org.mozilla.firefox", "Firefox", &[MAXIMIZED, ACTIVATED]);
+        w.update().unwrap();
+
+        let run = thread::spawn(move || {
+            let (mut xdg, mut toplevel, mut surface) = (0, 0, 0);
+            let asked = serve(&mut fake, 3, |fake, n, asked| {
+                let new = |op: u16, len: usize| {
+                    let is = |m: &&(u32, u16, Vec<u8>)| m.1 == op && m.2.len() == len;
+                    rd_u32(&asked.iter().rfind(is).unwrap().2, 0).unwrap()
+                };
+                match n {
+                    0 => {
+                        surface = rd_u32(&asked[4].2, 0).unwrap();
+                        (xdg, toplevel) = (new(2, 8), new(1, 4));
+                        // As large as it likes, at first.
+                        fake.send(toplevel, 0, &[Arg::I(0), Arg::I(0), Arg::U(0)]);
+                        fake.send(xdg, 0, &[Arg::U(71)]);
+                    }
+                    1 => {
+                        fake.window(HANDLE, "catostv-backdrop", "CatosTV", &[MAXIMIZED]);
+                        fake.send(toplevel, 0, &[Arg::I(1920), Arg::I(1080), Arg::U(0)]);
+                        fake.send(xdg, 0, &[Arg::U(72)]);
+                    }
+                    _ => {}
+                }
+            });
+            (fake, asked, xdg, toplevel, surface)
+        });
+        w.cover().unwrap();
+        let (mut fake, asked, xdg, toplevel, surface) = run.join().unwrap();
+        // (What it takes of the compositor comes first.)
+        let taken: Vec<u32> = asked[..4]
+            .iter()
+            .map(|m| rd_u32(&m.2, m.2.len() - 4).unwrap())
+            .collect();
+        // libwayland ends the connection over a number that is not the next.
+        let made = asked[4..9].iter().filter_map(|m| rd_u32(&m.2, 0));
+        let next = taken[3] + 1;
+        assert_eq!(made.collect::<Vec<_>>(), Vec::from_iter(next..next + 5));
+        let of = |obj: u32| {
+            let its = asked.iter().filter(|m| m.0 == obj);
+            its.map(|m| (m.1, rd_u32(&m.2, 0).unwrap_or_default()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rd_str(
+                &asked
+                    .iter()
+                    .find(|m| m.0 == toplevel && m.1 == 3)
+                    .unwrap()
+                    .2,
+                &mut 0
+            )
+            .unwrap(),
+            "catostv-backdrop"
+        );
+        // Nothing is drawn before the compositor has said how large.
+        assert_eq!(of(xdg)[1..], [(4, 71), (4, 72)]);
+        let drawn: Vec<u16> = of(surface).iter().map(|m| m.0).collect();
+        assert_eq!(drawn, [6, 1, 2, 6, 1, 2, 6]);
+        let last = asked.iter().rfind(|m| m.0 == surface && m.1 == 2).unwrap();
+        assert_eq!(
+            (rd_u32(&last.2, 8), rd_u32(&last.2, 12)),
+            (Some(1920), Some(1080))
+        );
+        // It comes to the front, and is nobody's window.
+        assert_eq!(of(HANDLE), [(4, SEAT)]);
+        assert_eq!(ids(&w), [1]);
+        // From then on it is only brought back.
+        let run = thread::spawn(move || {
+            let asked = serve(&mut fake, 1, |_, _, _| {});
+            (fake, asked)
+        });
+        w.cover().unwrap();
+        let (mut fake, asked) = run.join().unwrap();
+        assert_eq!(
+            asked.iter().map(|m| (m.0, m.1)).collect::<Vec<_>>(),
+            [(HANDLE, 4)]
+        );
+        // The compositor asks whether anybody is there.
+        let shell = taken[1];
+        fake.send(shell, 0, &[Arg::U(99)]);
+        w.update().unwrap();
+        assert_eq!(fake.asked(), [(shell, 3, vec![99])]);
+    }
+
+    #[test]
+    fn a_compositor_without_plain_windows_does_without() {
+        let (mut w, mut fake) = two();
+        let run = thread::spawn(move || {
+            fake.sync();
+            fake.sync();
+            fake
+        });
+        w.cover().unwrap();
+        assert!(run.join().unwrap().asked().is_empty());
+        assert_eq!(ids(&w), [2, 1]);
     }
 
     #[test]

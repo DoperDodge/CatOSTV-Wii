@@ -1,0 +1,20 @@
+# The title above a small window: a dialog, or a window made for one size. All
+# others fill the TV and have none. Large enough for a hand on the sofa.
+#
+# catostv_core::desk::TITLE knows how high it is (button, padding, border).
+border.width: 1
+window.active.border.color: #343b52
+window.inactive.border.color: #262b3c
+
+window.titlebar.padding.width: 4
+window.titlebar.padding.height: 4
+window.button.width: 40
+window.button.height: 40
+
+window.active.title.bg: Solid
+window.active.title.bg.color: #1c2130
+window.inactive.title.bg: Solid
+window.inactive.title.bg.color: #151925
+window.active.label.text.color: #f4f6fb
+window.inactive.label.text.color: #98a1b8
+window.label.text.justify: Center

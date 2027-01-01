@@ -21,7 +21,7 @@ use catostv_core::apps::{self, AppEntry, AppSource};
 use catostv_core::audio::{self, VolumeState};
 use catostv_core::bluetooth::{self, Device};
 use catostv_core::catos_apps::{self, App as CatosApp};
-use catostv_core::desk::{self, Place, Screen};
+use catostv_core::desk::{self, Fit, Place, Screen};
 use catostv_core::display::{self, DisplayPrefs};
 use catostv_core::fin::{self, Fin, FinEffect};
 use catostv_core::first_party;
@@ -516,8 +516,18 @@ fn spawn_app_watcher(
             if lock(&screen).desk.asks() {
                 let running = x11::is_running(Path::new("/proc"));
                 let all = running.then(|| x11::windows().ok()).flatten();
-                lock(&screen).desk.hears(all.as_deref().unwrap_or_default());
+                let needs = lock(&screen).desk.hears(all.as_deref().unwrap_or_default());
+                // Before anybody sees it, where CatosTV goes to it.
+                for (id, window, fit) in needs {
+                    lock(&screen).resize(id, fit);
+                    if let Fit::Own(Some((x, y))) = fit
+                        && let Err(e) = x11::put(window.id, x, y)
+                    {
+                        eprintln!("catostv: can't move a window: {e}");
+                    }
+                }
             }
+            let news = lock(&screen).desk.sift(news);
             let (open, used) = {
                 let desk = &lock(&screen).desk;
                 (desk.open().to_vec(), desk.used().to_vec())

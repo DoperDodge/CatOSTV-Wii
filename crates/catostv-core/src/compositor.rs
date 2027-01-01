@@ -138,7 +138,7 @@ fn tv_output_xml(mut xml: String, connector: &str) -> Result<String> {
         </action>"#
     );
     let key = format!(
-        "\n    <keybind key=\"W-A-F7\">\n      <action name=\"ForEach\">\n        <query type=\"normal\" />\n        <then>{move_window}</then>\n      </action>\n    </keybind>\n    "
+        "\n    <keybind key=\"W-A-F7\">\n      <action name=\"ForEach\">\n        <query identifier=\"*\" />\n        <then>{move_window}</then>\n      </action>\n    </keybind>\n    "
     );
     let rule = format!("\n      {move_window}\n      ");
     set_xml_block(
@@ -198,28 +198,115 @@ mod tests {
     fn android_windows_never_switch_the_desktop() {
         // A window Android opens on its own (boot, crash, updater) must not
         // pull the TV away from CatosTV; only the shell switches desktops.
-        let rc = std::fs::read_to_string(format!(
-            "{}/../../target-root/home/catostv/.config/labwc/rc.xml",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap();
-        let q = rc
-            .find("<query identifier=\"waydroid*\" />")
-            .expect("waydroid query");
-        let then: String = rc[q..q + 700]
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let t = then.find("<then>").expect("then");
-        let e = then.find("</then>").expect("end of then");
-        let branch = &then[t..e];
+        let all = rules();
         assert!(
-            branch.contains("<action name=\"SendToDesktop\" to=\"2\" follow=\"no\" />"),
-            "{branch}"
+            all[0].starts_with("<windowRule identifier=\"*\">"),
+            "{}",
+            all[0]
         );
+        assert!(all[0].contains("<action name=\"SendToDesktop\" to=\"2\" follow=\"no\" />"));
+        let follows: Vec<_> = all
+            .iter()
+            .filter(|r| r.contains("follow=\"yes\""))
+            .collect();
+        assert_eq!(follows.len(), 1);
+        assert!(follows[0].starts_with("<windowRule identifier=\"catostv-shell\""));
         // No Maximize for Android windows: a sized configure is a display
         // re-plug to Waydroid's HAL.
-        assert!(!branch.contains("<action name=\"Maximize\""), "{branch}");
+        let large: Vec<_> = all.iter().filter(|r| r.contains("\"Maximize\"")).collect();
+        assert_eq!(
+            large,
+            [
+                "<windowRule identifier=\"*\" type=\"normal\"> <action name=\"If\"> \
+                 <query identifier=\"waydroid*\" /> <else><action name=\"Maximize\" /></else> \
+                 </action> </windowRule>"
+            ]
+        );
+    }
+
+    /// The window rules, without comments.
+    fn rules() -> Vec<String> {
+        let rc = include_str!("../../../target-root/home/catostv/.config/labwc/rc.xml");
+        let mut plain = String::new();
+        for part in rc.split("<!--") {
+            plain += part.split_once("-->").map_or(part, |(_, after)| after);
+        }
+        let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+        let all = plain.split("<windowRule ").skip(1);
+        all.map(|r| {
+            let end = match r.split_once('>').unwrap().0.ends_with('/') {
+                true => r.find("/>").unwrap() + 2,
+                false => r.find("</windowRule>").unwrap() + "</windowRule>".len(),
+            };
+            format!("<windowRule {}", &r[..end])
+        })
+        .collect()
+    }
+
+    #[test]
+    fn only_small_windows_have_a_title_and_it_closes_them() {
+        // Nobody is refused one in general: those that fill the TV don't show
+        // it, and programs that draw their own get none.
+        let none: Vec<_> = rules()
+            .iter()
+            .filter(|r| r.contains("serverDecoration=\"no\""))
+            .map(|r| r.split('"').nth(1).unwrap().to_string())
+            .collect();
+        assert_eq!(
+            none,
+            ["catostv-shell", "waydroid*", "catostv-backdrop", "*", "*"]
+        );
+        assert!(!rules().iter().any(|r| r.contains("SetDecorations")));
+        let rc = include_str!("../../../target-root/home/catostv/.config/labwc/rc.xml");
+        for has in [
+            "<name>CatosTV</name>",
+            "<layout>:close</layout>",
+            "<maximizedDecoration>none</maximizedDecoration>",
+            "<policy>center</policy>",
+            "<mousebind button=\"Left\" action=\"Click\"><action name=\"Close\" /></mousebind>",
+        ] {
+            assert!(rc.contains(has), "{has}");
+        }
+        // The theme is there, and as high as CatosTV thinks.
+        let theme =
+            include_str!("../../../target-root/usr/local/share/themes/CatosTV/labwc/themerc");
+        let value = |key: &str| {
+            let line = theme.lines().find_map(|l| l.strip_prefix(key));
+            line.and_then(|v| v.trim_start_matches(':').trim().parse::<i32>().ok())
+                .unwrap()
+        };
+        let title = value("window.button.height") + 2 * value("window.titlebar.padding.height");
+        assert_eq!(title + value("border.width"), crate::desk::TITLE);
+        for state in ["active", "inactive"] {
+            for icon in ["close", "close_hover"] {
+                let file = format!(
+                    "{}/../../target-root/usr/local/share/themes/CatosTV/labwc/{icon}-{state}.svg",
+                    env!("CARGO_MANIFEST_DIR")
+                );
+                assert!(
+                    std::fs::read_to_string(&file).unwrap().starts_with("<svg"),
+                    "{file}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_press_beside_a_small_window_does_nothing() {
+        // The plain window behind it must not come to the front of it.
+        let rc = include_str!("../../../target-root/home/catostv/.config/labwc/rc.xml");
+        let start = rc.find("<context name=\"Client\">").unwrap();
+        let client = &rc[start..start + rc[start..].find("</context>").unwrap()];
+        let but = format!("<query identifier=\"{}\" />", crate::backdrop::APP_ID);
+        assert_eq!(client.matches("<mousebind ").count(), 3);
+        assert_eq!(client.matches(but.as_str()).count(), 3);
+        assert_eq!(
+            client
+                .matches("<else><action name=\"Focus\" /><action name=\"Raise\" /></else>")
+                .count(),
+            3
+        );
+        assert_eq!(client.matches("\"Raise\"").count(), 3);
     }
 
     #[test]

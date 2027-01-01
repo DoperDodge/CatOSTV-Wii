@@ -26,6 +26,7 @@ use catostv_core::wiimote::engine::{Capture, Out, Screen};
 use catostv_core::wiimote::parts::{self, Found, Reader, State};
 use catostv_core::wiimote::seat::{Id, MAX, Outs, Seat};
 use catostv_core::wiimote::status::{self, CameraState, Control, LIGHTS_RUN, LIGHTS_STEP, Status};
+use catostv_core::wiimote::theme::Look;
 use catostv_core::{android, wait};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -784,7 +785,7 @@ impl<S: Sink> Service<S> {
         let at = *self.dress_at.get_or_insert(now + wait);
         // Android draws its own pointer, and is left in peace meanwhile.
         if now >= at && self.seat.current_screen().front != Front::Android {
-            self.sink.dress(hand);
+            self.sink.dress(if hand { Look::Hand } else { Look::Usual });
             self.dressed = Some(hand);
             self.dress_at = None;
         }
@@ -1412,8 +1413,8 @@ mod tests {
         fn switch_off(&mut self, address: &str) {
             self.0.borrow_mut().off.push(address.into());
         }
-        fn dress(&mut self, hand: bool) {
-            self.0.borrow_mut().dress.push(hand);
+        fn dress(&mut self, look: Look) {
+            self.0.borrow_mut().dress.push(look == Look::Hand);
         }
         fn note(&mut self, title: &str, text: &str) {
             let note = (title.into(), text.into());

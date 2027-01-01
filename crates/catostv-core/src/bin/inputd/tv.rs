@@ -9,7 +9,10 @@ use catostv_core::uinput::{self, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Front, Virtual
 use catostv_core::wiimote::engine::{MouseButton, Out, Screen};
 use catostv_core::wiimote::pad::Pad;
 use catostv_core::wiimote::seat::Id;
-use catostv_core::wiimote::{status, theme};
+use catostv_core::wiimote::{
+    status,
+    theme::{self, Look},
+};
 use catostv_core::wlpointer::VirtualPointer;
 use catostv_core::{android, apps, bluetooth, compositor, cursor, gamepad};
 use std::collections::HashMap;
@@ -41,8 +44,8 @@ pub trait Sink {
     fn works(&self) -> (bool, bool);
     /// End the connection; the remote switches itself off then.
     fn switch_off(&mut self, address: &str);
-    /// The system's pointer is the hand from now on, or what it was before.
-    fn dress(&mut self, hand: bool);
+    /// What the system's pointer looks like from now on.
+    fn dress(&mut self, look: Look);
     /// A word on the screen, over whatever is there.
     fn note(&mut self, title: &str, text: &str);
 }
@@ -54,7 +57,7 @@ enum Act {
     Launch(String),
     Note(String, String),
     SwitchOff(String),
-    Dress(bool),
+    Dress(Look),
 }
 
 fn acts(rx: Receiver<Act>) {
@@ -79,9 +82,9 @@ fn acts(rx: Receiver<Act>) {
                 });
             }
             // (The installer's session has no hand.)
-            Act::Dress(true) if !theme::installed() => {}
-            Act::Dress(hand) => {
-                if let Err(e) = theme::show(&mut SystemRunner, &theme::environments(), hand) {
+            Act::Dress(look) if look != Look::Usual && !theme::installed() => {}
+            Act::Dress(look) => {
+                if let Err(e) = theme::show(&mut SystemRunner, &theme::environments(), look) {
                     log(&format!("the pointer's look: {e}"));
                 }
             }
@@ -268,8 +271,8 @@ impl Sink for Tv {
         let _ = self.acts.send(Act::SwitchOff(address.into()));
     }
 
-    fn dress(&mut self, hand: bool) {
-        let _ = self.acts.send(Act::Dress(hand));
+    fn dress(&mut self, look: Look) {
+        let _ = self.acts.send(Act::Dress(look));
     }
 
     fn note(&mut self, title: &str, text: &str) {

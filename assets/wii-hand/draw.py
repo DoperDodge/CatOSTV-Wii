@@ -5,9 +5,13 @@
 
 writes
     assets/wii-hand/{point,open,closed}.svg        to look at and to edit from
-    assets/wii-hand/{point,open,closed}-{1..4}.png what catostv-shell draws
+    assets/wii-hand/{point,open,closed}-{1..4}.png what catostv-overlay draws
     target-root/usr/share/icons/CatosTV-Wii/       the same hand as a cursor
-                                                   theme, for apps
+                                                   theme, for a screen the
+                                                   overlay cannot draw on
+    target-root/usr/share/icons/CatosTV-Unseen/    a cursor theme of clear
+                                                   pixels, while the overlay
+                                                   draws the hands
 
 Where the look comes from is written down in SOURCE.
 
@@ -18,12 +22,15 @@ pointing finger (HOT). A shape is the white inside; the outline is a stroke
 around it, wide enough to fill the gaps between the fingers.
 """
 
+import struct
 import subprocess
 import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-THEME = HERE.parents[1] / "target-root/usr/share/icons/CatosTV-Wii"
+ICONS = HERE.parents[1] / "target-root/usr/share/icons"
+THEME = ICONS / "CatosTV-Wii"
+UNSEEN = ICONS / "CatosTV-Unseen"
 
 # The part of the frame that is drawn: x, y, width, height. src/hand.rs and
 # the cursors know the hot spot as a share of it.
@@ -145,7 +152,19 @@ def cursor(hand, target):
         subprocess.run(["xcursorgen", "-p", tmp, f"{tmp}/sizes", str(target)], check=True)
 
 
+def unseen(width, target):
+    """A cursor nobody sees. The overlay tells from its width what the app
+    wanted to show (Shape in crates/catostv-core/src/overlay.rs)."""
+    image = struct.pack("<9I", 36, 0xFFFD0002, 32, 1, width, 1, 0, 0, 0)
+    table = struct.pack("<3I", 0xFFFD0002, 32, 28)
+    head = b"Xcur" + struct.pack("<3I", 16, 0x10000, 1)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(head + table + image + bytes(4 * width))
+
+
 def main():
+    for width, name in enumerate(("default", "pointer", "text"), 1):
+        unseen(width, UNSEEN / "cursors" / name)
     for hand in HANDS:
         (HERE / f"{hand}.svg").write_text(svg(hand, 1))
         for player in PLAYERS:

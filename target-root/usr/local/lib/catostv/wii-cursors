@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
-# CatosTV: the names programs know the Wii hand's pictures by.
+# CatosTV: the names programs know the pictures of the Wii Remote's pointer by.
 #
-# The cursor theme comes with three pictures (assets/wii-hand/draw.py); every
+# Two cursor themes, three pictures each (assets/wii-hand/draw.py); every
 # other name is a link to one of them. The links are made here because neither
-# the repository nor an update package carries any. Shapes that are not named
-# here come from the theme it inherits (index.theme).
+# the repository nor an update package carries any.
 #
 # Run by post-install and scripts/deploy.sh; any number of times.
 set -euo pipefail
-cd "${1:-/usr/share/icons/CatosTV-Wii/cursors}"
+icons="${1:-/usr/share/icons}"
 
 names() {
   local picture="$1" name
   shift
-  [[ -f "$picture" && ! -L "$picture" ]] || { echo "wii-cursors: no $picture" >&2; exit 1; }
+  [[ -f "$picture" && ! -L "$picture" ]] || { echo "wii-cursors: no $PWD/$picture" >&2; exit 1; }
   for name in "$@"; do ln -sfn "$picture" "$name"; done
 }
 
+# The hand as a pointer, where the overlay cannot draw it. Shapes that are not
+# named here come from the theme it inherits (index.theme).
+cd "$icons/CatosTV-Wii/cursors"
 # The pointing hand: over nothing, over text and over what can be pressed. It
 # stays while a page loads.
 names default left_ptr arrow top_left_arrow pointer hand hand1 hand2 pointing_hand \
@@ -25,3 +27,22 @@ names default left_ptr arrow top_left_arrow pointer hand hand1 hand2 pointing_ha
 names grab openhand all-scroll fleur
 # The closed one: it is being moved.
 names grabbing closedhand move dnd-move
+
+# Nothing to see, while the overlay draws the hands: here every shape there is
+# has to be named. It tells what it means by how wide it is.
+cd "$icons/CatosTV-Unseen/cursors"
+# There is nothing to press.
+names default left_ptr arrow top_left_arrow right_ptr context-menu help question_arrow \
+  progress left_ptr_watch half-busy wait watch cell crosshair cross tcross plus \
+  alias link dnd-link dnd-ask dnd-none dnd-move move copy dnd-copy no-drop not-allowed forbidden \
+  crossed_circle circle X_cursor x-cursor pirate none
+# Something to press, to take hold of or to pull.
+names pointer hand hand1 hand2 pointing_hand grab openhand grabbing closedhand \
+  all-scroll fleur all-resize size_all zoom-in zoom-out \
+  e-resize n-resize ne-resize nw-resize s-resize se-resize sw-resize w-resize \
+  ew-resize ns-resize nesw-resize nwse-resize col-resize row-resize \
+  right_side top_side top_right_corner top_left_corner bottom_side \
+  bottom_right_corner bottom_left_corner left_side size_ver size_hor size_bdiag size_fdiag \
+  sb_h_double_arrow sb_v_double_arrow split_h split_v
+# A place for text.
+names text xterm ibeam vertical-text

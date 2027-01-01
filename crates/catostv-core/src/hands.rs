@@ -1,11 +1,14 @@
-//! What `catostv-inputd` tells `catostv-overlay`: where each Wii Remote's
+//! What `catostv-overlay` is told. By `catostv-inputd`: where each Wii Remote's
 //! hand is and how it looks. One datagram is the whole state of a hand, so
 //! one that gets lost is made up for by the next; while a hand is shown it is
 //! told again at least every [`AGAIN`], and a hand nobody speaks of for
-//! [`FORGOTTEN`] goes by itself (the service ended).
+//! [`FORGOTTEN`] goes by itself (the service ended). By the shell: whether there
+//! is something to press under the hand on its pages.
 
 use crate::ipc;
 use crate::wiimote::seat::Id;
+use std::io;
+use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -28,9 +31,8 @@ pub struct Hand {
     pub pressed: bool,
     /// It holds on to something and moves it.
     pub holds: bool,
-    /// It opens where there is nothing to press. (It is on CatosTV's own
-    /// pages, which tell by the shape of the system's pointer, and that one is
-    /// where this hand is.)
+    /// It opens where there is nothing to press ([`News::On`]): it leads, and is
+    /// on CatosTV's own pages.
     pub opens: bool,
     /// What it is on, where the app shows nothing of that by itself: left,
     /// top, right, bottom (shares of the display).
@@ -42,12 +44,15 @@ pub struct Hand {
 pub enum News {
     Hand(Hand),
     Gone(Id),
+    /// The hand that leads is on something to press, or on nothing.
+    On(bool),
 }
 
 impl News {
     pub fn encode(&self) -> String {
         match self {
             Self::Gone(id) => format!("gone {id}"),
+            Self::On(something) => format!("on {}", u8::from(*something)),
             Self::Hand(h) => {
                 let display = if h.display.is_empty() {
                     "-"
@@ -74,10 +79,12 @@ impl News {
     pub fn parse(text: &str) -> Option<Self> {
         let mut words = text.split_ascii_whitespace();
         let kind = words.next()?;
+        // Whose hand, mostly.
         let id: Id = words.next()?.parse().ok()?;
         let share = |w: &str| w.parse().ok().filter(|v| (0.0..=1.0).contains(v));
         let news = match kind {
             "gone" => Self::Gone(id),
+            "on" if id < 2 => Self::On(id == 1),
             "hand" => {
                 let display = words.next()?;
                 let (x, y) = (share(words.next()?)?, share(words.next()?)?);
@@ -110,6 +117,14 @@ impl News {
 /// Where `catostv-overlay` listens.
 pub fn socket_path() -> PathBuf {
     ipc::socket("catostv-overlay")
+}
+
+/// Tell it something now and then, without ever waiting for it.
+pub fn tell(news: &News) -> io::Result<()> {
+    let socket = UnixDatagram::unbound()?;
+    socket.set_nonblocking(true)?;
+    socket.send_to(news.encode().as_bytes(), socket_path())?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -145,6 +160,8 @@ mod tests {
                 ..Hand::default()
             }),
             News::Gone(4),
+            News::On(true),
+            News::On(false),
         ] {
             assert_eq!(News::parse(&news.encode()), Some(news));
         }
@@ -160,6 +177,9 @@ mod tests {
             "gone x",
             "gone 1 2",
             "wave 1",
+            "on",
+            "on 2",
+            "on 1 1",
             "hand 1 A 0.5 0.5 0",
             "hand 1 A 0.5 1.5 0 -",
             "hand 1 A 0.5 NaN 0 -",

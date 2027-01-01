@@ -4,8 +4,7 @@
 //!
 //! The hands that point are drawn by catostv-overlay, over Home as over every
 //! app. Home only hears from catostv-inputd that there is one (`Hand`), and
-//! shows by the shape of the pointer, which nobody sees then, whether there is
-//! something to press under it.
+//! tells the overlay whether there is something to press under it.
 
 use crate::canvas::Canvas;
 use crate::theme;
@@ -34,8 +33,6 @@ pub const SIZE: f32 = 74.0;
 /// The compositor may still report the hand's last way this long after it
 /// went.
 const LEAVES: f64 = 0.25;
-/// It takes the system's pointer this long to get out of sight.
-const DRESSES: f64 = 0.5;
 
 fn picture(pose: Pose, player: Id) -> &'static [u8] {
     macro_rules! of {
@@ -206,34 +203,36 @@ fn turned<H: Copy>(
 /// Whether a remote's hand moves the pointer, as catostv-inputd says.
 #[derive(Debug, Default)]
 pub struct Hand {
-    /// Since when.
-    here: Option<f64>,
+    here: bool,
     went: Option<f64>,
+    /// What the overlay was told last ([`Self::comes_onto`]).
+    on: Option<bool>,
 }
 
 impl Hand {
     pub fn is_here(&self) -> bool {
-        self.here.is_some()
+        self.here
     }
 
     /// The pointer is moved by the remote, not by a mouse.
     pub fn moves_pointer(&self, now: f64) -> bool {
-        self.is_here() || self.went.is_some_and(|t| now - t < LEAVES)
+        self.here || self.went.is_some_and(|t| now - t < LEAVES)
     }
 
-    /// The system's pointer may still be an arrow for this long (seconds).
-    pub fn undresses(&self, now: f64) -> Option<f64> {
-        let left = self.here? + DRESSES - now;
-        (left > 0.0).then_some(left)
+    /// There is something to press under it, or nothing. Returns whether that
+    /// is news.
+    pub fn comes_onto(&mut self, something: bool) -> bool {
+        self.on.replace(something) != Some(something)
     }
 
     /// It came or went. `now` here and above: seconds on one clock that also
     /// runs while nothing is drawn (egui's stands still then).
     pub fn tell(&mut self, here: bool, now: f64) {
-        if self.is_here() && !here {
+        if self.here && !here {
             self.went = Some(now);
         }
-        self.here = here.then(|| self.here.unwrap_or(now));
+        self.here = here;
+        self.on = None;
     }
 }
 
@@ -284,16 +283,25 @@ mod tests {
         assert!(!h.is_here() && !h.moves_pointer(0.0));
         h.tell(true, 1.0);
         assert!(h.is_here() && h.moves_pointer(9.0));
-        // There may be an arrow for a moment.
-        h.tell(true, 1.2);
-        assert!(h.undresses(1.4).is_some_and(|t| (t - 0.1).abs() < 1e-9));
-        assert_eq!(h.undresses(1.6), None);
         h.tell(false, 9.0);
         assert!(!h.is_here());
         assert!(h.moves_pointer(9.2) && !h.moves_pointer(9.3));
         // Nobody there, said once more.
         h.tell(false, 12.0);
         assert!(!h.moves_pointer(12.1));
+    }
+
+    #[test]
+    fn the_overlay_is_told_what_it_is_on_once() {
+        let mut h = Hand::default();
+        h.tell(true, 1.0);
+        let news: Vec<bool> = [false, false, true, true, false]
+            .map(|on| h.comes_onto(on))
+            .into();
+        assert_eq!(news, [true, false, true, false, true]);
+        // It was away: who draws it may be a new one.
+        h.tell(true, 9.0);
+        assert!(h.comes_onto(false));
     }
 
     #[test]

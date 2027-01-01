@@ -13,7 +13,7 @@ use crate::raster::{Area, Painting, Raster};
 use catostv_core::Result;
 use catostv_core::hands::{self, FORGOTTEN, News};
 use catostv_core::outputs::Output;
-use catostv_core::overlay::{Board, Event, LEFT, Overlay, Picture, Shape, Spec, Sprite, TOP};
+use catostv_core::overlay::{Board, Event, LEFT, Overlay, Picture, Spec, Sprite, TOP};
 use catostv_core::wiimote::seat::Id;
 use eframe::egui::{self, Pos2, Rect, pos2, vec2};
 use std::collections::BTreeMap;
@@ -301,8 +301,8 @@ pub struct Stage {
     painter: Painter,
     hands: BTreeMap<Id, Hand>,
     tables: Vec<Table>,
-    /// What the system's pointer is over.
-    under: Shape,
+    /// There is something to press under the hand that opens.
+    on: bool,
     /// Something is to be shown that is not on the screen yet.
     due: bool,
     /// When something changes by itself.
@@ -316,7 +316,7 @@ impl Stage {
             painter: Painter::default(),
             hands: BTreeMap::new(),
             tables: Vec::new(),
-            under: Shape::Unknown,
+            on: true,
             due: false,
             next: None,
         }
@@ -338,6 +338,7 @@ impl Stage {
                     hand.here = false;
                 }
             }
+            News::On(something) => self.on = something,
         }
         self.due = true;
     }
@@ -367,10 +368,6 @@ impl Stage {
                     if let Some(t) = self.tables.iter_mut().find(|t| t.board == board) {
                         t.beat = None;
                     }
-                }
-                Event::Shape(shape) => {
-                    self.under = shape;
-                    self.due = true;
                 }
                 Event::Closed(board) => {
                     self.overlay.remove_board(board)?;
@@ -410,7 +407,7 @@ impl Stage {
         self.due = false;
         let mut moving = false;
         for hand in self.hands.values_mut() {
-            let target = !hand.told.opens || self.under != Shape::Arrow;
+            let target = !hand.told.opens || self.on;
             moving |= hand.step(target, now);
         }
         let went: Vec<Id> = self
@@ -423,14 +420,6 @@ impl Stage {
             self.hands.remove(&id);
         }
         self.set_tables()?;
-        // The pointer's shape matters only to a hand that opens, and following
-        // it costs a little with every picture of a film.
-        let opens = self.hands.values().find(|h| h.here && h.told.opens);
-        let display = opens.map(|h| h.told.display.clone());
-        if display.is_none() {
-            self.under = Shape::Unknown;
-        }
-        self.overlay.watch(display.as_deref())?;
         for i in 0..self.tables.len() {
             if self.tables[i].ready {
                 self.show(i, moving, now)?;
@@ -630,4 +619,62 @@ impl Stage {
 /// Over the apps of this session.
 pub fn connect() -> Result<Stage> {
     Ok(Stage::new(Overlay::connect()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pose after `secs` of a hand that is told all the time.
+    fn after(told: &hands::Hand, something: bool, secs: f64) -> Pose {
+        let mut h = Hand::new(told.clone(), 0.0);
+        let mut now = 0.0;
+        while now < secs {
+            now += 0.016;
+            h.tell(told.clone(), now);
+            h.step(!told.opens || something, now);
+        }
+        h.pose(now)
+    }
+
+    #[test]
+    fn a_hand_opens_over_nothing_on_our_own_pages_only() {
+        let home = hands::Hand {
+            id: 1,
+            opens: true,
+            ..Default::default()
+        };
+        assert_eq!(after(&home, true, 2.0), Pose::Point);
+        assert_eq!(after(&home, false, 0.2), Pose::Point, "on its way");
+        assert_eq!(after(&home, false, 0.6), Pose::Open);
+        let app = hands::Hand {
+            opens: false,
+            ..home.clone()
+        };
+        assert_eq!(after(&app, false, 2.0), Pose::Point);
+        for hand in [home, app] {
+            let holds = hands::Hand {
+                pressed: true,
+                holds: true,
+                ..hand
+            };
+            assert_eq!(after(&holds, false, 2.0), Pose::Closed);
+        }
+    }
+
+    #[test]
+    fn a_hand_nobody_speaks_of_goes_by_itself() {
+        let mut h = Hand::new(hands::Hand::default(), 0.0);
+        let mut now = 0.0;
+        while now < 1.5 {
+            now += 0.016;
+            h.step(true, now);
+        }
+        assert!(h.shown == 1.0 && !h.gone());
+        while now < 2.0 {
+            now += 0.016;
+            h.step(true, now);
+        }
+        assert!(h.gone());
+    }
 }

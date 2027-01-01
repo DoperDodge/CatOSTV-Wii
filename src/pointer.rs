@@ -363,19 +363,6 @@ impl Pointer {
         self.last_move = None;
         ctx.set_cursor_icon(egui::CursorIcon::None);
     }
-
-    /// The Wii Remote's hand is the pointer now, and there is no other cursor
-    /// with it, nor after it. Nobody sees the one that is set here, but its
-    /// shape tells catostv-overlay what the hand is on: something to press,
-    /// or nothing.
-    pub fn hand(&mut self, ctx: &egui::Context, press: bool) {
-        self.last_move = None;
-        ctx.set_cursor_icon(if press {
-            egui::CursorIcon::PointingHand
-        } else {
-            egui::CursorIcon::Default
-        });
-    }
 }
 
 #[cfg(test)]

@@ -152,19 +152,17 @@ def cursor(hand, target):
         subprocess.run(["xcursorgen", "-p", tmp, f"{tmp}/sizes", str(target)], check=True)
 
 
-def unseen(width, target):
-    """A cursor nobody sees. The overlay tells from its width what the app
-    wanted to show (Shape in crates/catostv-core/src/overlay.rs)."""
-    image = struct.pack("<9I", 36, 0xFFFD0002, 32, 1, width, 1, 0, 0, 0)
+def unseen(target):
+    """A cursor nobody sees: one clear pixel."""
+    image = struct.pack("<9I", 36, 0xFFFD0002, 32, 1, 1, 1, 0, 0, 0)
     table = struct.pack("<3I", 0xFFFD0002, 32, 28)
     head = b"Xcur" + struct.pack("<3I", 16, 0x10000, 1)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(head + table + image + bytes(4 * width))
+    target.write_bytes(head + table + image + bytes(4))
 
 
 def main():
-    for width, name in enumerate(("default", "pointer", "text"), 1):
-        unseen(width, UNSEEN / "cursors" / name)
+    unseen(UNSEEN / "cursors" / "default")
     for hand in HANDS:
         (HERE / f"{hand}.svg").write_text(svg(hand, 1))
         for player in PLAYERS:

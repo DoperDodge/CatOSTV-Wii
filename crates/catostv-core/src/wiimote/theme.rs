@@ -295,9 +295,9 @@ mod tests {
             (HAND, "move", "grabbing"),
             (UNSEEN, "left_ptr", "default"),
             (UNSEEN, "not-allowed", "default"),
-            (UNSEEN, "hand2", "pointer"),
-            (UNSEEN, "ew-resize", "pointer"),
-            (UNSEEN, "xterm", "text"),
+            (UNSEEN, "hand2", "default"),
+            (UNSEEN, "ew-resize", "default"),
+            (UNSEEN, "xterm", "default"),
         ] {
             let link = dir.path().join(theme).join("cursors").join(name);
             let link = std::fs::read_link(link).unwrap();

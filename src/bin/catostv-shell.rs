@@ -42,8 +42,8 @@ use catostv_core::wiimote::pairing::PairEvent;
 use catostv_core::wiimote::status::{self as wii_status, Control};
 use catostv_core::wlpointer::PAGE_STEP;
 use catostv_core::{
-    android, cec, compositor, cursor, desktop, env, idle, kdeconnect, keyboard, power, remote,
-    uinput,
+    android, cec, compositor, cursor, desktop, env, hands, idle, kdeconnect, keyboard, power,
+    remote, uinput,
 };
 use eframe::egui::{self, Rect};
 use std::cell::RefCell;
@@ -6188,12 +6188,9 @@ impl eframe::App for ShellApp {
             self.hits.clear();
         }
         if self.hand.is_here() && self.saver.is_none() && !frame_blank {
-            let mono = self.started.elapsed().as_secs_f64();
-            if let Some(left) = self.hand.undresses(mono) {
-                ctx.request_repaint_after(Duration::from_secs_f64(left));
-            } else {
-                let press = self.under_hand().is_some_and(|t| self.is_button(t));
-                self.pointer.hand(&ctx, press);
+            let on = self.under_hand().is_some_and(|t| self.is_button(t));
+            if self.hand.comes_onto(on) {
+                let _ = hands::tell(&hands::News::On(on));
             }
         }
         self.fetch_fin_images();

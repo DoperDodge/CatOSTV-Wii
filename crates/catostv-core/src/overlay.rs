@@ -97,34 +97,6 @@ pub enum Event {
     Closed(Board),
     /// The time for the next picture, as asked for with [`Overlay::beat`].
     Beat(Board),
-    /// The system's pointer has another shape ([`Overlay::watch`]).
-    Shape(Shape),
-}
-
-/// What the system's pointer is over, told by its shape. While a hand is
-/// shown the pointer is the theme "CatosTV-Unseen": nothing to see, but as
-/// many pixels wide as written here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Shape {
-    /// 1: an arrow, there is nothing to press.
-    Arrow,
-    /// 2: something to press or to move.
-    Press,
-    /// 3: a place for text.
-    Text,
-    /// A program's own pointer, or one somebody can see.
-    Unknown,
-}
-
-impl Shape {
-    fn of(width: u32) -> Self {
-        match width {
-            1 => Self::Arrow,
-            2 => Self::Press,
-            3 => Self::Text,
-            _ => Self::Unknown,
-        }
-    }
 }
 
 const COMPOSITOR: &str = "wl_compositor";
@@ -132,9 +104,6 @@ const SUBCOMPOSITOR: &str = "wl_subcompositor";
 const SHM: &str = "wl_shm";
 const SHELL: &str = "zwlr_layer_shell_v1";
 const VIEWPORTER: &str = "wp_viewporter";
-const SEAT: &str = "wl_seat";
-const SOURCES: &str = "ext_output_image_capture_source_manager_v1";
-const CAPTURE: &str = "ext_image_copy_capture_manager_v1";
 
 /// The layer above full-screen windows.
 const OVERLAY: u32 = 3;
@@ -168,14 +137,6 @@ struct Surface {
     ready: bool,
 }
 
-/// What tells the shape of the pointer on one display.
-struct Watch {
-    output: u32,
-    source: u32,
-    cursor: u32,
-    session: u32,
-}
-
 pub struct Overlay {
     conn: Conn,
     compositor: u32,
@@ -187,11 +148,6 @@ pub struct Overlay {
     surfaces: HashMap<u32, Surface>,
     /// `wl_callback` → board.
     beats: HashMap<u32, u32>,
-    seat: Option<u32>,
-    pointer: Option<u32>,
-    /// The managers of picture sources and of pictures.
-    capture: Option<(u32, u32)>,
-    watch: Option<Watch>,
 }
 
 /// Memory without a file system: it is gone with the last one who has it.
@@ -234,11 +190,6 @@ impl Overlay {
         let shm = bind(SHM, 1)?;
         let shell = bind(SHELL, 3)?;
         let viewporter = bind(VIEWPORTER, 1)?;
-        let seat = bind(SEAT, 5).ok();
-        let capture = match (bind(SOURCES, 1), bind(CAPTURE, 1)) {
-            (Ok(sources), Ok(pictures)) => Some((sources, pictures)),
-            _ => None,
-        };
         let mut outputs = Outputs::default();
         for (global, interface, version) in &globals {
             outputs.global(&mut conn, (*global, interface, *version))?;
@@ -256,10 +207,6 @@ impl Overlay {
             outputs,
             surfaces: HashMap::new(),
             beats: HashMap::new(),
-            seat,
-            pointer: None,
-            capture,
-            watch: None,
         };
         o.take_note(events)?;
         o.conn.set_timeout(Duration::from_secs(5));
@@ -293,16 +240,6 @@ impl Overlay {
                         .global(&mut self.conn, (global, &interface, version))?;
                 } else {
                     self.outputs.gone(rd_u32(&args, 0).unwrap_or(0));
-                }
-            } else if Some(obj) == self.seat {
-                if op == 0 {
-                    self.seat_has(rd_u32(&args, 0).unwrap_or(0))?;
-                }
-            } else if self.watch.as_ref().is_some_and(|w| w.session == obj) {
-                match op {
-                    0 => events.push(Event::Shape(Shape::of(rd_u32(&args, 0).unwrap_or(0)))),
-                    5 => self.stop_watching()?,
-                    _ => {}
                 }
             } else if let Some(board) = self.beats.remove(&obj) {
                 if self.surfaces.contains_key(&board) {
@@ -341,70 +278,6 @@ impl Overlay {
             self.outputs.settle(&mut self.conn)?;
         }
         Ok(events)
-    }
-
-    /// Somebody points, or nobody any more.
-    fn seat_has(&mut self, capabilities: u32) -> Result<()> {
-        let Some(seat) = self.seat else {
-            return Ok(());
-        };
-        match (capabilities & 1 != 0, self.pointer) {
-            (true, None) => {
-                let id = self.conn.new_id();
-                self.conn.send(seat, 0, &[Arg::U(id)])?;
-                self.pointer = Some(id);
-            }
-            (false, Some(id)) => {
-                self.stop_watching()?;
-                self.conn.send(id, 1, &[])?;
-                self.pointer = None;
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    /// Say which shape the pointer has on this display
-    /// ([`Event::Shape`]; what it has now comes first), or no longer. Does
-    /// nothing when it is done already, or when it cannot be done.
-    pub fn watch(&mut self, display: Option<&str>) -> Result<()> {
-        let output = display
-            .and_then(|d| self.layout().choose(d))
-            .and_then(|o| self.outputs.object(&o.name));
-        if self.watch.as_ref().map(|w| w.output) == output {
-            return Ok(());
-        }
-        self.stop_watching()?;
-        let (Some(output), Some(pointer), Some((sources, pictures))) =
-            (output, self.pointer, self.capture)
-        else {
-            return Ok(());
-        };
-        let [source, cursor, session] = std::array::from_fn(|_| self.conn.new_id());
-        self.conn
-            .send(sources, 0, &[Arg::U(source), Arg::U(output)])?;
-        self.conn.send(
-            pictures,
-            1,
-            &[Arg::U(cursor), Arg::U(source), Arg::U(pointer)],
-        )?;
-        self.conn.send(cursor, 1, &[Arg::U(session)])?;
-        self.watch = Some(Watch {
-            output,
-            source,
-            cursor,
-            session,
-        });
-        Ok(())
-    }
-
-    fn stop_watching(&mut self) -> Result<()> {
-        if let Some(w) = self.watch.take() {
-            self.conn.send(w.session, 1, &[])?;
-            self.conn.send(w.cursor, 0, &[])?;
-            self.conn.send(w.source, 0, &[])?;
-        }
-        Ok(())
     }
 
     fn surface(&mut self) -> Result<u32> {

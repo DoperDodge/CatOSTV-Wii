@@ -4,7 +4,8 @@
 #   scripts/fetch-cattube.sh ROOT
 #
 # ROOT/usr/local/bin/cattube and ROOT/usr/local/share/cattube/ (the player's
-# controls). The download is kept in ~/.cache/catostv-build and checked
+# controls, which learn the Wii hand here: assets/cattube/hand.lua), and its
+# licences. The download is kept in ~/.cache/catostv-build and checked
 # against the sha256 in the lock file every time; a mismatch stops the
 # build. CATTUBE_TARBALL=FILE uses a local release tarball instead (still
 # checked), for testing a CatTube build before it is released.
@@ -45,4 +46,16 @@ SRC="$TMP/cattube-$VERSION-x86_64"
 install -Dm755 "$SRC/bin/cattube" "$ROOT/usr/local/bin/cattube"
 install -d "$ROOT/usr/local/share/cattube"
 install -m644 "$SRC"/share/cattube/* "$ROOT/usr/local/share/cattube/"
+install -d "$ROOT/usr/local/share/licenses/cattube"
+install -m644 "$SRC"/LICENSE* "$ROOT/usr/local/share/licenses/cattube/"
+
+HAND="$HERE/assets/cattube/hand.lua"
+OSD="$ROOT/usr/local/share/cattube/cattube-osd.lua"
+while IFS= read -r line; do
+  grep -qF -- "$line" "$OSD" || {
+    echo "CatTube $VERSION: its player no longer has \"$line\", which assets/cattube/hand.lua relies on" >&2
+    exit 1
+  }
+done < <(sed -n 's/^--= //p' "$HAND")
+cat "$HAND" >> "$OSD"
 echo "==> CatTube $VERSION in $ROOT"

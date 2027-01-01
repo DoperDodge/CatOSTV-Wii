@@ -32,6 +32,8 @@
 --   pick from) and the panel is drawn here, so the shell's window never
 --   comes over the film. While it shows: Up / Down change the volume, OK
 --   mutes, Left opens the outputs list (the shell's), Back closes it.
+--   The Wii hand, a finger or a mouse: see player-hand.lua, which uses what
+--   is at the end of this file.
 --   Loading: a spinner while playback waits for the network without being
 --   paused (a new audio or subtitle track is read from the server again, a
 --   seek, a slow connection); OK does not pause then.
@@ -60,6 +62,8 @@ local shown = false
 local focus = 1 -- index into visible_buttons(); set to Pause when shown
 local on_bar = false -- the seek bar has focus
 local scrubs = 0 -- consecutive scrubs while held: step grows
+local seek_at = nil -- where the hand holds the seek bar (seconds)
+local drawn = {} -- where the visible buttons are: { x, y, w, h }
 local hide_timer = nil
 local tick_timer = nil
 
@@ -183,7 +187,7 @@ local function render()
         set_osd(a.text)
         return
     end
-    local pos = mp.get_property_number("time-pos", 0)
+    local pos = seek_at or mp.get_property_number("time-pos", 0)
     local dur = mp.get_property_number("duration", 0)
     local paused = mp.get_property_native("pause", false)
     local title = mp.get_property("media-title", "")
@@ -264,6 +268,7 @@ local function render()
     local start = { ep = 120, play = (W - group_w.play) / 2, track = W - 120 - group_w.track }
     -- Well clear of the bottom edge (TVs crop it).
     local by = 952
+    drawn = {}
     for i, b in ipairs(shown_buttons) do
         local x = start[b.group]
         start[b.group] = x + widths[i] + gap
@@ -277,6 +282,7 @@ local function render()
         end
         a:draw_start()
         rect(a, x, by, widths[i], bh, bh / 2)
+        drawn[i] = { x = x, y = by, w = widths[i], h = bh }
         a:draw_stop()
         a:new_event()
         a:append(string.format("{\\an5\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b%d\\1c&H%s&\\1a&H00&}%s",
@@ -358,8 +364,10 @@ render_menu = function(a)
     local px, py, pw = 1300, 140, 540
     local rh, visible = 66, 9
     local n = #menu.items
-    local first = math.max(1, math.min(menu.index - visible + 1, n - visible + 1))
-    if menu.index < first then first = menu.index end
+    -- The rows stay where they are as long as the chosen one is among them.
+    local first = math.max(menu.first or 1, menu.index - visible + 1)
+    first = math.max(1, math.min(first, menu.index, n - visible + 1))
+    menu.first = first
     local shown_n = math.min(visible, n - first + 1)
     local ph = 96 + shown_n * rh + 24
     a:new_event()
@@ -942,3 +950,56 @@ mp.observe_property("pause", "native", function(_, paused)
     check_loading()
     render()
 end)
+
+local found, hand = pcall(dofile, "/usr/local/share/catostv/player-hand.lua")
+if found then
+    hand({
+        now = function()
+            local x, y = card_box()
+            return { shown = shown, buttons = drawn, menu = menu, vol = vol,
+                card = card and { x = x, y = y } }
+        end,
+        choose = function(what, i)
+            if what == "bar" and not on_bar then
+                on_bar, scrubs = true, 0
+            elseif what == "button" and (on_bar or focus ~= i) then
+                focus, on_bar = i, false
+            elseif what == "card" and card.focus ~= i then
+                card.focus = i
+            elseif what == "row" and menu.index ~= i then
+                menu.index = i
+            else
+                return
+            end
+            render()
+        end,
+        press = function(what, i)
+            notify()
+            if what == "card" then
+                card.focus = i
+                card_ok()
+                return
+            elseif what == "row" then
+                menu.index = i
+                menu_pick()
+                return
+            elseif not shown then
+                show()
+                return
+            end
+            focus, on_bar = what == "button" and i or pause_index(), false
+            local b = visible_buttons()[focus]
+            if b then b.act() end
+            render()
+            arm_hide()
+        end,
+        volume = vol_key,
+        back = on_back,
+        preview = function(seconds)
+            seek_at = seconds
+            render()
+        end,
+        stay = arm_hide,
+        draw = render,
+    })
+end

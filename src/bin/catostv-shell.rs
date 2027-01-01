@@ -13,7 +13,7 @@
 use catostv::canvas::Canvas;
 use catostv::hand::Hand;
 use catostv::images::Images;
-use catostv::pointer::{Hover, Mouse, Pointer, PutDown};
+use catostv::pointer::{self, Drag, Hover, Mouse, Pointer, PutDown};
 use catostv::ui::shell::{self as view, ShellView};
 use catostv::{catfyn, config, jobs::Jobs, keys, theme};
 use catostv_core::apps::{AppEntry, AppSource};
@@ -40,6 +40,7 @@ use catostv_core::shell::{Effect, Page, Shell, StoreItem, StoreJob, Target};
 use catostv_core::wiimote::button::Button;
 use catostv_core::wiimote::pairing::PairEvent;
 use catostv_core::wiimote::status::{self as wii_status, Control};
+use catostv_core::wlpointer::PAGE_STEP;
 use catostv_core::{
     android, cec, compositor, cursor, desktop, env, idle, kdeconnect, keyboard, power, remote,
     uinput,
@@ -947,8 +948,13 @@ struct ShellApp {
     hover: Hover<Target>,
     /// Where the pointer was last seen.
     pointer_at: Option<egui::Pos2>,
-    /// What the Wii Remote points with, drawn by the shell itself.
+    /// The Wii Remote's, which catostv-overlay draws.
     hand: Hand,
+    /// A page that is taken along with it, or the slider it holds.
+    drag: Drag,
+    slider: Option<Target>,
+    /// A design unit in points, as drawn last.
+    unit: f32,
     /// Under the hand when A went down on the test page.
     hand_pressed: Option<Target>,
     configured: Vec<AppEntry>,
@@ -1331,6 +1337,9 @@ impl ShellApp {
             hover: Hover::default(),
             pointer_at: None,
             hand: Hand::default(),
+            drag: Drag::default(),
+            slider: None,
+            unit: 1.0,
             hand_pressed: None,
             configured: Vec::new(),
             discovered: Vec::new(),
@@ -2677,6 +2686,40 @@ impl ShellApp {
     fn under_hand(&self) -> Option<Target> {
         let at = self.pointer_at.filter(|_| self.hand.is_here())?;
         view::hit_test(&self.hits, at)
+    }
+
+    /// A page is taken along with the hand that holds it, or with two fingers:
+    /// the selection goes on with it. A slider goes where the hand is: returns
+    /// that place on it.
+    fn take_along(
+        &mut self,
+        p: &pointer::Frame,
+        by_hand: bool,
+        actions: &mut Vec<Action>,
+    ) -> Option<Target> {
+        let (by, begins) = p.drag?;
+        let at = self.pointer_at?;
+        if begins {
+            let over = view::hit(&self.hits, at);
+            self.drag.begin(over.map(|(r, _)| r), by_hand, self.unit);
+            self.slider = over.map(|(_, t)| t).filter(|t| t.is_level());
+        }
+        // The pointer's events are made for apps, which go further.
+        let scale = if by_hand { PAGE_STEP as f32 } else { 1.0 };
+        let (right, down) = self.drag.go(by * scale);
+        let steps = |n: i32, on, back| {
+            let action = if n > 0 { on } else { back };
+            std::iter::repeat_n(action, n.unsigned_abs().min(5) as usize)
+        };
+        actions.extend(steps(down, Action::Down, Action::Up));
+        let Some(slider) = self.slider else {
+            actions.extend(steps(right, Action::Right, Action::Left));
+            return None;
+        };
+        let x = at.x + self.drag.sideways()?;
+        let level = view::level_at(&self.hits, slider, x).filter(|t| *t != slider)?;
+        self.slider = Some(level);
+        Some(level)
     }
 
     /// Beside a dialog there is nothing to press, although a click there
@@ -4391,9 +4434,9 @@ impl ShellApp {
                 }
             }
             Msg::Ipc(ShellCommand::WiiChanged, _) => self.wii.changed(),
-            Msg::Ipc(ShellCommand::WiiHand(look), _) => {
-                self.hand.tell(look, self.started.elapsed().as_secs_f64());
-                if look.is_none() {
+            Msg::Ipc(ShellCommand::WiiHand(here), _) => {
+                self.hand.tell(here, self.started.elapsed().as_secs_f64());
+                if !here {
                     self.hover.left();
                 }
                 ctx.request_repaint();
@@ -5721,9 +5764,6 @@ impl eframe::App for ShellApp {
         let by_hand = self.hand.moves_pointer(mono);
         if by_hand {
             self.pointer.hide(&ctx);
-            if let Some(pos) = p.moved_to {
-                self.hand.moved(pos);
-            }
         }
         if self.mouse.takes(&p, by_hand) {
             let _ = Control::Mouse.send();
@@ -5732,6 +5772,7 @@ impl eframe::App for ShellApp {
             p = Default::default();
             self.pending_nav.clear();
         }
+        let level = self.take_along(&p, by_hand, &mut actions);
         if self.saver.is_some() {
             // Nobody points at what is behind it.
             p.moved_to = None;
@@ -5746,6 +5787,7 @@ impl eframe::App for ShellApp {
             || p.click.is_some()
             || p.back
             || p.wheel != 0
+            || p.drag.is_some()
             // The display is on again already.
             || p.stirs && self.blank_since.is_some();
         if touched || !focused || self.over_app.is_some() {
@@ -5857,9 +5899,8 @@ impl eframe::App for ShellApp {
             if let Some(due) = self.hover.due() {
                 ctx.request_repaint_after(due.saturating_duration_since(now));
             }
-            if let Some(pos) = p.click
-                && let Some(t) = view::hit_test(&self.hits, pos)
-            {
+            let clicked = p.click.and_then(|pos| view::hit_test(&self.hits, pos));
+            for t in clicked.into_iter().chain(level) {
                 effects.extend(self.shell.pointer(t, true, &sctx));
             }
             if p.back {
@@ -6133,19 +6174,19 @@ impl eframe::App for ShellApp {
             || self.animating()
             || now.duration_since(self.page_since).as_secs_f32() < 0.3;
         self.hits = c.take_hits();
+        self.unit = c.len(1.0);
         if self.launching.is_some() {
             // Its picture covers them.
             self.hits.clear();
         }
-        if self.saver.is_none() && !frame_blank {
-            let target = self.under_hand().is_some_and(|t| self.is_button(t));
-            let holds = self.shell.wii_watch(&self.sys) == WiiWatch::Test
-                && self.sys.wii.status.as_ref().is_some_and(|s| {
-                    let owner = s.remotes.iter().find(|r| r.owner);
-                    owner.is_some_and(|r| r.buttons.contains(Button::B))
-                });
+        if self.hand.is_here() && self.saver.is_none() && !frame_blank {
             let mono = self.started.elapsed().as_secs_f64();
-            self.hand.show(&c, mono, self.pointer_at, target, holds);
+            if let Some(left) = self.hand.undresses(mono) {
+                ctx.request_repaint_after(Duration::from_secs_f64(left));
+            } else {
+                let press = self.under_hand().is_some_and(|t| self.is_button(t));
+                self.pointer.hand(&ctx, press);
+            }
         }
         self.fetch_fin_images();
         {

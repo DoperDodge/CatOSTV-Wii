@@ -57,6 +57,7 @@ pub const DEBUG_PACKAGES: &[&str] = &["openssh", "sudo", "rsync"];
 /// Binaries copied from the live ISO into the installed system.
 pub const INSTALLED_BINARIES: &[&str] = &[
     "catostv-shell",
+    "catostv-overlay",
     "catostv-ctl",
     "catostv-diag",
     "catostv-inputd",

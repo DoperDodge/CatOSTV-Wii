@@ -400,7 +400,7 @@ impl Stage {
         self.due = false;
         let mut moving = false;
         for hand in self.hands.values_mut() {
-            let target = !hand.told.leads || self.under != Shape::Arrow;
+            let target = !hand.told.opens || self.under != Shape::Arrow;
             moving |= hand.step(target, now);
         }
         let went: Vec<Id> = self
@@ -413,10 +413,10 @@ impl Stage {
             self.hands.remove(&id);
         }
         self.set_tables()?;
-        // The pointer's shape matters only to the hand that is there, and
-        // following it costs a little with every picture of a film.
-        let leader = self.hands.values().find(|h| h.here && h.told.leads);
-        let display = leader.map(|h| h.told.display.clone());
+        // The pointer's shape matters only to a hand that opens, and following
+        // it costs a little with every picture of a film.
+        let opens = self.hands.values().find(|h| h.here && h.told.opens);
+        let display = opens.map(|h| h.told.display.clone());
         if display.is_none() {
             self.under = Shape::Unknown;
         }

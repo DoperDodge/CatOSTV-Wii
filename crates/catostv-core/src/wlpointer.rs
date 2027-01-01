@@ -28,7 +28,7 @@ const NOTCH: f64 = 15.0;
 /// Programs move their page by one to twelve pixels for each unit two fingers
 /// move (Chromium: twelve). This many pixels of the hand are one unit, so the
 /// page stays about where the hand has it.
-const PAGE_STEP: f64 = 5.0;
+pub const PAGE_STEP: f64 = 5.0;
 
 /// Steps the layout is divided in for the protocol's absolute motion.
 const EXTENT: u32 = 1 << 24;

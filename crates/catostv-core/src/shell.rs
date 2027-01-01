@@ -1187,6 +1187,11 @@ impl Target {
             t => t,
         }
     }
+
+    /// A place on a slider.
+    pub fn is_level(self) -> bool {
+        matches!(self, Self::SettingsLevel(..) | Self::QuickLevel(..))
+    }
 }
 
 /// A click on the slider of this row sets it. (Others show how far

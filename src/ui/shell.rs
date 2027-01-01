@@ -4624,11 +4624,22 @@ fn draw_store_app(c: &C, v: &ShellView, item: &StoreItem, index: usize) {
 
 /// Hit-test helper: the topmost target under `pos`.
 pub fn hit_test(hits: &[(Rect, Target)], pos: eframe::egui::Pos2) -> Option<Target> {
+    hit(hits, pos).map(|(_, t)| t)
+}
+
+/// The same, and where it is.
+pub fn hit(hits: &[(Rect, Target)], pos: eframe::egui::Pos2) -> Option<(Rect, Target)> {
+    let topmost = hits.iter().rev().find(|(r, _)| r.contains(pos)).copied();
+    topmost.filter(|(_, t)| *t != Target::Item(usize::MAX))
+}
+
+/// The place on the same slider as `level` that is nearest to `x`.
+pub fn level_at(hits: &[(Rect, Target)], level: Target, x: f32) -> Option<Target> {
+    let away = |r: &Rect| (r.center().x - x).abs();
     hits.iter()
-        .rev()
-        .find(|(r, _)| r.contains(pos))
+        .filter(|(_, t)| t.is_level() && t.whole() == level.whole())
+        .min_by(|(a, _), (b, _)| away(a).total_cmp(&away(b)))
         .map(|(_, t)| *t)
-        .filter(|t| *t != Target::Item(usize::MAX))
 }
 
 /// A sheet with a title, a line of context and two cards; OK picks the

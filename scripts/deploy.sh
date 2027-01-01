@@ -68,7 +68,7 @@ if [[ -n "$ANDROID_IMAGE" && "$ANDROID_IMAGE" != stock ]]; then
 fi
 
 # Keep in sync with install::INSTALLED_BINARIES (a unit test checks).
-BINS=(catostv-shell catostv-ctl catostv-diag catostv-inputd catostv-cecd catostv-castd catostv-remoted catostv-wlfilter)
+BINS=(catostv-shell catostv-overlay catostv-ctl catostv-diag catostv-inputd catostv-cecd catostv-castd catostv-remoted catostv-wlfilter)
 
 if (( BUILD )); then
   echo "==> cargo build --release"
@@ -282,7 +282,7 @@ if [ "$SESSION" = 1 ]; then
   done
 else
   sudo pkill -x catostv-shell || true
-  for d in catostv-inputd catostv-cecd catostv-castd catostv-remoted; do sudo pkill -x "$d" || true; done
+  for d in catostv-overlay catostv-inputd catostv-cecd catostv-castd catostv-remoted; do sudo pkill -x "$d" || true; done
 fi
 sudo rm -rf "$STAGE"
 echo "done: $(catostv-diag version 2>/dev/null || echo installed)"

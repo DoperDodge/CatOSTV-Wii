@@ -1,17 +1,30 @@
-//! Mouse / touchpad input ("allow cursor use").
+//! Mouse / touchpad input ("allow cursor use"), and the Wii Remote's hand.
 //!
 //! The TV is remote-first, so the pointer is an *extra*: hovering focuses
 //! what is under it, a click is OK, a right click is Back and the wheel
-//! moves up/down. The cursor hides itself after a few seconds without
-//! movement or as soon as a key is pressed.
+//! moves up/down. A page also follows the hand that holds it, or two fingers.
+//! The cursor hides itself after a few seconds without movement or as soon as
+//! a key is pressed.
 
-use eframe::egui::{self, Event, MouseWheelUnit, PointerButton, Pos2};
+use eframe::egui::{self, Event, MouseWheelUnit, PointerButton, Pos2, Rect, TouchPhase, Vec2};
 use std::time::{Duration, Instant};
 
 /// Hide the cursor after this long without pointer movement.
 const HIDE_AFTER: Duration = Duration::from_secs(3);
-/// Wheel distance (points) that counts as one step.
+/// What two fingers on a touchpad scroll by (points) for one step.
 const POINTS_PER_STEP: f32 = 60.0;
+/// The hand takes a page along by what it holds, and the space to the next
+/// one; where it holds nothing, by this much (design units).
+const SPACE: f32 = 20.0;
+const ROW: f32 = 150.0;
+/// The smallest and the largest step (design units), and how wide a card can
+/// be: a page follows it sideways as well. Left and right of a row of Settings
+/// would change what it says.
+const STEPS: (f32, f32) = (70.0, 300.0);
+const CARD: f32 = 420.0;
+/// This share of a step makes the selection go on. A little more than half:
+/// a hand that trembles there does not go back and forth.
+const GOES_ON: f32 = 0.6;
 /// A pointer that moved less than this rests.
 const RESTS: f32 = 2.0;
 /// Whatever started the screensaver has been put down when the pointer has
@@ -39,6 +52,9 @@ pub struct Frame {
     pub back: bool,
     /// Wheel steps: positive = content moves down = user scrolls up.
     pub wheel: i32,
+    /// The page was taken along by this much (points), and whether that began
+    /// only now.
+    pub drag: Option<(Vec2, bool)>,
     /// A key was pressed (hides the cursor).
     pub key: bool,
 }
@@ -144,6 +160,71 @@ impl PutDown {
     }
 }
 
+/// A page that is taken along. CatosTV's pages follow the selection, so it
+/// goes on by one whenever the page has come far enough.
+#[derive(Debug, Default)]
+pub struct Drag {
+    step: Vec2,
+    /// What no step was made of yet.
+    rest: Vec2,
+    /// How far in all.
+    by: Vec2,
+    /// The way it goes, from its first step on.
+    sideways: Option<bool>,
+}
+
+impl Drag {
+    /// Something is taken hold of. `over`: what; `unit`: a design unit, in
+    /// points; `hand`: with the Wii Remote, not on a touchpad.
+    pub fn begin(&mut self, over: Option<Rect>, hand: bool, unit: f32) {
+        let far = |len: f32| (len + SPACE * unit).clamp(STEPS.0 * unit, STEPS.1 * unit);
+        let card = over.filter(|r| r.width() <= CARD * unit);
+        let step = match hand {
+            true => egui::vec2(
+                card.map_or(0.0, |r| far(r.width())),
+                over.map_or(ROW * unit, |r| far(r.height())),
+            ),
+            false => egui::vec2(card.map_or(0.0, |_| POINTS_PER_STEP), POINTS_PER_STEP),
+        };
+        *self = Self {
+            step,
+            ..Self::default()
+        };
+    }
+
+    /// It was taken along by `by`. Returns how many the selection goes on, to
+    /// the right and down.
+    pub fn go(&mut self, by: Vec2) -> (i32, i32) {
+        self.by += by;
+        self.rest += by;
+        let share = |rest: f32, step: f32| if step > 0.0 { rest / step } else { 0.0 };
+        let (x, y) = (
+            share(self.rest.x, self.step.x),
+            share(self.rest.y, self.step.y),
+        );
+        if self.sideways.is_none() && x.abs().max(y.abs()) < GOES_ON {
+            return (0, 0);
+        }
+        let sideways = *self.sideways.get_or_insert(x.abs() > y.abs());
+        let share = if sideways { x } else { y };
+        // The page goes one way, the selection the other.
+        let n = (share.abs() + 1.0 - GOES_ON).floor().copysign(-share);
+        if sideways {
+            self.rest.x += n * self.step.x;
+            (n as i32, 0)
+        } else {
+            self.rest.y += n * self.step.y;
+            (0, n as i32)
+        }
+    }
+
+    /// How far it was taken sideways, if that is where it goes: what was
+    /// taken hold of may be a slider.
+    pub fn sideways(&self) -> Option<f32> {
+        self.sideways.filter(|s| *s).map(|_| self.by.x)
+    }
+}
+
 /// Whether a mouse has moved the pointer from where the Wii Remote's hand left
 /// it. An app that opens would show it there, so the remote's service puts it
 /// away then; that must not happen to somebody's mouse.
@@ -232,13 +313,19 @@ impl Pointer {
                             _ => {}
                         }
                     }
-                    Event::MouseWheel { unit, delta, .. } => {
-                        self.wheel_acc += match unit {
-                            MouseWheelUnit::Point => delta.y / POINTS_PER_STEP,
-                            MouseWheelUnit::Line => delta.y,
-                            MouseWheelUnit::Page => delta.y * 3.0,
-                        };
-                    }
+                    Event::MouseWheel {
+                        unit, delta, phase, ..
+                    } => match unit {
+                        MouseWheelUnit::Point => {
+                            let (by, begins) = f.drag.get_or_insert_default();
+                            if *phase == TouchPhase::Start {
+                                (*by, *begins) = (Vec2::ZERO, true);
+                            }
+                            *by += *delta;
+                        }
+                        MouseWheelUnit::Line => self.wheel_acc += delta.y,
+                        MouseWheelUnit::Page => self.wheel_acc += delta.y * 3.0,
+                    },
                     Event::Key { pressed: true, .. } => f.key = true,
                     _ => {}
                 }
@@ -271,11 +358,23 @@ impl Pointer {
         f
     }
 
-    /// The Wii Remote's hand is the pointer now: no other cursor with it, nor
-    /// after it, until a mouse moves.
+    /// No cursor until a mouse moves.
     pub fn hide(&mut self, ctx: &egui::Context) {
         self.last_move = None;
         ctx.set_cursor_icon(egui::CursorIcon::None);
+    }
+
+    /// The Wii Remote's hand is the pointer now, and there is no other cursor
+    /// with it, nor after it. Nobody sees the one that is set here, but its
+    /// shape tells catostv-overlay what the hand is on: something to press,
+    /// or nothing.
+    pub fn hand(&mut self, ctx: &egui::Context, press: bool) {
+        self.last_move = None;
+        ctx.set_cursor_icon(if press {
+            egui::CursorIcon::PointingHand
+        } else {
+            egui::CursorIcon::Default
+        });
     }
 }
 
@@ -296,6 +395,62 @@ mod tests {
         // Gone and back on the same thing.
         h.left();
         assert_eq!(h.moved(pos2(63.0, 0.0), Some('b'), true), Some('b'));
+    }
+
+    /// The steps of a drag that goes from place to place.
+    fn drag(over: Option<Rect>, hand: bool, unit: f32, by: &[(f32, f32)]) -> Vec<(i32, i32)> {
+        let mut d = Drag::default();
+        d.begin(over, hand, unit);
+        by.iter().map(|&(x, y)| d.go(egui::vec2(x, y))).collect()
+    }
+
+    fn sized(w: f32, h: f32) -> Option<Rect> {
+        Some(Rect::from_min_size(pos2(100.0, 100.0), egui::vec2(w, h)))
+    }
+
+    #[test]
+    fn a_page_follows_the_hand_that_holds_it() {
+        // A poster in rows that are 245 apart: about one row for one row.
+        let poster = sized(150.0, 225.0);
+        let up = [(0.0, -49.0); 15];
+        let steps = drag(poster, true, 1.0, &up);
+        assert_eq!(steps.iter().filter(|s| **s == (0, 1)).count(), 3);
+        assert_eq!(steps.iter().filter(|s| **s == (0, 0)).count(), 12);
+        // The same on a display with twice as many points.
+        let twice = drag(sized(300.0, 450.0), true, 2.0, &[(0.0, -98.0); 15]);
+        assert_eq!(twice, steps);
+        // Sideways, by more than one at once, and back.
+        assert_eq!(
+            drag(poster, true, 1.0, &[(-340.0, 30.0), (340.0, 0.0)]),
+            [(2, 0), (-2, 0)]
+        );
+        // It keeps to the way it took first.
+        assert_eq!(
+            drag(poster, true, 1.0, &[(-5.0, -160.0), (-600.0, -10.0)]),
+            [(0, 1), (0, 0)]
+        );
+    }
+
+    #[test]
+    fn a_page_does_not_go_back_and_forth_with_a_trembling_hand() {
+        let by = [(0.0, -148.0), (0.0, 6.0), (0.0, -6.0), (0.0, 12.0)];
+        assert_eq!(
+            drag(sized(150.0, 225.0), true, 1.0, &by),
+            [(0, 1), (0, 0), (0, 0), (0, 0)]
+        );
+    }
+
+    #[test]
+    fn a_row_of_settings_is_not_changed_by_a_drag() {
+        for over in [sized(836.0, 64.0), None] {
+            assert_eq!(drag(over, true, 1.0, &[(-700.0, 20.0)]), [(0, 0)]);
+        }
+        assert_eq!(drag(None, true, 1.0, &[(-700.0, -100.0)]), [(0, 1)]);
+        // Two fingers on a touchpad: as ever.
+        assert_eq!(
+            drag(sized(836.0, 64.0), false, 1.0, &[(-700.0, 60.0)]),
+            [(0, -1)]
+        );
     }
 
     #[test]
@@ -486,7 +641,8 @@ mod tests {
             modifiers: Default::default(),
         };
         let f = with(&mut p, &ctx, vec![wheel]).0;
-        assert!(f.stirs && f.wheel == 0, "less than a step");
+        assert!(f.stirs && f.wheel == 0);
+        assert_eq!(f.drag, Some((egui::vec2(0.0, 3.0), false)));
         let middle = Event::PointerButton {
             pos: pos2(500.0, 300.0),
             button: PointerButton::Middle,

@@ -28,9 +28,10 @@ pub struct Hand {
     pub pressed: bool,
     /// It holds on to something and moves it.
     pub holds: bool,
-    /// The system's pointer is where this hand is: its shape says whether
-    /// there is something to press.
-    pub leads: bool,
+    /// It opens where there is nothing to press. (It is on CatosTV's own
+    /// pages, which tell by the shape of the system's pointer, and that one is
+    /// where this hand is.)
+    pub opens: bool,
 }
 
 /// One message.
@@ -51,7 +52,7 @@ impl News {
                     &h.display
                 };
                 let mut how = String::from("-");
-                for (is, letter) in [(h.pressed, 'p'), (h.holds, 'h'), (h.leads, 'l')] {
+                for (is, letter) in [(h.pressed, 'p'), (h.holds, 'h'), (h.opens, 'o')] {
                     if is {
                         how.push(letter);
                     }
@@ -84,7 +85,7 @@ impl News {
                     roll: Some(roll).filter(|r| (-180..=180).contains(r))?,
                     pressed: how.contains('p'),
                     holds: how.contains('h'),
-                    leads: how.contains('l'),
+                    opens: how.contains('o'),
                 })
             }
             _ => return None,
@@ -112,16 +113,16 @@ mod tests {
             roll: -37,
             pressed: true,
             holds: false,
-            leads: true,
+            opens: true,
         };
         let text = News::Hand(hand.clone()).encode();
-        assert_eq!(text, "hand 2 HDMI-A-1 0.25000 1.00000 -37 -pl");
+        assert_eq!(text, "hand 2 HDMI-A-1 0.25000 1.00000 -37 -po");
         for news in [
             News::Hand(hand.clone()),
             News::Hand(Hand {
                 display: String::new(),
                 holds: true,
-                leads: false,
+                opens: false,
                 ..hand
             }),
             News::Hand(Hand::default()),

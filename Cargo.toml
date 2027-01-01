@@ -1,5 +1,5 @@
 [workspace]
-# `.`, GUI package `catostv` (catostv-shell, catostv-installer)
+# `.`, GUI package `catostv` (catostv-shell, catostv-overlay, catostv-installer)
 # `crates/catostv-core`, dependency-free core logic + catostv-ctl, catostv-diag and
 #                        the session daemons catostv-inputd/-cecd/-castd/-remoted
 members = [".", "crates/catostv-core"]

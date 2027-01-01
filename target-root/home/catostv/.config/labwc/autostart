@@ -34,6 +34,8 @@ supervise() {
 supervise wlfilter 2 /usr/local/bin/catostv-wlfilter
 # The TV interface. "Restart the interface" exits it; it comes back here.
 supervise shell 1 env CATOSTV_RENDERER="${CATOSTV_RENDERER:-glow}" /usr/local/bin/catostv-shell
+# The Wii Remotes' hands, over every app.
+supervise overlay 2 /usr/local/bin/catostv-overlay
 # Escape gesture: Back ×3 or hold Back inside an app → CatosTV Home.
 supervise inputd 2 /usr/local/bin/catostv-inputd
 # HDMI-CEC remote (waits quietly when there is no CEC adapter).

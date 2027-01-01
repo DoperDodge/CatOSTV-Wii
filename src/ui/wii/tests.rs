@@ -741,6 +741,27 @@ fn a_slider_is_set_where_it_is_clicked() {
     assert_eq!(place(&w, 0.5), row);
 }
 
+#[test]
+fn a_slider_that_is_pulled_goes_to_its_end_and_no_further() {
+    use eframe::egui::{Rect, pos2, vec2};
+    let at = |x: f32, t| (Rect::from_min_size(pos2(x, 10.0), vec2(10.0, 40.0)), t);
+    let hits = [
+        at(0.0, Target::SettingsRow(2)),
+        at(100.0, Target::SettingsLevel(2, 0)),
+        at(110.0, Target::SettingsLevel(2, 50)),
+        at(120.0, Target::SettingsLevel(2, 100)),
+        at(130.0, Target::SettingsLevel(3, 0)),
+    ];
+    for (x, percent) in [(-50.0, 0), (112.0, 50), (700.0, 100)] {
+        let pulled = screen::level_at(&hits, Target::SettingsLevel(2, 50), x);
+        assert_eq!(pulled, Some(Target::SettingsLevel(2, percent)), "{x}");
+    }
+    assert_eq!(
+        screen::level_at(&hits, Target::QuickLevel(2, 50), 0.0),
+        None
+    );
+}
+
 /// One on a colour takes that colour.
 #[test]
 fn a_colour_is_taken_where_it_is_clicked() {

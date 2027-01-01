@@ -292,6 +292,7 @@ mod repo_consistency {
         let autostart = repo_file("target-root/home/catostv/.config/labwc/autostart");
         for b in [
             "catostv-shell",
+            "catostv-overlay",
             "catostv-inputd",
             "catostv-cecd",
             "catostv-castd",

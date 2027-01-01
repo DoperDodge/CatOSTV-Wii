@@ -1,10 +1,14 @@
 //! What one remote does, given what is on the screen.
 //!
-//! The same button means different things in different places: OK opens a
-//! tile in CatosTV, clicks where the hand points in a browser, and is the
-//! TV remote's middle button in an Android app. This is where that is
-//! decided. Input goes in with a time in seconds, [`Out`]s come out; there
-//! are no devices and no clock here.
+//! The hand is the same everywhere: it shows where the remote points, and A
+//! presses there. Who feels it is not. CatosTV's own pages have the system's
+//! pointer, which the hand moves and clicks with; everywhere else the hand is
+//! a finger on a touch screen ([`Out::Finger`]), so that apps tap, drag,
+//! scroll and press long by their own rules. Whoever uses the D-pad has no
+//! hand until the remote is moved on purpose, and A is OK meanwhile.
+//!
+//! This is where that is decided. Input goes in with a time in seconds,
+//! [`Out`]s come out; there are no devices and no clock here.
 //!
 //! Every press remembers what it did ([`Holding`]) and letting go undoes
 //! exactly that, whatever has changed in between. When the app in front, the
@@ -14,7 +18,7 @@
 use super::action::{Action, PadButton};
 use super::bindings::{Binding, Edge, Matcher, Trigger};
 use super::button::{Axis, Button, ButtonSet, Stick, StickState, trigger_value};
-use super::config::Config;
+use super::config::{Config, HandLook};
 use super::device::{Extension, Node};
 use super::pointer::{Pose, Source, Tracker};
 use super::profile::{Builtin, Hand, Profile, StickUse};
@@ -29,10 +33,10 @@ use std::collections::BTreeMap;
 /// The Home button held this long always goes Home, whatever the profile
 /// says (seconds).
 pub const WAY_HOME_SECS: f64 = 1.5;
-/// The hand is taken off CatosTV's own screens when it rests this long.
+/// The hand is taken off the screen when it rests this long.
 const IDLE_SECS: f64 = 6.0;
 /// It comes back when it moves this far: after resting, and after the D-pad
-/// or another remote was used (screen widths).
+/// was used (screen widths).
 const IDLE: f64 = 0.006;
 const ASIDE: f64 = 0.06;
 /// Whoever points holds the remote still now and then, and may lose sight of
@@ -54,6 +58,9 @@ const STICK_POINTER: f64 = 0.55;
 /// "Scroll by hand" takes hold of the page once the hand moved this far
 /// (screen widths). Let go before that, and before a long press, it was Back.
 const GRAB_MOVED: f64 = 0.012;
+/// The same for what A presses. Nobody holds a remote quite still for a long
+/// press, and a press that turns into a drag presses nothing.
+const PRESS_MOVED: f64 = 0.022;
 /// Wheel notches of a held scroll button, a second.
 const WHEEL_EVERY: f64 = 0.08;
 
@@ -127,12 +134,19 @@ pub enum PadAxis {
     RightTrigger,
 }
 
-/// The hand on CatosTV's own screens (the shell draws it there itself).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The hand on the screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HandState {
+    /// Where its finger points (0..=1 of the display).
+    pub x: f64,
+    pub y: f64,
     /// Turned clockwise, in whole degrees (-180..=180).
     pub roll: i16,
     pub pressed: bool,
+    /// It has hold of something and moves it.
+    pub holds: bool,
+    /// It opens where there is nothing to press ([`crate::hands::Hand`]).
+    pub opens: bool,
 }
 
 /// Something to do.
@@ -157,8 +171,11 @@ pub enum Out {
         x: f64,
         y: f64,
     },
-    /// Out of sight: the hand is not used in this app, or points elsewhere.
+    /// Out of the way: the hand is not used in this app, or points elsewhere.
     Park,
+    /// The hand's finger touches the screen here, or moves there; `None` = it
+    /// lifts.
+    Finger(Option<(f64, f64)>),
     /// Wheel notches, up is positive.
     Wheel(i32),
     /// Scroll with the hand: shares of the screen, right and down are
@@ -177,7 +194,7 @@ pub enum Out {
         axis: PadAxis,
         value: f64,
     },
-    /// The hand on CatosTV's screens; `None` = gone.
+    /// The hand, when it looks different or is somewhere else; `None` = gone.
     Hand(Option<HandState>),
     /// Mouse mode for the app in front.
     MouseMode(bool),
@@ -211,16 +228,25 @@ enum Holding {
     /// A command to CatosTV that repeats.
     Repeat(ShellCommand, f64),
     Wheel(i32, f64),
-    /// OK in CatosTV: a press when let go, options when held.
+    /// OK in CatosTV: a press when let go, options when held. `by_hand`:
+    /// where the hand was.
     Ok {
         since: f64,
-        by_hand: bool,
+        by_hand: Option<(f64, f64)>,
+    },
+    /// The hand's finger is on the screen, where it came down or (`moved`)
+    /// where the hand is.
+    Finger {
+        from: (f64, f64),
+        moved: bool,
     },
     Grab {
         since: f64,
         /// Where the page was taken along to; `moved`: at all.
         at: Option<(f64, f64)>,
         moved: bool,
+        /// Android's pages are moved with the finger.
+        finger: bool,
     },
     /// An arrow moves the pointer (mouse mode without a sensor bar).
     Steer(Dir),
@@ -247,8 +273,6 @@ enum Why {
     Rests,
     /// The D-pad was used last.
     Arrows,
-    /// Another remote has the hand.
-    Others,
 }
 
 impl Why {
@@ -256,12 +280,17 @@ impl Why {
     fn far(self) -> f64 {
         match self {
             Self::Rests => IDLE,
-            Self::Arrows | Self::Others => ASIDE,
+            Self::Arrows => ASIDE,
         }
     }
 }
 
-/// What was done with a remote, in case another one has the hand.
+/// How far apart two places are, in screen widths.
+fn across(a: (f64, f64), b: (f64, f64), aspect: f64) -> f64 {
+    (a.0 - b.0).hypot((a.1 - b.1) / aspect.max(0.1))
+}
+
+/// What was done with a remote, in case another one's hand leads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
     /// It was moved on purpose, in view of the bar, or a button was pressed
@@ -323,9 +352,9 @@ pub struct Engine {
     /// pointing at one (see `look_for_bar`).
     bar_at: f64,
     aims: bool,
-    /// This remote moves the hand (another one may be connected).
+    /// The system's pointer follows this hand (every remote has one).
     owner: bool,
-    /// "Hand pointer on / off" on CatosTV's screens.
+    /// "Hand pointer on / off".
     hand_off: bool,
     steer: Motion,
     waiting: Option<Waiting>,
@@ -401,7 +430,7 @@ impl Engine {
             out = self.release(now);
             self.pick_profile();
         }
-        if !self.hand_allowed() {
+        if !self.hand_wanted() {
             self.hide(&mut out);
         }
         self.show(now, &mut out);
@@ -429,14 +458,15 @@ impl Engine {
             self.screen = screen.clone();
             self.pick_profile();
             self.tracker.put_away();
-            if !self.hand_allowed() {
+            if !self.hand_wanted() {
                 self.hide(&mut out);
             }
         }
         self.show(now, &mut out);
-        if self.pose.is_none() {
-            // CatosTV hides a pointer that nobody moves, an app doesn't.
-            self.hide(&mut out);
+        if self.pose.is_none() || self.screen.front == Front::Android {
+            // CatosTV hides a pointer that nobody moves, an app doesn't, and
+            // Android draws one of its own where it is.
+            self.park(&mut out);
         }
         out
     }
@@ -452,7 +482,7 @@ impl Engine {
             self.tracker.wake();
         }
         self.used_at = now;
-        if !self.hand_allowed() {
+        if !self.hand_wanted() {
             self.hide(&mut out);
         }
         self.show(now, &mut out);
@@ -489,7 +519,7 @@ impl Engine {
         self.picked.clear();
         let mut out = self.release(now);
         self.pick_profile();
-        if !self.hand_allowed() {
+        if !self.hand_wanted() {
             self.hide(&mut out);
         }
         self.show(now, &mut out);
@@ -545,26 +575,25 @@ impl Engine {
     fn pick_profile(&mut self) {
         self.profile = self.current().into_owned();
         self.matcher = Matcher::new(self.profile.bindings.clone());
-        let in_shell = self.screen.front == Front::Shell;
-        let switch = |b: &Binding| b.action == Action::Pointer;
-        if in_shell && !self.profile.bindings.iter().any(switch) {
-            // Nothing could switch it on again.
+        if self.screen.front == Front::Shell && !self.has_switch() {
             self.hand_off = false;
         }
-        // The D-pad puts the hand aside on CatosTV's own screens. (Whoever
-        // used it there still does after an app without the hand.)
-        if !in_shell && self.hand_wanted() {
+        // Whoever used the D-pad still does in the next app, unless that one
+        // is made for a mouse.
+        if self.needs_pointer() && self.hand_wanted() {
             self.waiting = None;
         }
     }
 
     // -------------------------------------------- what is needed
 
-    /// The hand may be on the screen, and this remote moves it.
-    fn hand_allowed(&self) -> bool {
-        self.owner && self.hand_wanted()
+    /// A button that switches the hand off, and on again.
+    fn has_switch(&self) -> bool {
+        let switches = |b: &Binding| b.action == Action::Pointer;
+        self.profile.bindings.iter().any(switches)
     }
 
+    /// The hand may be on the screen.
     fn hand_wanted(&self) -> bool {
         match self.capture {
             Capture::Buttons => return false,
@@ -573,15 +602,24 @@ impl Engine {
         }
         self.config.pointer.enabled
             && !self.hands_off()
-            && match self.profile.hand {
-                Hand::Never => false,
-                Hand::Always => true,
-                Hand::Auto => match self.screen.front {
-                    Front::Shell => !self.hand_off,
-                    Front::App => self.screen.mouse,
-                    Front::Android => false,
-                },
-            }
+            && !(self.hand_off && self.has_switch())
+            && self.profile.hand != Hand::Never
+    }
+
+    /// An app made for a mouse, or buttons that are one: without a pointer OK
+    /// would press nothing.
+    fn needs_pointer(&self) -> bool {
+        match self.screen.front {
+            Front::Shell => false,
+            Front::App => self.screen.mouse || self.profile.hand == Hand::Always,
+            Front::Android => self.profile.hand == Hand::Always,
+        }
+    }
+
+    /// The system's pointer is where this hand is. Android has none: it would
+    /// draw an arrow of its own there.
+    fn leads(&self) -> bool {
+        self.owner && self.screen.front != Front::Android
     }
 
     /// The camera and the accelerometer have to run. Not needing them, or
@@ -598,7 +636,7 @@ impl Engine {
             .then(|| self.used_at + f64::from(minutes) * 60.0)
     }
 
-    /// The shell started again and knows nothing of the hand.
+    /// Somebody who was told of the hand started again and knows nothing.
     pub fn show_again(&mut self) -> Vec<Out> {
         self.look = None;
         let mut out = Vec::new();
@@ -711,11 +749,18 @@ impl Engine {
         if down && self.profile.needs_no_hand(b) {
             self.request = Some(Request::Use);
         }
-        // The camera was asleep, another remote has the hand, or somebody
-        // walked past the bar and the app's pointer was gone: this press
-        // brings it and does nothing else, or it would press whatever happened
-        // to be there.
-        let gone = self.screen.front != Front::Shell && self.pose.is_none() && self.tracker.shown();
+        // The camera was asleep, or somebody walked past the bar and the hand
+        // was gone from an app that is made for one: this press brings it and
+        // does nothing else, or it would press whatever happened to be there.
+        // So it is on Home next to somebody else's hand, which has selected
+        // what OK would open. Everywhere else A is OK while there is no hand:
+        // a film stops with the first press.
+        let others = self.screen.front == Front::Shell && !self.owner;
+        let gone = (self.needs_pointer() || others) && self.pose.is_none() && self.tracker.shown();
+        // Where it went to rest by itself. Everybody has seen it there.
+        let rests = (self.waiting)
+            .filter(|w| w.why == Why::Rests)
+            .and_then(|w| w.anchor);
         let points = match self.profile.action_of(Trigger::press(&[b])) {
             Some(Action::Select | Action::Click) => true,
             Some(Action::Options | Action::RightClick | Action::MiddleClick) => gone,
@@ -725,8 +770,9 @@ impl Engine {
             && points
             && self.hand_wanted()
             && !self.by_d_pad()
-            && (rested && self.bar_known || (gone || !self.owner) && self.sees_bar());
-        if brings {
+            && (self.screen.front == Front::Shell || self.needs_pointer());
+        let there = rests.is_some() || self.sees_bar();
+        if brings && (rested && self.bar_known || gone && there) {
             self.waiting = None;
             self.tracker.wake();
             if rested {
@@ -736,9 +782,15 @@ impl Engine {
                     out.push(Out::Park);
                 }
             }
-            out.push(Out::Rumble(40));
             self.show(now, &mut out);
-            return out;
+            let at = self.pose.map(|p| (p.x, p.y));
+            let still = at
+                .zip(rests)
+                .is_some_and(|(a, b)| self.across(a, b) <= IDLE);
+            if rested || !still {
+                out.push(Out::Rumble(40));
+                return out;
+            }
         }
         let edges = self.matcher.on_button(b, down, now);
         self.edges(edges, now, &mut out);
@@ -777,7 +829,15 @@ impl Engine {
                     return;
                 }
                 Edge::Down(a) => self.press(a, now, out),
-                Edge::Up(a) => self.let_go(&a, now, out),
+                Edge::Up(a) => {
+                    let dragged = self.drags();
+                    self.let_go(&a, now, out);
+                    if dragged && !self.drags() {
+                        // The pointer comes along now, even to a hand that
+                        // holds quite still.
+                        self.show(now, out);
+                    }
+                }
             }
         }
     }
@@ -851,24 +911,26 @@ impl Engine {
                 self.look_for_bar(now);
                 self.pick_profile();
                 out.push(Out::Profile(self.profile.name.clone()));
-                if !self.hand_allowed() {
+                if !self.hand_wanted() {
                     self.hide(out);
                 }
                 Holding::Nothing
             }
+            // Without a sensor bar the arrows move the pointer, as far as
+            // mouse mode is on.
+            Action::Pointer if self.screen.front == Front::App && !self.points() => {
+                out.push(Out::MouseMode(!self.screen.mouse));
+                Holding::Nothing
+            }
             Action::Pointer => {
-                if self.screen.front == Front::Shell {
-                    // Off, if it is there: nobody would notice otherwise.
-                    self.hand_off = self.pose.is_some();
-                    if self.hand_off {
-                        self.hide(out);
-                    } else {
-                        self.waiting = None;
-                        self.tracker.wake();
-                        self.show(now, out);
-                    }
-                } else if self.screen.front == Front::App {
-                    out.push(Out::MouseMode(!self.screen.mouse));
+                // Off, if it is there: nobody would notice otherwise.
+                self.hand_off = self.pose.is_some();
+                if self.hand_off {
+                    self.hide(out);
+                } else {
+                    self.waiting = None;
+                    self.tracker.wake();
+                    self.show(now, out);
                 }
                 Holding::Nothing
             }
@@ -939,7 +1001,7 @@ impl Engine {
                 self.tracker.grip(now);
                 Holding::Ok {
                     since: now,
-                    by_hand: self.pose.is_some(),
+                    by_hand: self.pose.map(|p| (p.x, p.y)),
                 }
             }
             Action::Back => {
@@ -960,17 +1022,23 @@ impl Engine {
         if let Some(h) = self.press_anywhere(a, now, out) {
             return h;
         }
-        let mouse = |button: MouseButton, out: &mut Vec<Out>| {
-            out.push(Out::Mouse { button, down: true });
-            Holding::Mouse(button)
-        };
         let steering = self.steering();
         if let Some(d) = self.arrow(a).filter(|_| steering) {
             let (dx, dy) = self.steer.press(d, now);
             self.steer_by(dx, dy);
             return Holding::Steer(d);
         }
+        let android = self.screen.front == Front::Android;
         match a {
+            Action::Up | Action::Down | Action::Left | Action::Right => {
+                // As in CatosTV: the D-pad has it now. (On a website it
+                // scrolls, and OK would press nothing.)
+                if !self.needs_pointer() {
+                    self.put_aside(Why::Arrows, out);
+                    self.request = Some(Request::Arrows);
+                }
+                self.press_key(a.app_key(), out)
+            }
             Action::Select
             | Action::Options
             | Action::Click
@@ -987,39 +1055,29 @@ impl Engine {
             Action::Click | Action::RightClick | Action::MiddleClick if self.pose.is_none() => {
                 Holding::Nothing
             }
-            Action::Select if self.pose.is_some() => {
-                self.tracker.grip(now);
-                mouse(MouseButton::Left, out)
-            }
+            Action::Select if self.pose.is_some() => self.touch(now, out),
+            Action::Click if android => self.touch(now, out),
             // Like every remote in mouse mode.
             Action::Back if steering && self.profile.hand == Hand::Auto => {
                 out.push(Out::MouseEnds);
                 Holding::Nothing
             }
-            // Options is the right button, as in mouse mode; without a
-            // pointer the context menu key (CatosTV's own apps know F2).
-            Action::Options if self.pose.is_some() => {
-                self.tracker.grip(now);
-                mouse(MouseButton::Right, out)
-            }
-            Action::Options if !self.screen.ours && self.screen.front == Front::App => {
-                self.press_key(Some(crate::cursor::KEY_COMPOSE), out)
-            }
-            Action::Options if self.screen.front == Front::Android => {
+            Action::Options | Action::RightClick if android => {
                 self.press_key(Some(crate::cursor::KEY_MENU), out)
             }
-            Action::Click => {
-                self.tracker.grip(now);
-                mouse(MouseButton::Left, out)
-            }
-            Action::RightClick => {
-                self.tracker.grip(now);
-                mouse(MouseButton::Right, out)
-            }
-            Action::MiddleClick => {
-                self.tracker.grip(now);
-                mouse(MouseButton::Middle, out)
-            }
+            Action::MiddleClick if android => Holding::Nothing,
+            // Options is the right button, as in mouse mode; without a
+            // pointer the context menu key (CatosTV's own apps know F2).
+            Action::Options if !self.screen.ours => match self.pose {
+                Some(_) => self.click(MouseButton::Right, now, out),
+                None => self.press_key(Some(crate::cursor::KEY_COMPOSE), out),
+            },
+            Action::Click => self.click(MouseButton::Left, now, out),
+            Action::RightClick => self.click(MouseButton::Right, now, out),
+            Action::MiddleClick => self.click(MouseButton::Middle, now, out),
+            // A wheel turns what the pointer is on, and Android has none.
+            Action::ScrollUp if android => self.press_key(Action::Up.app_key(), out),
+            Action::ScrollDown if android => self.press_key(Action::Down.app_key(), out),
             Action::ScrollUp | Action::ScrollDown => {
                 let n = if *a == Action::ScrollUp { 1 } else { -1 };
                 out.push(Out::Wheel(n));
@@ -1029,6 +1087,7 @@ impl Engine {
                 since: now,
                 at: self.pose.map(|p| (p.x, p.y)),
                 moved: false,
+                finger: android,
             },
             Action::Pad(b) => {
                 out.push(Out::Pad {
@@ -1041,6 +1100,37 @@ impl Engine {
         }
     }
 
+    /// The hand's finger comes down where it points.
+    fn touch(&mut self, now: f64, out: &mut Vec<Out>) -> Holding {
+        let Some(at) = self.pose.map(|p| (p.x, p.y)) else {
+            return Holding::Nothing;
+        };
+        self.tracker.grip(now);
+        out.push(Out::Finger(Some(at)));
+        Holding::Finger {
+            from: at,
+            moved: false,
+        }
+    }
+
+    /// A button of a real mouse, where the hand points.
+    fn click(&mut self, button: MouseButton, now: f64, out: &mut Vec<Out>) -> Holding {
+        self.tracker.grip(now);
+        if let Some(p) = self.pose {
+            self.bring_pointer((p.x, p.y), out);
+        }
+        out.push(Out::Mouse { button, down: true });
+        Holding::Mouse(button)
+    }
+
+    /// The system's pointer may be at another hand. This one is here, or was.
+    fn bring_pointer(&mut self, was: (f64, f64), out: &mut Vec<Out>) {
+        if !self.owner {
+            let (x, y) = self.pose.map_or(was, |p| (p.x, p.y));
+            out.push(Out::Move { x, y });
+        }
+    }
+
     fn let_go(&mut self, a: &Action, now: f64, out: &mut Vec<Out>) {
         let Some(i) = self.held.iter().position(|h| h.action == *a) else {
             return;
@@ -1048,7 +1138,10 @@ impl Engine {
         let h = self.held.remove(i);
         match h.what {
             // Let go in time: a press after all.
-            Holding::Ok { by_hand: true, .. } => {
+            Holding::Ok {
+                by_hand: Some(at), ..
+            } => {
+                self.bring_pointer(at, out);
                 for down in [true, false] {
                     out.push(Out::Mouse {
                         button: MouseButton::Left,
@@ -1056,7 +1149,7 @@ impl Engine {
                     });
                 }
             }
-            Holding::Ok { by_hand: false, .. } => out.push(Out::Shell(ShellCommand::NavOk)),
+            Holding::Ok { by_hand: None, .. } => out.push(Out::Shell(ShellCommand::NavOk)),
             Holding::Grab {
                 since,
                 moved: false,
@@ -1084,7 +1177,15 @@ impl Engine {
                 down: false,
             }),
             Holding::Steer(d) => self.steer.release(d, now),
-            Holding::Grab { moved: true, .. } => out.push(Out::DragEnd),
+            Holding::Finger { .. } => out.push(Out::Finger(None)),
+            Holding::Grab {
+                moved: true,
+                finger,
+                ..
+            } => out.push(match finger {
+                true => Out::Finger(None),
+                false => Out::DragEnd,
+            }),
             Holding::Nothing
             | Holding::Repeat(..)
             | Holding::Wheel(..)
@@ -1175,7 +1276,10 @@ impl Engine {
     }
 
     fn stick_uses(&self) -> [StickUse; 2] {
-        let main = self.profile.stick;
+        let main = match self.profile.stick {
+            StickUse::Scroll if self.screen.front == Front::Android => StickUse::Navigate,
+            other => other,
+        };
         let other = match (self.extension, main) {
             (Extension::Classic, StickUse::Pad) => StickUse::Pad,
             (Extension::Classic, StickUse::Off) => StickUse::Off,
@@ -1280,13 +1384,13 @@ impl Engine {
 
     /// Does it point at a sensor bar? A bar can go off, so having seen one
     /// is not enough: not after a while, nor when somebody goes on with the
-    /// D-pad. In an app that shows the hand the answer stays until the bar is
+    /// D-pad. In an app made for a mouse the answer stays until the bar is
     /// seen, or the arrows would change their meaning in the middle of it.
     fn look_for_bar(&mut self, now: f64) {
         if self.sees_bar() {
             self.bar_at = now;
             self.aims = true;
-        } else if self.screen.front == Front::Shell || !self.hand_allowed() {
+        } else if !self.needs_pointer() || !self.hand_wanted() {
             self.aims &= !self.by_d_pad() && now - self.bar_at < BAR_SECS;
         }
     }
@@ -1319,12 +1423,11 @@ impl Engine {
     /// arrows move the pointer, like those of every other remote. Android is
     /// made for arrows: there only if the profile has none anyway.
     fn steering(&self) -> bool {
-        let here = match self.screen.front {
-            Front::Shell => false,
-            Front::App => true,
-            Front::Android => !(self.profile.has(&Action::Up) && self.profile.has(&Action::Down)),
-        };
-        here && self.hand_allowed() && !self.points()
+        let arrows = self.profile.has(&Action::Up) && self.profile.has(&Action::Down);
+        self.needs_pointer()
+            && !(self.screen.front == Front::Android && arrows)
+            && self.hand_wanted()
+            && !self.points()
     }
 
     /// Where this moves the pointer then. With a D-pad that scrolls up and
@@ -1344,6 +1447,9 @@ impl Engine {
 
     /// Mouse mode's own steps are in pixels of a 1080p screen.
     fn steer_by(&mut self, dx: i32, dy: i32) {
+        if self.waiting.is_some_and(|w| w.why == Why::Rests) {
+            self.waiting = None;
+        }
         self.tracker
             .nudge(f64::from(dx) / 1920.0, f64::from(dy) / 1080.0);
     }
@@ -1357,7 +1463,12 @@ impl Engine {
     fn put_aside(&mut self, why: Why, out: &mut Vec<Out>) {
         let anchor = self.tracker.shown().then(|| self.tracker.at());
         self.waiting = Some(Waiting { anchor, why });
-        self.hide(out);
+        self.take_away(out);
+        // (A pointer that rests stays: moving it away would bring a player's
+        // buttons back over the film.)
+        if why == Why::Arrows {
+            self.park(out);
+        }
     }
 
     fn pressing(&self) -> bool {
@@ -1367,23 +1478,50 @@ impl Engine {
         self.held.iter().any(|h| {
             matches!(
                 h.what,
-                Holding::Ok { by_hand: true, .. } | Holding::Mouse(_) | Holding::Grab { .. }
+                Holding::Ok {
+                    by_hand: Some(_),
+                    ..
+                } | Holding::Finger { .. }
+                    | Holding::Mouse(_)
+                    | Holding::Grab { .. }
             )
         })
     }
 
-    /// Tell the shell how its hand looks, when that changed.
+    /// It has hold of something and moves it.
+    fn moves_something(&self) -> bool {
+        if self.capture == Capture::Test {
+            return self.buttons.contains(Button::B);
+        }
+        self.held.iter().any(|h| {
+            matches!(
+                h.what,
+                Holding::Finger { moved: true, .. } | Holding::Grab { moved: true, .. }
+            )
+        })
+    }
+
+    /// Apps may show their own pointer instead (Settings). Android has none.
+    fn drawn(&self) -> bool {
+        self.screen.front != Front::App || self.config.pointer.look != HandLook::Never
+    }
+
+    /// Say how the hand looks, when that changed.
     fn show_look(&mut self, out: &mut Vec<Out>) {
-        let look = self
-            .pose
-            .filter(|_| self.screen.front == Front::Shell)
-            .map(|p| HandState {
-                roll: p.roll.to_degrees().round() as i16,
-                pressed: self.pressing(),
-            });
+        let opens = self.leads() && self.screen.front == Front::Shell;
+        let look = self.pose.filter(|_| self.drawn()).map(|p| HandState {
+            x: p.x,
+            y: p.y,
+            roll: p.roll.to_degrees().round() as i16,
+            pressed: self.pressing(),
+            holds: self.moves_something(),
+            opens,
+        });
         // A degree is not worth a message on its own.
         let same = match (look, self.look) {
-            (Some(a), Some(b)) => a.pressed == b.pressed && (a.roll - b.roll).abs() < 2,
+            (Some(a), Some(b)) => {
+                a == HandState { roll: a.roll, ..b } && (a.roll - b.roll).abs() < 2
+            }
             (a, b) => a == b,
         };
         if !same {
@@ -1392,8 +1530,13 @@ impl Engine {
         }
     }
 
-    /// Take the hand off the screen.
+    /// Take the hand off the screen, and the pointer with it.
     fn hide(&mut self, out: &mut Vec<Out>) {
+        self.take_away(out);
+        self.park(out);
+    }
+
+    fn take_away(&mut self, out: &mut Vec<Out>) {
         self.pose = None;
         // What it drags stays where it is.
         for h in &mut self.held {
@@ -1403,6 +1546,18 @@ impl Engine {
                         button: *button,
                         down: false,
                     });
+                    h.what = Holding::Nothing;
+                }
+                Holding::Finger { .. } => {
+                    out.push(Out::Finger(None));
+                    h.what = Holding::Nothing;
+                }
+                Holding::Grab {
+                    moved: true,
+                    finger: true,
+                    ..
+                } => {
+                    out.push(Out::Finger(None));
                     h.what = Holding::Nothing;
                 }
                 Holding::Grab { at, moved, .. } => {
@@ -1415,10 +1570,18 @@ impl Engine {
             }
         }
         self.show_look(out);
+    }
+
+    /// An app shows the pointer where it is left, and what is under it looks
+    /// as if it were chosen.
+    fn park(&mut self, out: &mut Vec<Out>) {
         if self.screen.front != Front::Shell && self.placed.take().is_some() {
-            // An app shows the pointer where it is left.
             out.push(Out::Park);
         }
+    }
+
+    fn across(&self, a: (f64, f64), b: (f64, f64)) -> f64 {
+        across(a, b, self.screen.aspect)
     }
 
     /// Bring the hand up to date.
@@ -1428,7 +1591,7 @@ impl Engine {
             if self.pose.is_some() {
                 self.hide(out);
             }
-            if let Some(w) = self.waiting.as_mut().filter(|w| w.why != Why::Rests) {
+            if let Some(w) = self.waiting.as_mut().filter(|w| w.why == Why::Arrows) {
                 w.anchor = None;
             }
             return;
@@ -1438,10 +1601,9 @@ impl Engine {
             // show the hand over and over again.
             return;
         }
-        let across = |a: (f64, f64), b: (f64, f64)| {
-            (a.0 - b.0).hypot((a.1 - b.1) / self.screen.aspect.max(0.1))
-        };
         let at = (p.x, p.y);
+        let aspect = self.screen.aspect;
+        let across = |a, b| across(a, b, aspect);
         if let Some(w) = &mut self.waiting {
             let anchor = w.anchor.get_or_insert(at);
             if across(at, *anchor) <= w.why.far() {
@@ -1451,54 +1613,94 @@ impl Engine {
                 return;
             }
             self.waiting = None;
-            if !self.owner {
-                self.used_at = now;
-                self.request.get_or_insert(Request::Use);
-            }
         }
-        if !self.owner {
-            self.waiting = Some(Waiting {
-                anchor: Some(at),
-                why: Why::Others,
-            });
-            return;
-        }
-        let moved = self.placed.is_none_or(|q| q != at);
+        let moved = self.pose.is_none_or(|q| (q.x, q.y) != at);
         if moved {
-            // The page follows the hand.
+            // What it has hold of follows the hand.
             for h in &mut self.held {
-                if let Holding::Grab {
-                    at: from, moved, ..
-                } = &mut h.what
-                {
-                    let last = *from.get_or_insert(at);
-                    if *moved || across(at, last) > GRAB_MOVED {
-                        *moved = true;
-                        *from = Some(at);
-                        out.push(Out::Drag {
-                            dx: at.0 - last.0,
-                            dy: at.1 - last.1,
-                        });
+                match &mut h.what {
+                    Holding::Finger { from, moved } => {
+                        if *moved || across(at, *from) > PRESS_MOVED {
+                            *moved = true;
+                            out.push(Out::Finger(Some(at)));
+                        }
                     }
+                    Holding::Grab {
+                        at: from,
+                        moved,
+                        finger,
+                        ..
+                    } => {
+                        let last = *from.get_or_insert(at);
+                        if *moved || across(at, last) > GRAB_MOVED {
+                            if *finger && !*moved {
+                                out.push(Out::Finger(Some(last)));
+                            }
+                            *moved = true;
+                            *from = Some(at);
+                            out.push(match finger {
+                                true => Out::Finger(Some(at)),
+                                false => Out::Drag {
+                                    dx: at.0 - last.0,
+                                    dy: at.1 - last.1,
+                                },
+                            });
+                        }
+                    }
+                    Holding::Ok {
+                        since,
+                        by_hand: Some(from),
+                    } if across(at, *from) > PRESS_MOVED => {
+                        // No press any more: CatosTV's pages scroll.
+                        out.push(Out::Drag {
+                            dx: at.0 - from.0,
+                            dy: at.1 - from.1,
+                        });
+                        h.what = Holding::Grab {
+                            since: *since,
+                            at: Some(at),
+                            moved: true,
+                            finger: false,
+                        };
+                    }
+                    _ => {}
                 }
             }
-            self.placed = Some(at);
             self.moved_at = now;
             // A remote that lies still does not move the hand: this one is
             // in use.
             self.used_at = now;
+            if !self.owner {
+                self.request.get_or_insert(Request::Use);
+            }
+        }
+        if self.leads() && !self.drags() && self.placed != Some(at) {
+            self.placed = Some(at);
             out.push(Out::Move { x: at.0, y: at.1 });
         }
-        if self.screen.front == Front::Shell
-            && self.capture == Capture::Off
-            && now - self.moved_at > IDLE_SECS
-            && !self.pressing()
-        {
+        if self.goes_by_itself() && now - self.moved_at > IDLE_SECS {
             self.put_aside(Why::Rests, out);
             return;
         }
         self.pose = Some(p);
         self.show_look(out);
+    }
+
+    /// The pointer waits where the finger came down, or where a page was taken
+    /// hold of: what scrolls is under it, and nothing that the hand passes is
+    /// pointed at.
+    fn drags(&self) -> bool {
+        self.held.iter().any(|h| {
+            matches!(
+                h.what,
+                Holding::Finger { .. } | Holding::Grab { moved: true, .. }
+            )
+        })
+    }
+
+    /// A hand that rests goes: it would lie over every film.
+    fn goes_by_itself(&self) -> bool {
+        self.capture == Capture::Off && !self.pressing()
     }
 
     // ------------------------------------------------------- time
@@ -1572,7 +1774,7 @@ impl Engine {
                         out.push(Out::Wheel(n as i32));
                     }
                 }
-                StickUse::Pointer if (x, y) != (0.0, 0.0) && self.hand_allowed() => {
+                StickUse::Pointer if (x, y) != (0.0, 0.0) && self.hand_wanted() => {
                     let len = x.hypot(y);
                     let accel = f64::from(self.config.pointer.acceleration) / 100.0 * 2.0;
                     let k = 2f64.powf((f64::from(self.config.pointer.sensitivity) - 50.0) / 50.0)
@@ -1594,15 +1796,12 @@ impl Engine {
             _ => None,
         });
         let home = self.home_since.map(|t| t + WAY_HOME_SECS);
-        let idle = (self.pose.is_some()
-            && self.screen.front == Front::Shell
-            && self.capture == Capture::Off
-            && !self.pressing())
-        .then_some(self.moved_at + IDLE_SECS + 0.01);
+        let idle = (self.pose.is_some() && self.goes_by_itself())
+            .then_some(self.moved_at + IDLE_SECS + 0.01);
         let running = (self.steer.moving(self.last_tick) || self.stick_running())
             .then_some(self.last_tick + 0.008);
         let hand = self
-            .hand_allowed()
+            .hand_wanted()
             .then(|| self.tracker.next_deadline())
             .flatten();
         held.chain(self.matcher.next_deadline())
@@ -1624,7 +1823,7 @@ impl Engine {
                     v != (0.0, 0.0)
                         && match using {
                             StickUse::Scroll => self.screen.front != Front::Shell,
-                            StickUse::Pointer => self.hand_allowed(),
+                            StickUse::Pointer => self.hand_wanted(),
                             _ => false,
                         }
                 })
@@ -1663,29 +1862,23 @@ impl Engine {
         self.request.take()
     }
 
-    /// This remote moves the hand from now on. The last one left the pointer
-    /// there.
-    pub fn take_the_hand(&mut self, left: Option<(f64, f64)>, now: f64) -> Vec<Out> {
+    /// The pointer follows this hand from now on. The last one left it there.
+    pub fn take_the_lead(&mut self, left: Option<(f64, f64)>, now: f64) -> Vec<Out> {
         let mut out = Vec::new();
         self.owner = true;
         self.placed = left;
-        if !self.by_d_pad() {
-            self.waiting = None;
-        }
         self.show(now, &mut out);
+        if self.pose.is_none() {
+            self.park(&mut out);
+        }
         out
     }
 
-    /// Another one does.
-    pub fn give_the_hand(&mut self, now: f64) -> Vec<Out> {
+    /// It follows another one. This one stays where it is.
+    pub fn give_the_lead(&mut self) -> Vec<Out> {
         let mut out = Vec::new();
         self.owner = false;
-        if self.by_d_pad() {
-            self.hide(&mut out);
-        } else {
-            self.put_aside(Why::Others, &mut out);
-        }
-        self.show(now, &mut out);
+        self.show_look(&mut out);
         out
     }
 
@@ -1845,6 +2038,13 @@ mod tests {
             std::mem::take(&mut self.outs)
         }
 
+        /// The same, but of the hand only where the pointer went.
+        fn pointer(&mut self) -> Vec<Out> {
+            let mut all = self.all();
+            all.retain(|o| !matches!(o, Out::Hand(_)));
+            all
+        }
+
         /// The same without the movements of the hand.
         fn did(&mut self) -> Vec<Out> {
             let mut all = self.all();
@@ -1865,6 +2065,15 @@ mod tests {
         [true, false].map(|down| Out::Mouse { button, down })
     }
 
+    /// Its finger came down where the hand is, and lifted again.
+    fn taps(rig: &mut Rig) -> bool {
+        let hand = rig.e.hand();
+        match rig.did()[..] {
+            [Out::Finger(Some(at)), Out::Finger(None)] => hand.is_some_and(|h| at == (h.x, h.y)),
+            _ => false,
+        }
+    }
+
     /// What is still down after all of this.
     fn still_down(outs: &[Out]) -> Vec<String> {
         let mut down: Vec<String> = Vec::new();
@@ -1876,6 +2085,7 @@ mod tests {
                 Out::PadAxis { axis, value } => (format!("{axis:?}"), *value != 0.0),
                 Out::Drag { .. } => ("page".into(), true),
                 Out::DragEnd => ("page".into(), false),
+                Out::Finger(at) => ("finger".into(), at.is_some()),
                 _ => continue,
             };
             down.retain(|d| *d != name);
@@ -2113,18 +2323,18 @@ mod tests {
         let off = rig.e.switch_off_at().expect("a time");
         assert!(off < rig.now + 900.0 - REST_SECS, "{off} {}", rig.now);
 
-        // In an app it stays where it is, but quietly: a player on a website
-        // only takes its buttons away when nothing moves.
+        // In an app it goes quietly: the pointer stays where it is, as a
+        // player on a website only takes its buttons away when nothing moves.
         let mut rig = Rig::new(Config::default(), in_app("firefox", true));
         rig.r.flicker = 40;
         rig.r.roll = 0.2;
         rig.point(0.8, 0.2);
-        rig.run(20.0);
-        let at = rig.e.hand().expect("a hand");
+        rig.run(4.0);
         rig.all();
+        rig.run(20.0);
+        assert_eq!(rig.all(), vec![Out::Hand(None)]);
         rig.run(60.0);
         assert_eq!(rig.all(), vec![]);
-        assert_eq!(rig.e.hand().map(|h| (h.x, h.y)), Some((at.x, at.y)));
         rig.run(REST_SECS);
         assert!(!rig.e.camera_wanted(rig.now));
         // Taken up again.
@@ -2152,17 +2362,14 @@ mod tests {
                     }
                 };
                 for screen in [in_shell(), in_app("firefox", true)] {
-                    let shell = screen.front == Front::Shell;
                     let mut rig = Rig::new(Config::default(), screen);
                     rig.r.noise = 1;
                     rig.r.flicker = 40;
                     rig.r.roll = 0.2;
                     rig.point(0.8, 0.2);
                     blinks(&mut rig, 30.0);
-                    // In an app it stays where it is as long as it can be
-                    // seen, but doesn't come and go over a film.
-                    let seen = one || gone < super::super::pointer::LOST_SECS;
-                    assert_eq!(rig.e.hand().is_some(), !shell && seen, "{note}");
+                    // Not even for a moment: it would lie over a film.
+                    assert!(rig.e.hand().is_none(), "{note}");
                     rig.all();
                     blinks(&mut rig, 60.0);
                     assert_eq!(rig.all(), vec![], "{note}");
@@ -2312,10 +2519,18 @@ mod tests {
         };
         rig.point(0.5, 0.5);
         // It lies on the table, in a picture that is perfectly still.
-        rig.run(10.0);
+        rig.run(4.0);
         assert_eq!(walks_past(&mut rig).last(), Some(&Out::Park));
         rig.run(10.0);
         assert_eq!(rig.all(), vec![]);
+        // Once the hand has gone by itself, nobody sees that somebody did.
+        rig.point(0.45, 0.5);
+        rig.run(10.0);
+        assert_eq!(
+            rig.pointer().last(),
+            rig.e.placed.map(|(x, y)| Out::Move { x, y }).as_ref()
+        );
+        assert_eq!(walks_past(&mut rig), vec![]);
         // Whoever holds it sees the hand again.
         rig.point(0.4, 0.5);
         assert!(rig.e.hand().is_some());
@@ -2548,19 +2763,66 @@ mod tests {
         assert!(rig.e.hand().is_none());
     }
 
+    /// The website's buttons for the hand: what they do there.
+    const PRESSES: [(Builtin, Button, Option<MouseButton>); 4] = [
+        (Builtin::Standard, Button::A, None),
+        (Builtin::Standard, Button::One, Some(MouseButton::Right)),
+        (Builtin::Pointer, Button::A, Some(MouseButton::Left)),
+        (Builtin::Pointer, Button::Two, Some(MouseButton::Right)),
+    ];
+
+    /// The finger taps, or the mouse clicks, and nothing else.
+    fn presses(rig: &mut Rig, does: Option<MouseButton>) -> bool {
+        match does {
+            Some(button) => rig.did() == click(button),
+            None => taps(rig),
+        }
+    }
+
+    /// It went by itself and is where everybody saw it last.
+    #[test]
+    fn a_press_counts_although_the_hand_has_gone_to_rest() {
+        for (profile, button, does) in PRESSES {
+            for bar in [true, false] {
+                let note = format!("{profile:?} {button:?} {bar}");
+                let mut rig = Rig::new(with_profile(profile), in_app("firefox", true));
+                rig.room.off = !bar;
+                match bar {
+                    true => rig.point(0.3, 0.6),
+                    // The arrows move the pointer then.
+                    false => rig.tap(Button::A),
+                }
+                let was = rig.e.hand().expect(&note);
+                rig.run(20.0);
+                assert!(rig.e.hand().is_none(), "{note}");
+                rig.did();
+                rig.tap(button);
+                assert!(presses(&mut rig, does), "{note}");
+                let p = rig.e.hand().expect(&note);
+                assert!((p.x - was.x).hypot(p.y - was.y) < 0.01, "{was:?} {p:?}");
+            }
+        }
+        // Where a film may run A is OK, for the film.
+        for screen in [in_app("cattube", false), on_android()] {
+            let mut rig = Rig::new(Config::default(), screen);
+            rig.point(0.5, 0.5);
+            rig.run(20.0);
+            rig.did();
+            rig.tap(Button::A);
+            assert_eq!(rig.did(), key(KEY_ENTER));
+            assert!(rig.e.hand().is_none(), "over the film");
+        }
+    }
+
     /// Nobody saw where a press would land: it brings the pointer back, and
     /// the next one counts.
     #[test]
     fn a_press_brings_back_the_pointer_somebody_walked_away() {
-        use MouseButton::{Left, Right};
-        for (profile, buttons) in [
-            (Builtin::Standard, [(Button::A, Left), (Button::One, Right)]),
-            (Builtin::Pointer, [(Button::A, Left), (Button::Two, Right)]),
-        ] {
-            for (button, does) in buttons {
+        {
+            for (profile, button, does) in PRESSES {
                 let mut rig = Rig::new(with_profile(profile), in_app("firefox", true));
                 rig.point(0.5, 0.5);
-                rig.run(10.0);
+                rig.run(4.0);
                 let was = rig.e.hand().expect("a hand");
                 // The volume is no reason to show it over a film.
                 rig.room.off = true;
@@ -2577,7 +2839,7 @@ mod tests {
                 let p = rig.e.hand().expect("it is back");
                 assert!((p.x - was.x).hypot(p.y - was.y) < 0.01, "{was:?} {p:?}");
                 rig.tap(button);
-                assert_eq!(rig.did(), click(does), "{profile:?} {button:?}");
+                assert!(presses(&mut rig, does), "{profile:?} {button:?}");
             }
         }
     }
@@ -2613,21 +2875,28 @@ mod tests {
     #[test]
     fn a_press_after_a_long_rest_shows_the_hand_in_an_app() {
         let mut rig = Rig::new(Config::default(), in_app("firefox", true));
-        rig.point(0.3, 0.5);
-        // It was out of view before.
-        rig.run(10.0);
-        rig.room.off = true;
-        rig.run(1.0);
-        rig.room.off = false;
         rig.point(0.5, 0.5);
         rig.run(REST_SECS + 1.0);
-        assert!(rig.e.hand().is_some() && !rig.e.camera_wanted(rig.now));
+        assert!(!rig.e.camera_wanted(rig.now));
         rig.e.part_gone(Node::Ir, rig.now);
         rig.wait(1.0);
-        assert!(rig.e.hand().is_none());
-        // Somebody is there, without having moved it.
+        // Somebody is there, without having moved it. The volume is no reason
+        // to show it, but the camera is ready for the next button.
         rig.tap(Button::Plus);
         assert!(rig.e.camera_wanted(rig.now));
+        rig.run(0.1);
+        assert!(rig.e.hand().is_none());
+        rig.did();
+        rig.tap(Button::A);
+        assert!(taps(&mut rig));
+        // A wakes the camera itself, and only that.
+        rig.run(REST_SECS + 1.0);
+        rig.e.part_gone(Node::Ir, rig.now);
+        rig.wait(1.0);
+        rig.did();
+        rig.tap(Button::A);
+        let wakes = [cmd(ShellCommand::Wake), Out::Park, Out::Rumble(40)];
+        assert_eq!(rig.did(), wakes);
         rig.run(0.1);
         assert!(rig.e.hand().is_some());
     }
@@ -2657,74 +2926,274 @@ mod tests {
 
     // --------------------------------------------------------- apps
 
-    #[test]
-    fn an_android_app_gets_a_tv_remotes_keys() {
-        let mut rig = Rig::new(Config::default(), on_android());
-        rig.point(0.5, 0.5);
-        assert_eq!(rig.all(), vec![], "no hand over an Android app");
-        rig.tap(Button::Up);
-        rig.tap(Button::A);
-        rig.tap(Button::B);
-        rig.tap(Button::One);
-        let want: Vec<Out> = [KEY_UP, KEY_ENTER, KEY_BACK, KEY_MENU]
-            .into_iter()
-            .flat_map(key)
-            .collect();
-        assert_eq!(rig.did(), want);
-        // Held is held: Android's own long press and repeat.
-        rig.down(Button::A);
-        rig.wait(2.0);
-        assert_eq!(rig.did(), key(KEY_ENTER)[..1]);
-        rig.up(Button::A);
-        assert_eq!(rig.did(), key(KEY_ENTER)[1..]);
+    /// Every app that is not made for a mouse, and one that is.
+    fn apps() -> [Screen; 3] {
+        [in_app("vlc", false), in_app("firefox", true), on_android()]
     }
 
     #[test]
-    fn linux_apps_get_keys_until_mouse_mode_is_on() {
-        let mut rig = Rig::new(Config::default(), in_app("firefox", false));
+    fn without_the_hand_an_app_gets_a_remotes_keys() {
+        for (screen, keys) in [
+            (on_android(), [KEY_UP, KEY_ENTER, KEY_BACK, KEY_MENU]),
+            (
+                in_app("vlc", false),
+                [KEY_UP, KEY_ENTER, KEY_ESC, KEY_COMPOSE],
+            ),
+            // CatosTV's own apps have their options on F2.
+            (
+                in_app("cattube", false),
+                [KEY_UP, KEY_ENTER, KEY_ESC, KEY_F2],
+            ),
+        ] {
+            let note = format!("{:?}", screen.app);
+            let mut rig = Rig::new(Config::default(), screen);
+            rig.room.off = true;
+            rig.run(0.5);
+            for b in [Button::Up, Button::A, Button::B, Button::One] {
+                rig.tap(b);
+            }
+            let want: Vec<Out> = keys.into_iter().flat_map(key).collect();
+            assert_eq!(rig.all(), want, "{note}");
+            // Held is held: the app's own long press and repeat.
+            rig.down(Button::A);
+            rig.wait(2.0);
+            assert_eq!(rig.did(), key(KEY_ENTER)[..1], "{note}");
+            rig.up(Button::A);
+            assert_eq!(rig.did(), key(KEY_ENTER)[1..], "{note}");
+        }
+    }
+
+    #[test]
+    fn the_hand_is_a_finger_in_every_app() {
+        for screen in apps() {
+            let note = format!("{:?}", screen.app);
+            let android = screen.front == Front::Android;
+            let mut rig = Rig::new(Config::default(), screen);
+            rig.point(0.4, 0.5);
+            let hand = rig.e.hand().expect(&note);
+            let all = rig.all();
+            assert!(
+                all.iter()
+                    .any(|o| matches!(o, Out::Hand(Some(h)) if !h.pressed && !h.opens)),
+                "{note}"
+            );
+            // Android would draw a pointer of its own.
+            assert_eq!(moves(&all) == 0, android, "{note}");
+            rig.tap(Button::A);
+            assert!(taps(&mut rig), "{note}");
+
+            // It stays down for as long as the button, and where it came
+            // down: that is a long press.
+            rig.down(Button::A);
+            let all = rig.all();
+            assert_eq!(all[0], Out::Finger(Some((hand.x, hand.y))), "{note}");
+            assert!(matches!(
+                all[1..],
+                [Out::Hand(Some(HandState {
+                    pressed: true,
+                    holds: false,
+                    ..
+                }))]
+            ));
+            for i in 0..8 {
+                // Nobody holds a remote quite still.
+                rig.point(0.4 + 0.012 * f64::from(i % 2), 0.5);
+            }
+            assert_eq!(rig.did(), vec![], "{note}");
+            // Moved on purpose it takes along what it touches.
+            rig.point(0.7, 0.3);
+            let drags = rig.all();
+            let last = drags.iter().rev().find_map(|o| match o {
+                Out::Finger(at) => *at,
+                _ => None,
+            });
+            let hand = rig.e.hand().expect(&note);
+            assert!((hand.x - 0.7).abs() < 0.03, "{note} {hand:?}");
+            assert_eq!(last, Some((hand.x, hand.y)), "{note}");
+            assert!(
+                drags
+                    .iter()
+                    .any(|o| matches!(o, Out::Hand(Some(h)) if h.holds))
+            );
+            rig.up(Button::A);
+            assert_eq!(rig.did(), vec![Out::Finger(None)], "{note}");
+            assert!(matches!(
+                rig.e.look,
+                Some(HandState {
+                    pressed: false,
+                    holds: false,
+                    ..
+                })
+            ));
+
+            // The other buttons: options and Back.
+            rig.tap(Button::One);
+            let want = match android {
+                true => key(KEY_MENU),
+                false => click(MouseButton::Right),
+            };
+            assert_eq!(rig.did(), want, "{note}");
+            rig.tap(Button::B);
+            assert_eq!(rig.did(), key(if android { KEY_BACK } else { KEY_ESC }));
+            // It points beside the screen: whatever it holds is let go of.
+            rig.down(Button::A);
+            rig.did();
+            rig.r.yaw = 1.2;
+            rig.run(1.0);
+            let did = rig.did();
+            assert_eq!(did[0], Out::Finger(None), "{note}");
+            assert_eq!(did[1..], if android { vec![] } else { vec![Out::Park] });
+            rig.up(Button::A);
+            assert_eq!(rig.did(), vec![], "{note}");
+        }
+        // CatosTV's own apps have their options on F2, hand or not.
+        let mut rig = Rig::new(Config::default(), in_app("cattube", false));
         rig.point(0.5, 0.5);
-        assert_eq!(rig.all(), vec![]);
-        rig.tap(Button::A);
-        rig.tap(Button::B);
-        rig.tap(Button::One);
-        let want: Vec<Out> = [KEY_ENTER, KEY_ESC, KEY_COMPOSE]
-            .into_iter()
-            .flat_map(key)
-            .collect();
-        assert_eq!(rig.did(), want);
-        // CatosTV's own apps have their options on F2.
-        rig.show(in_app("cattube", false));
+        rig.did();
         rig.tap(Button::One);
         assert_eq!(rig.did(), key(KEY_F2));
+    }
 
-        rig.show(in_app("firefox", true));
+    /// As on Home: whoever takes the D-pad has no hand until the remote is
+    /// moved on purpose, and A is OK meanwhile.
+    #[test]
+    fn the_d_pad_takes_over_in_an_app_too() {
+        for screen in [in_app("vlc", false), on_android()] {
+            let mut rig = Rig::new(Config::default(), screen);
+            rig.point(0.5, 0.5);
+            rig.all();
+            rig.tap(Button::Down);
+            let all = rig.all();
+            assert_eq!(all[0], Out::Hand(None));
+            assert_eq!(all[all.len() - 2..], key(crate::cursor::KEY_DOWN));
+            rig.tap(Button::A);
+            assert_eq!(rig.did(), key(KEY_ENTER));
+            rig.point(0.52, 0.5);
+            assert!(rig.e.hand().is_none(), "only trembling");
+            rig.did();
+            rig.point(0.7, 0.5);
+            assert!(rig.e.hand().is_some());
+            rig.did();
+            rig.tap(Button::A);
+            assert!(taps(&mut rig));
+            // The same in the next app.
+            rig.tap(Button::Down);
+            rig.show(in_app("stremio", false));
+            rig.run(0.5);
+            assert!(rig.e.hand().is_none());
+        }
+        // On a website the D-pad scrolls, and OK would press nothing.
+        let mut rig = Rig::new(Config::default(), in_app("firefox", true));
         rig.point(0.5, 0.5);
-        assert!(rig.all().iter().any(|o| matches!(o, Out::Move { .. })));
+        rig.did();
+        rig.tap(Button::Down);
+        assert_eq!(rig.did(), key(crate::cursor::KEY_DOWN));
+        assert!(rig.e.hand().is_some());
         rig.tap(Button::A);
-        rig.tap(Button::One);
-        rig.tap(Button::B);
-        let want: Vec<Out> = click(MouseButton::Left)
-            .into_iter()
-            .chain(click(MouseButton::Right))
-            .chain(key(KEY_ESC))
-            .collect();
-        assert_eq!(rig.did(), want);
-        // A press lasts as long as the button: dragging works.
+        assert!(taps(&mut rig));
+    }
+
+    /// Home's pages move with the hand that holds them, and what it pressed
+    /// first is not opened.
+    #[test]
+    fn holding_a_moves_catostvs_pages() {
+        let mut rig = Rig::new(Config::default(), in_shell());
+        rig.point(0.5, 0.7);
+        let from = rig.e.hand().unwrap();
+        rig.all();
         rig.down(Button::A);
-        rig.point(0.7, 0.6);
-        assert_eq!(rig.did(), click(MouseButton::Left)[..1]);
+        rig.point(0.5, 0.3);
+        let to = rig.e.hand().unwrap();
+        assert!(matches!(rig.e.look, Some(HandState { holds: true, .. })));
+        // Long enough for the options, if it had not moved.
+        rig.run(LONG_PRESS_SECS);
         rig.up(Button::A);
-        assert_eq!(rig.did(), click(MouseButton::Left)[1..]);
+        let did = rig.did();
+        let (mut x, mut y) = (0.0, 0.0);
+        for o in &did[..did.len() - 1] {
+            let Out::Drag { dx, dy } = o else {
+                panic!("{o:?}");
+            };
+            (x, y) = (x + dx, y + dy);
+        }
+        assert!((x - (to.x - from.x)).abs() < 1e-9 && (y - (to.y - from.y)).abs() < 1e-9);
+        assert_eq!(did.last(), Some(&Out::DragEnd));
+    }
+
+    /// What is dragged scrolls where it was taken hold of: nothing that the
+    /// hand passes on its way is pointed at.
+    #[test]
+    fn the_pointer_stays_where_something_is_dragged() {
+        for (config, screen, button) in [
+            (Config::default(), in_shell(), Button::A),
+            (Config::default(), in_app("firefox", true), Button::A),
+            (
+                with_profile(Builtin::Pointer),
+                in_app("firefox", true),
+                Button::B,
+            ),
+        ] {
+            let note = format!("{:?} {button:?}", screen.app);
+            let mut rig = Rig::new(config, screen);
+            rig.point(0.5, 0.7);
+            rig.all();
+            rig.down(button);
+            for (x, y) in [(0.45, 0.6), (0.4, 0.5), (0.3, 0.3)] {
+                rig.point(x, y);
+            }
+            let all = rig.all();
+            let hand = rig.e.hand().unwrap();
+            let shown = all.iter().rev().find_map(|o| match o {
+                Out::Hand(Some(h)) => Some((h.x, h.y)),
+                _ => None,
+            });
+            assert_eq!(shown, Some((hand.x, hand.y)), "{note}");
+            let drags = |o: &Out| matches!(o, Out::Drag { .. } | Out::Finger(Some(_)));
+            let begun = all.iter().position(drags).unwrap();
+            assert!(all.iter().filter(|o| drags(o)).count() > 2, "{note}");
+            assert_eq!(moves(&all[begun..]), 0, "{note}");
+            rig.up(button);
+            let (x, y) = (hand.x, hand.y);
+            assert_eq!(rig.pointer().last(), Some(&Out::Move { x, y }), "{note}");
+        }
+        // Somebody drags with the mouse's button: that is the pointer itself.
+        let mut rig = Rig::new(with_profile(Builtin::Pointer), in_app("firefox", true));
+        rig.point(0.5, 0.7);
+        rig.all();
+        rig.down(Button::A);
+        rig.point(0.3, 0.3);
+        assert!(moves(&rig.all()) > 5);
+    }
+
+    /// The setting for apps: their own pointer instead of the hand. In Android
+    /// there is none.
+    #[test]
+    fn the_hand_can_leave_apps_their_own_pointer() {
+        let mut c = Config::default();
+        c.pointer.look = HandLook::Never;
+        for (screen, shown) in [
+            (in_shell(), true),
+            (in_app("vlc", false), false),
+            (on_android(), true),
+        ] {
+            let mut rig = Rig::new(c.clone(), screen);
+            rig.point(0.5, 0.5);
+            assert!(rig.e.hand().is_some());
+            let all = rig.all();
+            assert_eq!(all.iter().any(|o| matches!(o, Out::Hand(_))), shown);
+            assert!(shown || moves(&all) > 0);
+        }
     }
 
     #[test]
     fn the_pointer_is_never_left_lying_on_the_picture() {
-        // From CatosTV into an app without the hand.
+        // From CatosTV into Android, which would draw one there.
         let mut rig = Rig::new(Config::default(), in_shell());
         rig.point(0.5, 0.5);
         rig.all();
         rig.show(on_android());
-        assert_eq!(rig.all(), vec![Out::Hand(None), Out::Park]);
+        assert_eq!(rig.pointer(), vec![Out::Park]);
+        assert!(rig.e.hand().is_some());
         // Also when it was resting there.
         rig.show(in_shell());
         rig.run(0.5);
@@ -2732,8 +3201,7 @@ mod tests {
         rig.all();
         rig.show(in_app("vlc", false));
         assert_eq!(rig.all(), vec![Out::Park]);
-        // Pointing elsewhere, mouse mode off.
-        rig.show(in_app("firefox", true));
+        // Pointing elsewhere, and after the D-pad.
         rig.point(0.45, 0.5);
         rig.all();
         rig.r.yaw = 1.2;
@@ -2741,8 +3209,8 @@ mod tests {
         assert_eq!(rig.did(), vec![Out::Park]);
         rig.point(0.4, 0.5);
         rig.all();
-        rig.show(in_app("firefox", false));
-        assert_eq!(rig.all(), vec![Out::Park]);
+        rig.tap(Button::Up);
+        assert_eq!(rig.pointer()[0], Out::Park);
         rig.run(1.0);
         assert_eq!(rig.all(), vec![]);
         // It was hidden in CatosTV, and an app opens that may have it.
@@ -2798,7 +3266,7 @@ mod tests {
         rig.room.off = true;
         rig.run(0.5);
         rig.tap(Button::A);
-        assert_eq!(rig.all(), vec![Out::Move { x: 0.5, y: 0.5 }]);
+        assert_eq!(rig.pointer(), vec![Out::Move { x: 0.5, y: 0.5 }]);
         rig.tap(Button::A);
         assert_eq!(rig.did(), click(MouseButton::Left));
     }
@@ -2807,39 +3275,61 @@ mod tests {
     fn pointer_and_mouse_is_complete_without_a_sensor_bar() {
         for screen in [in_app("firefox", false), on_android()] {
             let about = format!("{:?}", screen.front);
+            let android = screen.front == Front::Android;
             let mut rig = Rig::new(with_profile(Builtin::Pointer), screen);
             rig.room.off = true;
             rig.run(0.5);
             assert_eq!(rig.all(), vec![]);
             rig.tap(Button::A);
-            assert_eq!(rig.all(), vec![Out::Move { x: 0.5, y: 0.5 }], "{about}");
+            let place = Out::Move { x: 0.5, y: 0.5 };
+            assert_eq!(rig.pointer(), if android { vec![] } else { vec![place] });
+            assert!(rig.e.hand().is_some(), "{about}");
             // All of the D-pad moves it: with half of it scrolling there
             // would be no way up.
             the_d_pad_moves_the_pointer(&mut rig, &about);
             rig.all();
             rig.tap(Button::A);
-            assert_eq!(rig.did(), click(MouseButton::Left));
+            match android {
+                true => assert!(taps(&mut rig)),
+                false => assert_eq!(rig.did(), click(MouseButton::Left)),
+            }
             rig.tap(Button::Two);
-            assert_eq!(rig.did(), click(MouseButton::Right));
+            let options = match android {
+                true => key(KEY_MENU),
+                false => click(MouseButton::Right),
+            };
+            assert_eq!(rig.did(), options);
             // The page is scrolled with B, like by hand.
+            let from = rig.e.hand().unwrap().y;
             rig.down(Button::B);
             rig.down(Button::Up);
             rig.run(0.5);
             rig.up(Button::Up);
             rig.up(Button::B);
             let did = rig.did();
-            assert!(
-                (did.iter()).any(|o| matches!(o, Out::Drag { dy, .. } if *dy < 0.0)),
-                "{did:?}"
-            );
-            assert_eq!(did.last(), Some(&Out::DragEnd));
+            let up = |o: &Out| match o {
+                Out::Drag { dy, .. } => *dy < 0.0,
+                Out::Finger(Some((_, y))) => *y < from,
+                _ => false,
+            };
+            assert!(did.iter().any(up), "{did:?}");
+            let end = if android {
+                Out::Finger(None)
+            } else {
+                Out::DragEnd
+            };
+            assert_eq!(did.last(), Some(&end));
             assert_eq!(still_down(&did), Vec::<String>::new());
-            // With a bar in view the D-pad scrolls.
+            // With a bar in view the D-pad scrolls. (Android has no wheel.)
             rig.room.off = false;
             rig.point(0.5, 0.5);
             rig.all();
             rig.tap(Button::Up);
-            assert_eq!(rig.did(), vec![Out::Wheel(1)]);
+            let scrolls = match android {
+                true => key(KEY_UP).to_vec(),
+                false => vec![Out::Wheel(1)],
+            };
+            assert_eq!(rig.did(), scrolls);
         }
         // Buttons that scroll next to a D-pad with arrows go on scrolling.
         let mut c = with_profile(Builtin::Pointer);
@@ -2894,7 +3384,7 @@ mod tests {
         // The first press shows where the pointer is instead of pressing
         // something unseen.
         rig.tap(Button::A);
-        assert_eq!(rig.all(), vec![Out::Move { x: 0.5, y: 0.5 }]);
+        assert_eq!(rig.pointer(), vec![Out::Move { x: 0.5, y: 0.5 }]);
         rig.down(Button::Right);
         rig.wait(1.0);
         rig.up(Button::Right);
@@ -2902,7 +3392,7 @@ mod tests {
         assert!((0.6..0.9).contains(&x), "{x}");
         assert!(!rig.did().iter().any(|o| matches!(o, Out::Key { .. })));
         rig.tap(Button::A);
-        assert_eq!(rig.did(), click(MouseButton::Left));
+        assert!(taps(&mut rig));
         rig.tap(Button::B);
         assert_eq!(rig.did(), vec![Out::MouseEnds]);
         // Home does not show a hand that nothing points with.
@@ -3049,7 +3539,7 @@ mod tests {
             assert_eq!((still.x, still.y), (at.x, at.y));
             rig.all();
             rig.tap(Button::A);
-            assert_eq!(rig.did(), click(MouseButton::Left));
+            assert!(taps(&mut rig));
             // While nobody touches it, there is nothing to do.
             rig.wait(10.0);
             assert_eq!(rig.e.next_deadline(), None, "{lamp:?}");
@@ -3674,7 +4164,7 @@ mod tests {
         assert_eq!(rig.e.profile().id, "pointer");
         rig.all();
         rig.tap(Button::A);
-        assert_eq!(rig.all(), vec![Out::Move { x: 0.5, y: 0.5 }]);
+        assert_eq!(rig.pointer(), vec![Out::Move { x: 0.5, y: 0.5 }]);
         // The bar was seen, but long ago.
         let mut rig = Rig::new(c, in_shell());
         rig.point(0.5, 0.5);
@@ -3687,7 +4177,7 @@ mod tests {
         assert!(!rig.e.points());
         rig.all();
         rig.tap(Button::A);
-        assert_eq!(rig.all(), vec![Out::Move { x: 0.5, y: 0.5 }]);
+        assert_eq!(rig.pointer(), vec![Out::Move { x: 0.5, y: 0.5 }]);
     }
 
     #[test]
@@ -3870,10 +4360,10 @@ mod tests {
                     rig.outs.extend(rig.e.extension(e, rig.now));
                 }
                 18 => rig.outs.extend(rig.e.release(rig.now)),
-                _ if any(3) == 0 => rig.outs.extend(rig.e.give_the_hand(rig.now)),
+                _ if any(3) == 0 => rig.outs.extend(rig.e.give_the_lead()),
                 _ => {
                     let left = rig.e.leave_pointer();
-                    rig.outs.extend(rig.e.take_the_hand(left, rig.now));
+                    rig.outs.extend(rig.e.take_the_lead(left, rig.now));
                 }
             }
             // As the device side does it: never sooner than in a moment.

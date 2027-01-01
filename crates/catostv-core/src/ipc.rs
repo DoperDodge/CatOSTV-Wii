@@ -66,10 +66,10 @@ pub enum ShellCommand {
     /// A button of a Wii Remote went down or up while Settings listens
     /// (`crate::wiimote::engine::Capture`).
     WiiButton(crate::wiimote::button::Button, bool),
-    /// Which Wii Remote's hand is on CatosTV's screens and how it looks;
-    /// `None` = it is gone. Where it is comes from the compositor, like any
-    /// pointer.
-    WiiHand(Option<(crate::wiimote::seat::Id, crate::wiimote::engine::HandState)>),
+    /// A Wii Remote's hand is on the screen (`catostv-overlay` draws it), or
+    /// none any more: from now on the pointer's movements are the hand's, or
+    /// not.
+    WiiHand(bool),
     /// A Wii Remote, its extension or its state changed: read
     /// `crate::wiimote::status` again.
     WiiChanged,
@@ -153,11 +153,7 @@ impl ShellCommand {
                     if down { "down" } else { "up" }
                 )
             }
-            Self::WiiHand(None) => "wii-hand off".into(),
-            Self::WiiHand(Some((id, h))) => {
-                let how = if h.pressed { "pressed" } else { "open" };
-                format!("wii-hand {id} {} {how}", h.roll)
-            }
+            Self::WiiHand(here) => format!("wii-hand {}", if here { "on" } else { "off" }),
             _ => self.as_str().to_string(),
         }
     }
@@ -231,20 +227,8 @@ impl ShellCommand {
                     down,
                 ))
             }
-            "wii-hand" if code == "off" => Some(Self::WiiHand(None)),
-            "wii-hand" => {
-                let (id, look) = code.split_once(' ')?;
-                let (roll, how) = look.split_once(' ')?;
-                let id = id.parse().ok()?;
-                let pressed = match how {
-                    "pressed" => true,
-                    "open" => false,
-                    _ => return None,
-                };
-                let roll = roll.parse().ok().filter(|r| (-180..=180).contains(r))?;
-                let look = crate::wiimote::engine::HandState { roll, pressed };
-                Some(Self::WiiHand(Some((id, look))))
-            }
+            "wii-hand" if code == "on" => Some(Self::WiiHand(true)),
+            "wii-hand" if code == "off" => Some(Self::WiiHand(false)),
             _ => None,
         }
     }
@@ -357,16 +341,12 @@ mod tests {
         use ShellCommand::*;
         let reports =
             |c: &ShellCommand| matches!(c, PadCaptured | KeyCaptured(_) | WiiChanged | WiiHand(_));
-        let look = crate::wiimote::engine::HandState {
-            roll: 0,
-            pressed: true,
-        };
         let with_more = [
             KeyCaptured(30),
             MappedKey(30),
             WiiButton(crate::wiimote::button::Button::A, true),
-            WiiHand(None),
-            WiiHand(Some((1, look))),
+            WiiHand(false),
+            WiiHand(true),
         ];
         for c in ShellCommand::ALL.into_iter().chain(with_more) {
             assert_eq!(c.wakes(), !reports(&c), "{c:?}");
@@ -387,14 +367,8 @@ mod tests {
 
     #[test]
     fn wii_remote_messages_round_trip() {
-        use crate::wiimote::{button::Button, engine::HandState};
-        let mut all = vec![ShellCommand::WiiHand(None)];
-        for (id, roll, pressed) in [(1, 0, false), (4, -180, true), (2, 37, false)] {
-            all.push(ShellCommand::WiiHand(Some((
-                id,
-                HandState { roll, pressed },
-            ))));
-        }
+        use crate::wiimote::button::Button;
+        let mut all = [true, false].map(ShellCommand::WiiHand).to_vec();
         for b in Button::ALL {
             all.push(ShellCommand::WiiButton(b, true));
             all.push(ShellCommand::WiiButton(b, false));
@@ -405,11 +379,8 @@ mod tests {
         }
         for bad in [
             "wii-hand",
-            "wii-hand 1 200 open",
-            "wii-hand 1 10",
-            "wii-hand 10 open",
-            "wii-hand x 1 open",
-            "wii-hand 1 1 shut",
+            "wii-hand 1",
+            "wii-hand on on",
             "wii-button a",
             "wii-button q down",
             "wii-button a down up",

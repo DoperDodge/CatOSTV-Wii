@@ -44,6 +44,8 @@
 
 #[path = "inputd/bluetooth.rs"]
 mod bluetooth;
+#[path = "inputd/mice.rs"]
+mod mice;
 #[path = "inputd/tv.rs"]
 mod tv;
 #[path = "inputd/wiimote.rs"]

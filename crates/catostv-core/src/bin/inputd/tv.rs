@@ -1,10 +1,13 @@
 //! Where everything a Wii Remote does goes: the compositor's pointer, a
-//! virtual keyboard, a game controller, and CatosTV itself; and what is on
-//! the screen. The service (`wiimote.rs`) only knows the [`Sink`].
+//! virtual touch screen, keyboard and game controller, the program that draws
+//! the hands (`catostv-overlay`), and CatosTV itself; and what is on the
+//! screen. The service (`wiimote.rs`) only knows the [`Sink`].
 
 use super::{log, notify};
+use catostv_core::hands::{self, Hand, News};
 use catostv_core::ipc::{self, ShellCommand};
 use catostv_core::process::SystemRunner;
+use catostv_core::touch::TouchScreen;
 use catostv_core::uinput::{self, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Front, VirtualKeyboard};
 use catostv_core::wiimote::engine::{MouseButton, Out, Screen};
 use catostv_core::wiimote::pad::Pad;
@@ -14,19 +17,24 @@ use catostv_core::wiimote::{
     theme::{self, Look},
 };
 use catostv_core::wlpointer::VirtualPointer;
-use catostv_core::{android, apps, bluetooth, compositor, cursor, gamepad};
+use catostv_core::{android, apps, bluetooth, compositor, cursor, gamepad, x11};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fs::OpenOptions;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixDatagram;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 /// The compositor is asked again for a pointer after this long.
 const POINTER_RETRY: Duration = Duration::from_secs(1);
+/// The program that draws the hands may start again: it is not gone before
+/// this long.
+const HANDS_GONE: Duration = Duration::from_secs(2);
+/// Seconds between looks whether X11 programs run that show an arrow.
+const ARROW_EVERY: Duration = Duration::from_secs(2);
 
 /// Where everything a remote does goes.
 pub trait Sink {
@@ -42,6 +50,11 @@ pub trait Sink {
     fn ready(&mut self);
     /// The pointer can be moved; keys can be pressed.
     fn works(&self) -> (bool, bool);
+    /// Somebody draws the hands.
+    fn hands(&self) -> bool;
+    /// Do what has to be done again and again while there is a hand, if it is
+    /// time; how long until the next time.
+    fn again(&mut self) -> Option<Duration>;
     /// End the connection; the remote switches itself off then.
     fn switch_off(&mut self, address: &str);
     /// What the system's pointer looks like from now on.
@@ -58,11 +71,17 @@ enum Act {
     Note(String, String),
     SwitchOff(String),
     Dress(Look),
+    /// X11 programs show their arrow, or not.
+    Arrow(bool),
 }
 
 fn acts(rx: Receiver<Act>) {
+    let mut hidden: Option<x11::Hidden> = None;
     for act in rx {
         match act {
+            Act::Arrow(true) => hidden = None,
+            Act::Arrow(false) if hidden.is_some() || !x11::is_running(Path::new("/proc")) => {}
+            Act::Arrow(false) => hidden = x11::hide_pointer().ok(),
             Act::Raise(cmd) => {
                 let _ = compositor::show_shell_workspace(&mut SystemRunner, true);
                 let _ = ipc::send(cmd);
@@ -92,34 +111,55 @@ fn acts(rx: Receiver<Act>) {
     }
 }
 
-/// The compositor, `/dev/uinput` and the shell.
+/// The compositor, `/dev/uinput`, the program that draws the hands, and the
+/// shell.
 pub struct Tv {
     keys: Option<VirtualKeyboard>,
+    /// Kept until this ends: to an app it is a part of the TV.
+    touch: Option<TouchScreen>,
     pointer: Option<VirtualPointer>,
     pointer_failed: Option<Instant>,
     pads: HashMap<Id, Pad>,
-    shell: UnixDatagram,
+    /// To the shell and to who draws the hands.
+    socket: UnixDatagram,
     shell_path: PathBuf,
+    hands_path: PathBuf,
+    /// The hands on the screen, and when they were told of last.
+    hands: HashMap<Id, News>,
+    told: Instant,
+    /// Since when nobody listens to that.
+    unheard: Option<Instant>,
+    look: Look,
+    /// When to see to the X11 programs' arrow again.
+    arrow_at: Instant,
     acts: Sender<Act>,
     works: (bool, bool),
 }
 
 impl Tv {
     pub fn new() -> io::Result<Self> {
-        let shell = UnixDatagram::unbound()?;
-        // Never wait for the shell: the hand has to go on.
-        shell.set_nonblocking(true)?;
+        let socket = UnixDatagram::unbound()?;
+        // Never wait for them: the hand has to go on.
+        socket.set_nonblocking(true)?;
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("wii-acts".into())
             .spawn(move || acts(rx))?;
+        let now = Instant::now();
         let mut tv = Self {
             keys: None,
+            touch: None,
             pointer: None,
             pointer_failed: None,
             pads: HashMap::new(),
-            shell,
+            socket,
             shell_path: ipc::socket_path(),
+            hands_path: hands::socket_path(),
+            hands: HashMap::new(),
+            told: now,
+            unheard: now.checked_sub(HANDS_GONE),
+            look: Look::Usual,
+            arrow_at: now,
             acts: tx,
             works: (
                 false,
@@ -170,8 +210,50 @@ impl Tv {
 
     fn tell(&mut self, cmd: ShellCommand) {
         let _ = self
-            .shell
+            .socket
             .send_to(cmd.encode().as_bytes(), &self.shell_path);
+    }
+
+    /// Tell who draws the hands.
+    fn draw(&mut self, news: &News) {
+        let said = self
+            .socket
+            .send_to(news.encode().as_bytes(), &self.hands_path);
+        match said {
+            Ok(_) => self.unheard = None,
+            // Busy: this is made up for by what comes next.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(_) => _ = self.unheard.get_or_insert_with(Instant::now),
+        }
+    }
+
+    /// X11 programs draw an arrow of their own where the hand is.
+    fn arrow(&mut self) {
+        self.arrow_at = Instant::now() + ARROW_EVERY;
+        let shows = self.look != Look::Unseen || uinput::front() != Front::App;
+        let _ = self.acts.send(Act::Arrow(shows));
+    }
+
+    /// The finger of a remote's hand.
+    fn touch(&mut self, id: Id, at: Option<(f64, f64)>, display: &str) {
+        let n = usize::from(id).saturating_sub(1);
+        let place = at.map(|(x, y)| {
+            let p = self.pointer.as_ref();
+            p.and_then(|p| p.layout().place(display, x, y))
+        });
+        let Some(screen) = &mut self.touch else {
+            return;
+        };
+        let done = match place {
+            Some(Some(at)) => screen.touch(n, at),
+            // No display to touch.
+            Some(None) => Ok(()),
+            None => screen.lift(n),
+        };
+        if let Err(e) = done {
+            log(&format!("Wii Remote touch screen: {e}"));
+            self.touch = None;
+        }
     }
 }
 
@@ -183,6 +265,14 @@ impl Sink for Tv {
             self.pads.clear();
             return;
         }
+        // First: making the keyboard takes as long as the compositor needs to
+        // open both.
+        if self.touch.is_none() {
+            match TouchScreen::create(cursor::WII_TOUCH_NAME) {
+                Ok(t) => self.touch = Some(t),
+                Err(e) => log(&format!("Wii Remote touch screen: {e}")),
+            }
+        }
         if self.keys.is_none() {
             match VirtualKeyboard::create_full(cursor::WII_KEYS_NAME) {
                 Ok(k) => self.keys = Some(k),
@@ -191,12 +281,40 @@ impl Sink for Tv {
             self.works.1 = self.keys.is_some();
         }
         self.pointer();
+        // Is anybody there? (Nobody's hand.)
+        self.draw(&News::Gone(0));
     }
 
     fn act(&mut self, id: Id, out: Out, display: &str) {
         match out {
-            Out::Shell(cmd) => self.tell(cmd),
-            Out::Hand(look) => self.tell(ShellCommand::WiiHand(look.map(|l| (id, l)))),
+            Out::Shell(cmd) => {
+                self.tell(cmd);
+                if matches!(cmd, ShellCommand::WiiHand(_)) {
+                    self.arrow();
+                }
+            }
+            Out::Hand(Some(h)) => {
+                let news = News::Hand(Hand {
+                    id,
+                    display: display.into(),
+                    x: h.x,
+                    y: h.y,
+                    roll: h.roll,
+                    pressed: h.pressed,
+                    holds: h.holds,
+                    opens: h.opens,
+                });
+                self.draw(&news);
+                if self.hands.is_empty() {
+                    self.told = Instant::now();
+                }
+                self.hands.insert(id, news);
+            }
+            Out::Hand(None) => {
+                self.hands.remove(&id);
+                self.draw(&News::Gone(id));
+            }
+            Out::Finger(at) => self.touch(id, at, display),
             Out::Raise(cmd) => _ = self.acts.send(Act::Raise(cmd)),
             Out::Home => _ = self.acts.send(Act::Raise(ShellCommand::Home)),
             Out::Launch(app) => _ = self.acts.send(Act::Launch(app)),
@@ -267,12 +385,34 @@ impl Sink for Tv {
         self.works
     }
 
+    fn hands(&self) -> bool {
+        self.unheard.is_none_or(|t| t.elapsed() < HANDS_GONE)
+    }
+
+    fn again(&mut self) -> Option<Duration> {
+        if self.hands.is_empty() {
+            return None;
+        }
+        if self.told.elapsed() >= hands::AGAIN {
+            self.told = Instant::now();
+            for news in self.hands.values().cloned().collect::<Vec<_>>() {
+                self.draw(&news);
+            }
+        }
+        if Instant::now() >= self.arrow_at {
+            self.arrow();
+        }
+        Some(hands::AGAIN.saturating_sub(self.told.elapsed()))
+    }
+
     fn switch_off(&mut self, address: &str) {
         let _ = self.acts.send(Act::SwitchOff(address.into()));
     }
 
     fn dress(&mut self, look: Look) {
+        self.look = look;
         let _ = self.acts.send(Act::Dress(look));
+        self.arrow();
     }
 
     fn note(&mut self, title: &str, text: &str) {

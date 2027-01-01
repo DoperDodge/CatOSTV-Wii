@@ -16,6 +16,7 @@
 //! says which buttons were pressed or what a remote's address is.
 
 use super::log;
+use super::mice::Mice;
 use super::tv::{self, Sink, Tv};
 use catostv_core::evdev::{self, EVENT_SIZE};
 use catostv_core::ipc::ShellCommand;
@@ -65,8 +66,8 @@ const NO_ANSWER: Duration = Duration::from_millis(900);
 const PATIENCE: f64 = 2.0;
 /// A remote that did not switch off is told again after this long.
 const OFF_RETRY: f64 = 60.0;
-/// The pointer looks like a hand this much longer than the last remote is
-/// there: one that comes back soon changes nothing.
+/// The pointer stays as it is for the hands this much longer than the last
+/// remote is there: one that comes back soon changes nothing.
 const UNDRESS_AFTER: f64 = 10.0;
 /// Status without a page watching: at most this often (seconds).
 const STATUS_EVERY: f64 = 0.25;
@@ -332,8 +333,10 @@ struct Service<S: Sink> {
     capture_until: f64,
     /// What the system's pointer was told to look like, and when that
     /// changes.
-    dressed: Option<bool>,
+    dressed: Option<Look>,
     dress_at: Option<f64>,
+    /// Who moves it when no hand does.
+    mice: Mice,
     /// Something happened since the status was written.
     news: bool,
     status_at: f64,
@@ -427,6 +430,7 @@ impl<S: Sink> Service<S> {
             capture_until: 0.0,
             dressed: None,
             dress_at: None,
+            mice: Mice::new(),
             news: true,
             status_at: 0.0,
             written: None,
@@ -438,6 +442,10 @@ impl<S: Sink> Service<S> {
     }
 
     fn act(&mut self, outs: Outs) {
+        let moves = |o: &Out| matches!(o, Out::Hand(Some(_)) | Out::Move { .. } | Out::Finger(_));
+        if outs.iter().any(|(_, o)| moves(o)) {
+            self.mice.hand(self.now());
+        }
         for (id, out) in outs {
             match out {
                 Out::Rumble(ms) => self.rumble(id, ms),
@@ -501,6 +509,9 @@ impl<S: Sink> Service<S> {
                 Some(_) => {}
                 None => self.connect(f, now),
             }
+        }
+        if !self.remotes.is_empty() {
+            self.mice.find(&self.dev_dir, &self.sys_dir);
         }
     }
 
@@ -766,28 +777,53 @@ impl<S: Sink> Service<S> {
         self.remotes[i].off_at = now + OFF_RETRY;
     }
 
-    /// The hand is the system's pointer while a remote can move it, or as the
-    /// user wants it.
-    fn dress(&mut self, now: f64) {
+    /// What the system's pointer has to look like. A hand that moves it is
+    /// drawn by somebody else; whoever takes a mouse gets their arrow.
+    fn pointers_look(&self) -> Look {
         let p = &self.seat.config().pointer;
-        let hand = p.enabled
-            && match p.look {
-                HandLook::WithRemote => !self.remotes.is_empty(),
-                HandLook::Always => true,
-                HandLook::Never => false,
-            };
-        if self.dressed == Some(hand) {
+        let in_app = self.seat.current_screen().front != Front::Shell;
+        let arrow = match p.look {
+            HandLook::Always => Look::Hand,
+            HandLook::WithRemote | HandLook::Never => Look::Usual,
+        };
+        if !p.enabled {
+            Look::Usual
+        } else if self.remotes.is_empty() || p.look == HandLook::Never && in_app {
+            arrow
+        } else if !self.sink.hands() {
+            // The pointer itself is the hand then.
+            match p.look {
+                HandLook::Never => Look::Usual,
+                _ => Look::Hand,
+            }
+        } else if self.mice.have() {
+            arrow
+        } else {
+            Look::Unseen
+        }
+    }
+
+    fn dress(&mut self, now: f64) {
+        let look = self.pointers_look();
+        if self.dressed == Some(look) {
             self.dress_at = None;
             return;
         }
-        let left = self.dressed == Some(true) && self.remotes.is_empty();
+        // A remote that is gone may be back in a moment.
+        let left = self.seat.config().pointer.enabled
+            && self.remotes.is_empty()
+            && self.dressed.is_some_and(|d| d != Look::Usual)
+            && !self.mice.have();
         let wait = if left { UNDRESS_AFTER } else { 0.0 };
         let at = *self.dress_at.get_or_insert(now + wait);
         // Android draws its own pointer, and is left in peace meanwhile.
-        if now >= at && self.seat.current_screen().front != Front::Android {
-            self.sink.dress(if hand { Look::Hand } else { Look::Usual });
-            self.dressed = Some(hand);
+        if now >= at.min(now + wait) && self.seat.current_screen().front != Front::Android {
+            self.sink.dress(look);
+            self.dressed = Some(look);
             self.dress_at = None;
+            if self.remotes.is_empty() {
+                self.mice.forget();
+            }
         }
     }
 
@@ -1185,6 +1221,7 @@ impl<S: Sink> Service<S> {
             Control,
             Wake,
             Sink,
+            Mouse,
             Part(u64, Node),
         }
         let mut fds: Vec<(RawFd, From)> = Vec::new();
@@ -1197,6 +1234,9 @@ impl<S: Sink> Service<S> {
         if let Some(fd) = self.sink.fd() {
             fds.push((fd, From::Sink));
         }
+        if !self.remotes.is_empty() || self.dress_at.is_some() {
+            fds.extend(self.mice.fds().map(|fd| (fd, From::Mouse)));
+        }
         for r in &self.remotes {
             for p in &r.parts {
                 fds.push((p.file.as_raw_fd(), From::Part(r.serial, p.reader.node())));
@@ -1205,13 +1245,12 @@ impl<S: Sink> Service<S> {
         // After the remotes: one that has just said something is there, even
         // if the driver gave up on it.
         fds.push((self.wake.as_raw_fd(), From::Wake));
+        let again = self.sink.again().map(|t| t.as_secs_f64());
         let before = self.now();
         // Never less than a moment: whatever is overdue cannot spin.
-        let timeout = self.deadline(before).map(|t| (t - before).max(0.001));
-        let timeout = match (timeout, limit) {
-            (Some(t), Some(l)) => Some(t.min(l)),
-            (t, l) => t.or(l),
-        };
+        let due = [self.deadline(before).map(|t| t - before), again];
+        let due = due.into_iter().flatten().map(|t| t.max(0.001));
+        let timeout = due.chain(limit).min_by(f64::total_cmp);
         let raw: Vec<RawFd> = fds.iter().map(|f| f.0).collect();
         let timeout = timeout.and_then(|t| Duration::try_from_secs_f64(t.max(0.0)).ok());
         let ready = wait::readable(&raw, timeout)?;
@@ -1253,6 +1292,7 @@ impl<S: Sink> Service<S> {
                     self.sink.ready();
                     self.look(now);
                 }
+                From::Mouse => self.mice.read(now),
                 From::Part(serial, node) => self.read(serial, node),
             }
         }
@@ -1377,7 +1417,9 @@ mod tests {
         pads: Vec<(Id, bool)>,
         displays: Vec<String>,
         off: Vec<String>,
-        dress: Vec<bool>,
+        dress: Vec<Look>,
+        /// Nobody draws the hands.
+        no_hands: bool,
         notes: Vec<(String, String)>,
         /// Happens while the next output is handed on.
         meanwhile: Option<Box<dyn FnOnce()>>,
@@ -1414,7 +1456,13 @@ mod tests {
             self.0.borrow_mut().off.push(address.into());
         }
         fn dress(&mut self, look: Look) {
-            self.0.borrow_mut().dress.push(look == Look::Hand);
+            self.0.borrow_mut().dress.push(look);
+        }
+        fn hands(&self) -> bool {
+            !self.0.borrow().no_hands
+        }
+        fn again(&mut self) -> Option<Duration> {
+            None
         }
         fn note(&mut self, title: &str, text: &str) {
             let note = (title.into(), text.into());
@@ -1512,7 +1560,24 @@ mod tests {
                 self.dir.join(format!("sys/event{n}/device/device")),
             )
             .unwrap();
-            // Under its real name only once there is someone who writes.
+            self.device(n);
+        }
+
+        /// A mouse, `eventN`.
+        fn mouse(&mut self, n: u32) {
+            for (what, says) in [
+                ("name", "USB Mouse"),
+                ("capabilities/rel", "1943"),
+                ("capabilities/key", "ff0000 0 0 0 0"),
+            ] {
+                self.write(&format!("sys/event{n}/device/{what}"), says);
+            }
+            self.device(n);
+        }
+
+        /// What can be read from it. Under its real name only once there is
+        /// someone who writes.
+        fn device(&mut self, n: u32) {
             let (tmp, path) = (
                 self.dir.join(format!("dev/new{n}")),
                 self.dir.join(format!("dev/event{n}")),
@@ -1802,8 +1867,8 @@ mod tests {
         };
         rig.button(1, Button::A, true);
         rig.until("OK down", |r| r.did(&key(true)));
-        // No hand there: no camera.
-        assert!(!rig.open(0, Node::Ir) && !rig.open(0, Node::Accel));
+        // The hand is for apps as well.
+        rig.until("camera", |r| r.open(0, Node::Ir));
         // The app is left: before anything reaches the next one.
         *rig.screen.borrow_mut() = screen(Front::Android, None, false);
         rig.until("OK up", |r| r.did(&key(false)));
@@ -2241,23 +2306,49 @@ mod tests {
         assert_eq!(rig.log.borrow().off.len(), 2);
     }
 
+    /// A remote that points, and its hand.
+    fn with_a_hand(rig: &mut Rig) {
+        if rig.s.remotes.is_empty() {
+            rig.remote(1, "a");
+            rig.until("connected", |r| !r.s.remotes.is_empty());
+        }
+        rig.until("camera", |r| r.open(0, Node::Ir));
+        moves_the_hand(rig);
+    }
+
+    fn moves_the_hand(rig: &mut Rig) {
+        for i in 0..40 {
+            rig.dots(3, 400 + i, 384);
+            rig.run(0.008);
+        }
+        let moves = |(_, o): &(Id, Out)| matches!(o, Out::Hand(Some(_)) | Out::Move { .. });
+        rig.until("a hand", |r| r.log.borrow().outs.iter().any(moves));
+        rig.run(0.01);
+    }
+
     #[test]
-    fn the_systems_pointer_is_the_hand_while_a_remote_is_there() {
+    fn the_systems_pointer_is_out_of_sight_while_a_hand_moves_it() {
+        use Look::{Unseen, Usual};
         let mut rig = Rig::new("dress");
         let dress = |r: &Rig| r.log.borrow().dress.clone();
         rig.run(0.05);
-        assert_eq!(dress(&rig), [false], "whatever the last session left");
+        assert_eq!(dress(&rig), [Usual], "whatever the last session left");
+        // Whoever uses a mouse keeps the arrow until there is a hand.
         rig.remote(1, "a");
-        rig.until("the hand", |r| dress(r) == [false, true]);
+        rig.until("connected", |r| !r.s.remotes.is_empty());
+        rig.run(0.05);
+        assert_eq!(dress(&rig), [Usual]);
+        with_a_hand(&mut rig);
+        assert_eq!(dress(&rig), [Usual, Unseen]);
         // Gone for a moment: nothing changes.
-        rig.unplug(1);
+        (1..4).for_each(|n| rig.unplug(n));
         rig.until("gone", |r| r.s.remotes.is_empty());
         rig.run(0.05);
         rig.node(1, "", "b");
         rig.until("back", |r| !r.s.remotes.is_empty());
         rig.s.start -= Duration::from_secs(11);
         rig.run(0.05);
-        assert_eq!(dress(&rig), [false, true]);
+        assert_eq!(dress(&rig), [Usual, Unseen]);
         // Gone for good, but Android is in front.
         *rig.screen.borrow_mut() = screen(Front::Android, None, false);
         rig.run(0.6);
@@ -2266,7 +2357,7 @@ mod tests {
         rig.run(0.05);
         rig.s.start -= Duration::from_secs(11);
         rig.run(0.05);
-        assert_eq!(dress(&rig), [false, true]);
+        assert_eq!(dress(&rig), [Usual, Unseen]);
         let now = rig.s.now();
         assert!(
             rig.s.deadline(now).is_none_or(|t| t > now + 0.1),
@@ -2274,23 +2365,78 @@ mod tests {
         );
         *rig.screen.borrow_mut() = Screen::default();
         rig.control(Control::Reload);
-        rig.until("the arrow", |r| dress(r) == [false, true, false]);
+        rig.until("the arrow", |r| dress(r) == [Usual, Unseen, Usual]);
+    }
 
-        // As the user wants it, at once.
-        let set = |rig: &mut Rig, look, enabled| {
+    /// As the user wants it, at once; and where nobody draws the hands the
+    /// pointer is one.
+    #[test]
+    fn the_settings_say_what_the_pointer_looks_like() {
+        use HandLook::{Always, Never, WithRemote};
+        use Look::{Hand, Unseen, Usual};
+        for (look, enabled, drawn, alone, home, app) in [
+            (WithRemote, true, true, Usual, Unseen, Unseen),
+            (WithRemote, true, false, Usual, Hand, Hand),
+            (Always, true, true, Hand, Unseen, Unseen),
+            (Always, true, false, Hand, Hand, Hand),
+            (Always, false, true, Usual, Usual, Usual),
+            (Never, true, true, Usual, Unseen, Usual),
+            (Never, true, false, Usual, Usual, Usual),
+        ] {
+            let tag = format!("look-{look:?}-{enabled}-{drawn}");
+            let mut rig = Rig::new(&tag);
+            rig.log.borrow_mut().no_hands = !drawn;
             let mut c = Config::default();
-            c.pointer.look = look;
-            c.pointer.enabled = enabled;
+            (c.pointer.look, c.pointer.enabled) = (look, enabled);
             c.save_to(&rig.dir.join("wiimote.conf")).unwrap();
             rig.control(Control::Reload);
             rig.run(0.05);
-            dress(rig)[3..].to_vec()
-        };
-        assert_eq!(set(&mut rig, HandLook::Always, true), [true]);
-        assert_eq!(set(&mut rig, HandLook::Always, false).len(), 1);
-        rig.s.start -= Duration::from_secs(11);
-        assert_eq!(set(&mut rig, HandLook::Always, true), [true]);
-        assert_eq!(set(&mut rig, HandLook::Never, true), [true]);
+            let last = |r: &Rig| *r.log.borrow().dress.last().unwrap();
+            assert_eq!(last(&rig), alone, "{tag}");
+            if enabled {
+                with_a_hand(&mut rig);
+            } else {
+                rig.remote(1, "a");
+                rig.until("connected", |r| !r.s.remotes.is_empty());
+                rig.run(0.05);
+            }
+            assert_eq!(last(&rig), home, "{tag}");
+            *rig.screen.borrow_mut() = screen(Front::App, Some("firefox"), true);
+            rig.button(1, Button::Plus, true);
+            rig.until("looked", |r| last(r) == app);
+            rig.run(0.05);
+            assert_eq!(last(&rig), app, "{tag}");
+        }
+    }
+
+    #[test]
+    fn whoever_takes_a_mouse_gets_the_arrow() {
+        let mut rig = Rig::new("mouse");
+        let last = |r: &Rig| r.log.borrow().dress.last().copied();
+        rig.mouse(7);
+        with_a_hand(&mut rig);
+        assert_eq!(last(&rig), Some(Look::Unseen));
+        // One that is plugged in meanwhile counts as well.
+        rig.mouse(8);
+        rig.run(0.05);
+        for n in [7, 8] {
+            say(&rig.pipes[&n], &[(2, 0, 30), (2, 1, -4)]);
+            rig.until("the arrow", |r| last(r) == Some(Look::Usual));
+            // The hand comes back when the mouse is left alone.
+            moves_the_hand(&mut rig);
+            assert_eq!(last(&rig), Some(Look::Usual));
+            rig.s.start -= Duration::from_secs(3);
+            moves_the_hand(&mut rig);
+            assert_eq!(last(&rig), Some(Look::Unseen));
+        }
+        // The remote is gone: with a mouse in hand nobody waits for it.
+        (1..4).for_each(|n| rig.unplug(n));
+        rig.until("gone", |r| r.s.remotes.is_empty());
+        rig.run(0.05);
+        assert_eq!(last(&rig), Some(Look::Unseen));
+        say(&rig.pipes[&8], &[(2, 0, 30)]);
+        rig.until("the arrow", |r| last(r) == Some(Look::Usual));
+        assert_eq!(rig.s.mice.fds().count(), 0, "nobody listens any more");
     }
 
     #[test]
@@ -2332,7 +2478,7 @@ mod tests {
             rig.run(0.05);
             rig.s.start -= Duration::from_secs(11);
             rig.run(0.05);
-            assert_eq!(rig.log.borrow().dress.last(), Some(&false));
+            assert_eq!(rig.log.borrow().dress.last(), Some(&Look::Usual));
             assert!(!rig.did(&Out::Park), "CatosTV hides it");
             show(&mut rig, screen(Front::App, Some("cattube"), false));
             assert!(rig.did(&Out::Park), "{tag}");
@@ -2481,8 +2627,13 @@ mod tests {
             "{turns} turns in a second, waiting to try again"
         );
         // It is time to try again, but the app in front has no hand.
-        *rig.screen.borrow_mut() = screen(Front::App, Some("cattube"), false);
+        let mut c = Config::default();
+        (c.apps).insert("dolphin".into(), Builtin::HandsOff.id().into());
+        c.save_to(&rig.dir.join("wiimote.conf")).unwrap();
+        rig.control(Control::Reload);
+        *rig.screen.borrow_mut() = screen(Front::App, Some("dolphin"), false);
         rig.run(0.6);
+        assert!(!rig.s.seat.engine(1).unwrap().camera_wanted(rig.s.now()));
         rig.s.remotes[0].camera_retry = 0.0;
         let turns = rig.turns();
         assert!(turns < 10, "{turns} turns in a second, not wanted");

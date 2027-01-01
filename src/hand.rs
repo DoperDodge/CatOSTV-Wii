@@ -1,17 +1,16 @@
 //! The hand the Wii Remote points with (pictures and where they come from:
-//! assets/wii-hand).
+//! assets/wii-hand), as CatosTV's pages show it: the picture of the remote in
+//! Settings, and the hand that waves.
 //!
-//! In apps the compositor draws the pointer: the same hand, as the cursor
-//! theme "CatosTV-Wii". On CatosTV's own screens the shell draws it, so that
-//! it turns with the remote, presses, shows whose it is, opens when there is
-//! nothing to press, and fades when it goes. There is never a second cursor:
-//! while the hand is here the compositor's is off.
+//! The hands that point are drawn by catostv-overlay, over Home as over every
+//! app. Home only hears from catostv-inputd that there is one (`Hand`), and
+//! shows by the shape of the pointer, which nobody sees then, whether there is
+//! something to press under it.
 
-use crate::canvas::{Canvas, ease_out};
+use crate::canvas::Canvas;
 use crate::theme;
-use catostv_core::wiimote::{engine::HandState, seat::Id};
+use catostv_core::wiimote::seat::Id;
 use eframe::egui::{self, Color32, Mesh, Pos2, TextureHandle, TextureId, Vec2, pos2, vec2};
-use std::f32::consts::{PI, TAU};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Pose {
@@ -32,20 +31,11 @@ const PIXELS: u32 = 320;
 /// the screen, as on the Wii.
 pub const SIZE: f32 = 74.0;
 
-/// Seconds the hand takes to come, to go, to press and to turn after the
-/// remote.
-const COMES: f64 = 0.10;
-const GOES: f64 = 0.20;
-const PRESSES: f64 = 0.07;
-const TURNS: f32 = 0.045;
-/// It comes when the pointer has been moved there, and at the latest now.
-const WAITS: f64 = 0.06;
-/// Nothing to press for this long opens the hand.
-const OPENS: f64 = 0.35;
 /// The compositor may still report the hand's last way this long after it
 /// went.
 const LEAVES: f64 = 0.25;
-const RIPPLE: f64 = 0.32;
+/// It takes the system's pointer this long to get out of sight.
+const DRESSES: f64 = 0.5;
 
 fn picture(pose: Pose, player: Id) -> &'static [u8] {
     macro_rules! of {
@@ -213,31 +203,17 @@ fn turned<H: Copy>(
     c.painter.add(mesh);
 }
 
-/// The hand on CatosTV's screens. How it looks comes from catostv-inputd,
-/// where it is from the compositor like every pointer.
+/// Whether a remote's hand moves the pointer, as catostv-inputd says.
 #[derive(Debug, Default)]
 pub struct Hand {
-    /// As it was told last; `None` = gone.
-    told: Option<(Id, HandState)>,
-    /// When it came, until it is known where.
-    came: Option<f64>,
+    /// Since when.
+    here: Option<f64>,
     went: Option<f64>,
-    tip: Option<Pos2>,
-    player: Id,
-    turn: f32,
-    /// 0..=1.
-    shown: f32,
-    press: f32,
-    pressed_at: Option<(f64, Pos2)>,
-    /// Over nothing to press since.
-    nothing_since: Option<f64>,
-    last: f64,
 }
 
 impl Hand {
-    /// The remote's pointer is on the screen: it is this hand.
     pub fn is_here(&self) -> bool {
-        self.told.is_some()
+        self.here.is_some()
     }
 
     /// The pointer is moved by the remote, not by a mouse.
@@ -245,134 +221,19 @@ impl Hand {
         self.is_here() || self.went.is_some_and(|t| now - t < LEAVES)
     }
 
-    /// News of the hand. `now` here and below: seconds on one clock that
-    /// also runs while nothing is drawn (egui's stands still then).
-    pub fn tell(&mut self, look: Option<(Id, HandState)>, now: f64) {
-        if look.is_none() && self.is_here() {
+    /// The system's pointer may still be an arrow for this long (seconds).
+    pub fn undresses(&self, now: f64) -> Option<f64> {
+        let left = self.here? + DRESSES - now;
+        (left > 0.0).then_some(left)
+    }
+
+    /// It came or went. `now` here and above: seconds on one clock that also
+    /// runs while nothing is drawn (egui's stands still then).
+    pub fn tell(&mut self, here: bool, now: f64) {
+        if self.is_here() && !here {
             self.went = Some(now);
         }
-        if let Some((id, state)) = look {
-            if self.told.is_none() {
-                self.came = Some(now);
-                self.nothing_since = None;
-                if self.shown == 0.0 {
-                    self.turn = f32::from(state.roll).to_radians();
-                }
-            }
-            self.player = id;
-            let was = self.told.is_some_and(|(_, s)| s.pressed);
-            if state.pressed
-                && !was
-                && let Some(tip) = self.tip
-            {
-                self.pressed_at = Some((now, tip));
-            }
-        }
-        self.told = look;
-    }
-
-    /// The compositor moved the pointer.
-    pub fn moved(&mut self, to: Pos2) {
-        if self.is_here() {
-            self.tip = Some(to);
-            self.came = None;
-        }
-    }
-
-    /// One step in time. `pointer`: where the pointer is as far as known;
-    /// `target`: there is something to press under it. Returns whether
-    /// something still moves.
-    fn step(&mut self, pointer: Option<Pos2>, target: bool, now: f64) -> bool {
-        // The first frame after a while is not a long one.
-        let dt = (now - self.last).clamp(0.0, 0.05);
-        self.last = now;
-        if let Some(came) = self.came
-            && now - came >= WAITS
-        {
-            self.came = None;
-            self.tip = pointer.or(self.tip);
-        }
-        let here = self.told.is_some() && self.came.is_none() && self.tip.is_some();
-        let towards = |v: &mut f32, to: f32, secs: f64| {
-            let most = (dt / secs) as f32;
-            *v += (to - *v).clamp(-most, most);
-            (*v - to).abs() > 1e-3
-        };
-        let mut moving = towards(
-            &mut self.shown,
-            f32::from(u8::from(here)),
-            if here { COMES } else { GOES },
-        );
-        let state = self.told.map(|(_, s)| s);
-        let pressed = state.is_some_and(|s| s.pressed);
-        moving |= towards(&mut self.press, f32::from(u8::from(pressed)), PRESSES);
-        if let Some(s) = state {
-            let to = f32::from(s.roll).to_radians();
-            // The short way round.
-            let left = (to - self.turn + PI).rem_euclid(TAU) - PI;
-            let k = 1.0 - (-(dt as f32) / TURNS).exp();
-            self.turn = (self.turn + left * k + PI).rem_euclid(TAU) - PI;
-            moving |= left.abs() > 0.004;
-        }
-        if target || !here {
-            self.nothing_since = None;
-        } else {
-            self.nothing_since.get_or_insert(now);
-        }
-        if self.pressed_at.is_some_and(|(t, _)| now - t > RIPPLE) {
-            self.pressed_at = None;
-        }
-        moving || self.came.is_some() || self.pressed_at.is_some()
-    }
-
-    fn pose(&self, holds: bool, now: f64) -> Pose {
-        if holds {
-            Pose::Closed
-        } else if self.press == 0.0 && self.nothing_since.is_some_and(|t| now - t >= OPENS) {
-            Pose::Open
-        } else {
-            Pose::Point
-        }
-    }
-
-    /// Draw it over everything else. `target`: the pointer is over something
-    /// to press; `holds`: the remote holds on to something (the test page).
-    pub fn show<H: Copy>(
-        &mut self,
-        c: &Canvas<H>,
-        now: f64,
-        pointer: Option<Pos2>,
-        target: bool,
-        holds: bool,
-    ) {
-        if self.told.is_none() && self.shown == 0.0 {
-            return;
-        }
-        if self.step(pointer, target, now) {
-            c.ctx.request_repaint();
-        } else if let Some(t) = self.nothing_since
-            && now - t < OPENS
-        {
-            let left = std::time::Duration::from_secs_f64(OPENS - (now - t) + 0.005);
-            c.ctx.request_repaint_after(left);
-        }
-        if let Some((t, at)) = self.pressed_at {
-            let k = ease_out(((now - t) / RIPPLE) as f32);
-            let c = c.opacity(self.shown * (1.0 - k) * 0.7);
-            let (x, y) = c.to_design(at);
-            c.ring(x, y, 6.0 + 24.0 * k, 3.0, colour(self.player));
-        }
-        let Some(tip) = self.tip.filter(|_| self.shown > 0.0) else {
-            return;
-        };
-        let look = Look {
-            pose: self.pose(holds, now),
-            player: self.player,
-            turn: self.turn,
-            size: SIZE * (1.0 - 0.09 * self.press) * (0.9 + 0.1 * self.shown),
-            lift: 1.0 - self.press,
-        };
-        draw(&c.opacity(self.shown), tip, look);
+        self.here = here.then(|| self.here.unwrap_or(now));
     }
 }
 
@@ -416,133 +277,42 @@ mod tests {
         }
     }
 
-    /// The hand at the end of a second of frames.
-    fn run(h: &mut Hand, from: f64, pointer: Option<Pos2>, target: bool) -> f64 {
-        for i in 1..=60 {
-            h.step(pointer, target, from + f64::from(i) / 60.0);
-        }
-        from + 1.0
-    }
-
-    fn look(roll: i16, pressed: bool) -> Option<(Id, HandState)> {
-        Some((1, HandState { roll, pressed }))
-    }
-
+    /// The end of its way can come in later than the news that it went.
     #[test]
-    fn it_comes_where_the_pointer_is_moved_to_and_fades_where_it_was() {
-        let old = pos2(10.0, 10.0);
-        let new = pos2(500.0, 300.0);
+    fn the_pointer_is_the_hands_until_it_has_arrived() {
         let mut h = Hand::default();
+        assert!(!h.is_here() && !h.moves_pointer(0.0));
+        h.tell(true, 1.0);
+        assert!(h.is_here() && h.moves_pointer(9.0));
+        // There may be an arrow for a moment.
+        h.tell(true, 1.2);
+        assert!(h.undresses(1.4).is_some_and(|t| (t - 0.1).abs() < 1e-9));
+        assert_eq!(h.undresses(1.6), None);
+        h.tell(false, 9.0);
         assert!(!h.is_here());
-        h.tell(look(0, false), 1.0);
-        assert!(h.is_here());
-        // The pointer is still where it was used last: nothing to see there.
-        h.step(Some(old), true, 1.02);
-        assert_eq!((h.tip, h.shown), (None, 0.0));
-        h.moved(new);
-        h.step(Some(new), true, 1.04);
-        assert_eq!(h.tip, Some(new));
-        assert!(h.shown > 0.0);
-        let t = run(&mut h, 1.04, Some(new), true);
-        assert_eq!(h.shown, 1.0);
-
-        assert!(h.moves_pointer(t + 5.0));
-        h.tell(None, t);
-        assert!(!h.is_here());
-        // The end of its way can come in later than the news that it went.
-        assert!(h.moves_pointer(t + 0.2) && !h.moves_pointer(t + 0.3));
-        // A mouse is moved while the hand fades.
-        h.moved(old);
-        assert!(h.step(Some(old), true, t + 0.02));
-        assert!(h.shown > 0.0 && h.shown < 1.0);
-        assert_eq!(h.tip, Some(new));
-        run(&mut h, t, Some(old), true);
-        assert_eq!(h.shown, 0.0);
+        assert!(h.moves_pointer(9.2) && !h.moves_pointer(9.3));
+        // Nobody there, said once more.
+        h.tell(false, 12.0);
+        assert!(!h.moves_pointer(12.1));
     }
 
     #[test]
-    fn a_hand_that_does_not_move_comes_as_well() {
-        let at = pos2(40.0, 50.0);
-        let mut h = Hand::default();
-        h.tell(look(0, false), 1.0);
-        assert!(h.step(Some(at), true, 1.03), "it still waits");
-        assert_eq!(h.shown, 0.0);
-        h.step(Some(at), true, 1.07);
-        h.step(Some(at), true, 1.09);
-        assert_eq!(h.tip, Some(at));
-        assert!(h.shown > 0.0);
-    }
-
-    #[test]
-    fn it_turns_the_short_way_and_presses() {
-        let at = pos2(40.0, 50.0);
-        let mut h = Hand::default();
-        h.tell(look(170, false), 1.0);
-        assert!((h.turn - 170f32.to_radians()).abs() < 1e-5, "right away");
-        h.moved(at);
-        let t = run(&mut h, 1.0, Some(at), true);
-        h.tell(look(-170, false), t);
-        for i in 1..=60 {
-            h.step(Some(at), true, t + f64::from(i) / 60.0);
-            assert!(h.turn.abs() > 169f32.to_radians(), "{}", h.turn);
-        }
-        assert!((h.turn + 170f32.to_radians()).abs() < 0.01);
-
-        assert_eq!(h.press, 0.0);
-        h.tell(look(-170, true), t + 1.0);
-        assert!(h.pressed_at.is_some());
-        let t = run(&mut h, t + 1.0, Some(at), true);
-        assert_eq!(h.press, 1.0);
-        assert!(h.pressed_at.is_none(), "the ripple is over");
-        h.tell(look(-170, false), t);
-        run(&mut h, t, Some(at), true);
-        assert_eq!(h.press, 0.0);
-    }
-
-    #[test]
-    fn it_opens_where_there_is_nothing_to_press() {
-        let at = pos2(40.0, 50.0);
-        let mut h = Hand::default();
-        h.tell(look(0, false), 1.0);
-        h.moved(at);
-        let mut t = run(&mut h, 1.0, Some(at), true);
-        assert_eq!(h.pose(false, t), Pose::Point);
-        // Between two tiles is not nothing.
-        h.step(Some(at), false, t + 0.1);
-        h.step(Some(at), true, t + 0.2);
-        h.step(Some(at), false, t + 0.4);
-        assert_eq!(h.pose(false, t + 0.4), Pose::Point);
-        t = run(&mut h, t + 0.4, Some(at), false);
-        assert_eq!(h.pose(false, t), Pose::Open);
-        assert_eq!(h.pose(true, t), Pose::Closed);
-        h.step(Some(at), true, t + 0.02);
-        assert_eq!(h.pose(false, t + 0.02), Pose::Point, "right away");
-    }
-
-    #[test]
-    fn it_draws_itself_and_rests() {
+    fn a_hand_has_a_shadow() {
         let ctx = egui::Context::default();
-        let mut h = Hand::default();
-        h.tell(look(20, false), 0.0);
-        h.moved(pos2(100.0, 100.0));
-        let mut meshes = 0;
-        for i in 0..40 {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
-                ..Default::default()
-            };
-            let out = ctx.run_ui(input, |ui| {
-                let c: Canvas<()> = Canvas::new(ui, 0);
-                h.show(&c, f64::from(i) / 60.0, None, true, false);
-            });
-            meshes = out
-                .shapes
-                .iter()
-                .filter(|s| matches!(s.shape, egui::Shape::Mesh(_)))
-                .count();
-            out.drop_without_applying_deltas();
-        }
-        assert_eq!(meshes, 2, "the hand and its shadow");
-        assert!(!h.step(None, true, 0.7), "nothing moves any more");
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            let c: Canvas<()> = Canvas::new(ui, 0);
+            draw(&c, pos2(100.0, 100.0), Look::new(Pose::Point, 1, 74.0));
+        });
+        let meshes = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::Shape::Mesh(_)))
+            .count();
+        out.drop_without_applying_deltas();
+        assert_eq!(meshes, 2);
     }
 }

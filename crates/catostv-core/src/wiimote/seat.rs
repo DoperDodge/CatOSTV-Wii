@@ -1,13 +1,15 @@
 //! All connected Wii Remotes together.
 //!
-//! Every remote has its own [`Engine`] and its own buttons. They share one
-//! screen, one keyboard and one pointer, so this is where it is decided
-//! whose hand is shown, and where a key two of them hold is only let go of
-//! when both have.
+//! Every remote has its own [`Engine`], its own buttons and its own hand on
+//! the screen. They share one keyboard and the system's one pointer, so this
+//! is where it is decided which hand leads (the pointer follows it, and what
+//! is under it is highlighted), and where a key two of them hold is only let
+//! go of when both have.
 
 use super::action::PadButton;
 use super::config::Config;
 use super::engine::{Capture, Engine, MouseButton, Out, Request, Screen};
+use crate::ipc::ShellCommand;
 use crate::uinput::Front;
 use std::collections::HashMap;
 
@@ -36,11 +38,13 @@ pub struct Seat {
     screen: Screen,
     capture: Capture,
     remotes: Vec<Remote>,
-    /// Whose hand is on the screen ([`Self::choose`]).
+    /// Whose hand leads ([`Self::choose`]).
     owner: Option<Id>,
     /// Where a hand that is gone left the pointer. CatosTV hides it there; an
     /// app would show it.
     left: Option<(f64, f64)>,
+    /// A hand is on the screen, as CatosTV's own pages know it.
+    told: bool,
     /// How many buttons hold it, on all remotes.
     down: HashMap<Shared, u8>,
 }
@@ -57,6 +61,7 @@ impl Seat {
             remotes: Vec::new(),
             owner: None,
             left: None,
+            told: false,
             down: HashMap::new(),
         }
     }
@@ -89,9 +94,9 @@ impl Seat {
         engine.capture(self.capture, now);
         if self.owner.is_none() {
             self.owner = Some(id);
-            engine.take_the_hand(self.left.take(), now);
+            engine.take_the_lead(self.left.take(), now);
         } else {
-            engine.give_the_hand(now);
+            engine.give_the_lead();
         }
         self.remotes.push(Remote { id, engine });
         Some(id)
@@ -117,7 +122,7 @@ impl Seat {
                 outs.extend(self.hand_to(id, now));
             }
         }
-        outs
+        self.told(outs)
     }
 
     /// Input for one remote.
@@ -128,6 +133,17 @@ impl Seat {
         let outs = input(&mut r.engine);
         let mut outs = self.shared(id, outs);
         outs.extend(self.choose(now));
+        self.told(outs)
+    }
+
+    /// CatosTV's pages hear of the hand before it moves the pointer, and that
+    /// it is gone after that: their own arrow would show in between.
+    fn told(&mut self, mut outs: Outs) -> Outs {
+        let here = self.remotes.iter().any(|r| r.engine.hand().is_some());
+        if std::mem::replace(&mut self.told, here) != here {
+            let at = if here { 0 } else { outs.len() };
+            outs.insert(at, (0, Out::Shell(ShellCommand::WiiHand(here))));
+        }
         outs
     }
 
@@ -147,17 +163,21 @@ impl Seat {
             return Vec::new();
         }
         self.config = config.clone();
-        self.all(|e| e.configure(&config, now))
+        let outs = self.all(|e| e.configure(&config, now));
+        self.told(outs)
     }
 
     /// Back to the profiles the settings say ([`Engine::unpick`]).
     pub fn unpick(&mut self, now: f64) -> Outs {
-        self.all(|e| e.unpick(now))
+        let outs = self.all(|e| e.unpick(now));
+        self.told(outs)
     }
 
-    /// The shell started again and knows nothing of the hand.
+    /// Somebody who was told of the hands started again and knows nothing.
     pub fn show_again(&mut self) -> Outs {
-        self.all(|e| e.show_again())
+        self.told = false;
+        let outs = self.all(|e| e.show_again());
+        self.told(outs)
     }
 
     pub fn screen(&mut self, screen: Screen, now: f64) -> Outs {
@@ -174,7 +194,7 @@ impl Seat {
         if self.remotes.is_empty() && screen.front != Front::Shell && self.left.take().is_some() {
             outs.push((1, Out::Park));
         }
-        outs
+        self.told(outs)
     }
 
     /// A hand that is gone left the pointer on CatosTV's own screen: the next
@@ -201,7 +221,8 @@ impl Seat {
             return Vec::new();
         }
         self.capture = capture;
-        self.all(|e| e.capture(capture, now))
+        let outs = self.all(|e| e.capture(capture, now));
+        self.told(outs)
     }
 
     pub fn current_capture(&self) -> Capture {
@@ -211,7 +232,7 @@ impl Seat {
     pub fn tick(&mut self, now: f64) -> Outs {
         let mut outs = self.all(|e| e.tick(now));
         outs.extend(self.choose(now));
-        outs
+        self.told(outs)
     }
 
     pub fn next_deadline(&self) -> Option<f64> {
@@ -221,27 +242,32 @@ impl Seat {
             .min_by(f64::total_cmp)
     }
 
-    /// Whose hand is on the screen: that of the remote it was last asked for
-    /// with. One that lies there asks for nothing, whatever it sees. From
-    /// somebody who points with another remote it takes a press to get the
-    /// hand (not of the volume or the like), and one that sees the bar if
-    /// theirs does.
+    /// Which hand leads: that of the remote it was last asked for with. One
+    /// that lies there asks for nothing, whatever it sees. From somebody who
+    /// points with another remote it takes a press to get the lead (not of the
+    /// volume or the like), and one that sees the bar if theirs does.
     fn choose(&mut self, now: f64) -> Outs {
         let mut outs = Vec::new();
         for i in 0..self.remotes.len() {
             let r = &mut self.remotes[i];
             let (id, request, sees) = (r.id, r.engine.request(), r.engine.sees_bar());
-            let Some(request) = request.filter(|_| self.owner != Some(id)) else {
+            let Some(request) = request else {
                 continue;
             };
-            let owner = self.remotes.iter_mut().find(|r| Some(r.id) == self.owner);
-            match owner.filter(|o| o.engine.is_pointing(now)) {
-                Some(o) if request == Request::Use || !sees && o.engine.sees_bar() => {
-                    if request == Request::Arrows {
-                        let aside = o.engine.step_aside();
-                        outs.extend(aside.into_iter().map(|out| (o.id, out)));
-                    }
+            if request == Request::Arrows {
+                // Somebody chooses with the D-pad. The others' hands would
+                // take that back with the next tremor.
+                for r in self.remotes.iter_mut().filter(|r| r.id != id) {
+                    let aside = r.engine.step_aside();
+                    outs.extend(aside.into_iter().map(|out| (r.id, out)));
                 }
+            }
+            if self.owner == Some(id) {
+                continue;
+            }
+            let owner = self.remotes.iter().find(|r| Some(r.id) == self.owner);
+            match owner.filter(|o| o.engine.is_pointing(now)) {
+                Some(o) if request == Request::Use || !sees && o.engine.sees_bar() => {}
                 _ => outs.extend(self.hand_to(id, now)),
             }
         }
@@ -250,15 +276,14 @@ impl Seat {
 
     fn hand_to(&mut self, id: Id, now: f64) -> Outs {
         let old = self.owner.replace(id);
-        // The old hand goes before the new one comes.
         let mut outs = Vec::new();
         if let Some(r) = self.remotes.iter_mut().find(|r| Some(r.id) == old) {
-            let (id, o) = (r.id, r.engine.give_the_hand(now));
+            let (id, o) = (r.id, r.engine.give_the_lead());
             self.left = r.engine.leave_pointer();
             outs = self.shared(id, o);
         }
         if let Some(r) = self.remotes.iter_mut().find(|r| r.id == id) {
-            let o = r.engine.take_the_hand(self.left.take(), now);
+            let o = r.engine.take_the_lead(self.left.take(), now);
             outs.extend(self.shared(id, o));
         }
         outs
@@ -429,55 +454,167 @@ mod tests {
         assert_eq!(rig.button(1, Button::Two, false).len(), 1);
     }
 
+    /// Whose hands are on the screen.
+    fn hands(rig: &Rig) -> Vec<Id> {
+        let ids = rig.seat.ids().into_iter();
+        ids.filter(|id| rig.seat.engine(*id).unwrap().hand().is_some())
+            .collect()
+    }
+
+    /// Who moved the pointer.
+    fn movers(outs: &Outs) -> Vec<Id> {
+        let mut ids: Vec<Id> = outs
+            .iter()
+            .filter(|(_, o)| matches!(o, Out::Move { .. }))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.dedup();
+        ids
+    }
+
+    /// What was done but for the movements of hands.
+    fn did(outs: &Outs) -> Vec<Out> {
+        (outs.iter().map(|(_, o)| o.clone()))
+            .filter(|o| !matches!(o, Out::Move { .. } | Out::Hand(_)))
+            .collect()
+    }
+
+    const CLICK: [Out; 2] = [
+        Out::Mouse {
+            button: MouseButton::Left,
+            down: true,
+        },
+        Out::Mouse {
+            button: MouseButton::Left,
+            down: false,
+        },
+    ];
+
     #[test]
-    fn there_is_one_hand_and_the_last_button_decides_whose() {
+    fn every_remote_has_its_hand_and_the_last_button_decides_which_leads() {
         let mut rig = Rig::new(Screen::default());
         rig.seat.connect(1.0);
         rig.seat.connect(1.0);
         let (mut a, mut b) = (Sim::default(), Sim::default());
         a.aim_at(&rig.room, 0.3, 0.5);
         b.aim_at(&rig.room, 0.7, 0.5);
-        let movers = |outs: &Outs| {
-            let mut ids: Vec<Id> = outs
-                .iter()
-                .filter(|(_, o)| matches!(o, Out::Move { .. }))
-                .map(|(id, _)| *id)
-                .collect();
-            ids.dedup();
-            ids
-        };
         let outs = rig.run(&[(1, &a), (2, &b)], 0.5);
-        assert_eq!(movers(&outs), [1]);
-        // Its A would press what the first one has selected: it only brings
-        // the hand. Then it presses.
-        let shell = |outs: &Outs| {
-            outs.iter()
-                .filter(|(_, o)| matches!(o, Out::Shell(_) | Out::Mouse { .. }))
-                .count()
-        };
+        assert_eq!(hands(&rig), [1, 2]);
+        assert_eq!(movers(&outs), [1], "there is one pointer");
+        // The second one's A presses what its own hand points at.
         let mut outs = rig.button(2, Button::A, true);
-        assert!(outs.contains(&(2, Out::Rumble(40))));
         assert_eq!(movers(&outs), [2], "at once, without moving");
         outs.extend(rig.button(2, Button::A, false));
-        outs.extend(rig.run(&[(1, &a), (2, &b)], 0.5));
-        assert_eq!(movers(&outs), [2], "a press takes the hand over");
-        assert_eq!(shell(&outs), 0, "{outs:?}");
-        let mut outs = rig.button(2, Button::A, true);
-        outs.extend(rig.button(2, Button::A, false));
-        assert_eq!(shell(&outs), 2, "a click: {outs:?}");
+        assert_eq!(did(&outs), CLICK);
+        let at = pointer(&outs, None).unwrap();
+        assert!((at.0 - 0.7).hypot(at.1 - 0.5) < 0.03, "{at:?}");
         assert_eq!(rig.seat.owner(), Some(2));
-        assert!(rig.seat.engine(1).unwrap().hand().is_none());
-        assert!(rig.seat.engine(1).unwrap().camera_wanted(rig.now));
+        assert_eq!(hands(&rig), [1, 2]);
+        a.aim_at(&rig.room, 0.35, 0.5);
+        let outs = rig.run(&[(1, &a), (2, &b)], 0.5);
+        assert!(!movers(&outs).contains(&1), "{outs:?}");
         // The second is put down facing the sofa: the first one goes on.
         b.yaw = 3.0;
         rig.run(&[(1, &a), (2, &b)], 1.5);
         a.aim_at(&rig.room, 0.4, 0.5);
         rig.run(&[(1, &a), (2, &b)], 0.5);
         assert_eq!(rig.seat.owner(), Some(1));
-        assert!(rig.seat.engine(1).unwrap().hand().is_some());
+        assert_eq!(hands(&rig), [1]);
         // And when that one is switched off, nobody has it.
         rig.seat.disconnect(1, rig.now);
         assert_eq!(rig.seat.owner(), Some(2));
+    }
+
+    /// CatosTV's own pages are told of the first hand before the pointer comes,
+    /// and of the last one after it has stopped.
+    #[test]
+    fn catostv_hears_whether_there_is_a_hand() {
+        let mut rig = Rig::new(Screen::default());
+        rig.seat.connect(1.0);
+        rig.seat.connect(1.0);
+        let (mut a, mut b) = (Sim::default(), Sim::default());
+        let told = |outs: &Outs| {
+            let outs = outs.iter().enumerate();
+            outs.filter_map(|(i, (_, o))| match o {
+                Out::Shell(ShellCommand::WiiHand(here)) => Some((i, *here)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        (a.yaw, b.yaw) = (1.2, 1.2);
+        assert_eq!(told(&rig.run(&[(1, &a), (2, &b)], 0.5)), []);
+        a.aim_at(&rig.room, 0.3, 0.5);
+        assert_eq!(told(&rig.run(&[(1, &a), (2, &b)], 0.5)), [(0, true)]);
+        b.aim_at(&rig.room, 0.7, 0.5);
+        assert_eq!(told(&rig.run(&[(1, &a), (2, &b)], 0.5)), []);
+        a.yaw = 1.2;
+        assert_eq!(told(&rig.run(&[(1, &a), (2, &b)], 1.5)), []);
+        // It started again and has to be told.
+        assert_eq!(told(&rig.seat.show_again()), [(0, true)]);
+        let now = rig.now;
+        let outs = rig.seat.disconnect(2, now);
+        assert_eq!(told(&outs), [(outs.len() - 1, false)]);
+        assert_eq!(told(&rig.seat.show_again()), []);
+    }
+
+    /// Two people tap in an app, and neither disturbs the other.
+    #[test]
+    fn every_hand_has_its_own_finger() {
+        for screen in [in_app("vlc", false), in_app("firefox", true), android()] {
+            let (mut rig, sims) = two(screen);
+            let both = [(1, &sims[0]), (2, &sims[1])];
+            rig.run(&both, 0.5);
+            assert_eq!(hands(&rig), [1, 2]);
+            let mut outs = rig.button(1, Button::A, true);
+            outs.extend(rig.button(2, Button::A, true));
+            outs.extend(rig.run(&both, 0.3));
+            outs.extend(rig.button(1, Button::A, false));
+            outs.extend(rig.button(2, Button::A, false));
+            let mut fingers = outs.iter().filter_map(|(id, o)| match o {
+                Out::Finger(at) => Some((*id, *at)),
+                _ => None,
+            });
+            for (id, x) in [(1, 0.3), (2, 0.7)] {
+                let (who, at) = fingers.next().unwrap();
+                let at = at.expect("down");
+                assert!(who == id && (at.0 - x).hypot(at.1 - 0.5) < 0.03, "{at:?}");
+            }
+            assert_eq!(fingers.collect::<Vec<_>>(), [(1, None), (2, None)]);
+            assert!(!outs.iter().any(|(_, o)| matches!(o, Out::Mouse { .. })));
+            if rig.seat.current_screen().front == Front::Android {
+                assert_eq!(moves(&outs), 0);
+                continue;
+            }
+            // There is one right mouse button: the pointer comes along.
+            for (id, x) in [(1, 0.3), (2, 0.7)] {
+                let mut outs = rig.button(id, Button::One, true);
+                outs.extend(rig.button(id, Button::One, false));
+                let first = outs.iter().find(|(_, o)| !matches!(o, Out::Hand(_)));
+                let at = pointer(&outs, None).unwrap();
+                assert!((at.0 - x).abs() < 0.03, "{at:?}");
+                assert!(matches!(first, Some((_, Out::Move { .. }))), "{outs:?}");
+            }
+        }
+    }
+
+    /// Everybody drags what their own hand holds, whoever leads.
+    #[test]
+    fn two_hands_hold_two_things() {
+        let (mut rig, mut sims) = two(in_app("firefox", true));
+        rig.run(&[(1, &sims[0]), (2, &sims[1])], 0.5);
+        rig.button(1, Button::A, true);
+        rig.button(2, Button::A, true);
+        let mut outs = points_to(&mut rig, &mut sims, 0, 0.3, 0.2);
+        outs.extend(points_to(&mut rig, &mut sims, 1, 0.7, 0.8));
+        for (id, y) in [(1, 0.2), (2, 0.8)] {
+            let last = outs.iter().rev().find_map(|(who, o)| match o {
+                Out::Finger(Some(at)) if *who == id => Some(*at),
+                _ => None,
+            });
+            assert!(last.is_some_and(|at| (at.1 - y).abs() < 0.06), "{last:?}");
+        }
+        rig.button(1, Button::A, false);
+        rig.button(2, Button::A, false);
     }
 
     #[test]
@@ -489,28 +626,32 @@ mod tests {
         a.aim_at(&rig.room, 0.3, 0.5);
         b.aim_at(&rig.room, 0.7, 0.5);
         rig.run(&[(1, &a), (2, &b)], 0.5);
-        // The first one's hand rests, and the second takes over.
+        // Both hands rest, and the second one leads.
         rig.run(&[(1, &a), (2, &b)], 8.0);
-        assert!(rig.seat.engine(1).unwrap().hand().is_none());
+        assert_eq!(hands(&rig), []);
         rig.button(2, Button::One, true);
         rig.button(2, Button::One, false);
         assert_eq!(rig.seat.owner(), Some(2));
-        // Then the first one is taken up again. A button brings its hand
+        // Then the first one is taken up again. A button brings the lead
         // along.
         a.aim_at(&rig.room, 0.4, 0.4);
         rig.run(&[(1, &a), (2, &b)], 0.5);
-        assert!(rig.seat.engine(1).unwrap().hand().is_none());
+        assert!(hands(&rig).contains(&1));
         rig.button(1, Button::One, true);
-        assert_eq!(rig.seat.owner(), Some(1));
-        assert!(rig.seat.engine(1).unwrap().hand().is_some());
-        assert!(rig.seat.engine(2).unwrap().hand().is_none());
-        // Its A does so even if it was not moved since.
         rig.button(1, Button::One, false);
+        assert_eq!(rig.seat.owner(), Some(1));
+        // Its A presses where its hand went to rest, not what the other one
+        // has selected.
         rig.run(&[(1, &a), (2, &b)], 8.0);
         rig.button(2, Button::One, true);
         rig.button(2, Button::One, false);
-        rig.button(1, Button::A, true);
-        assert!(rig.seat.engine(1).unwrap().hand().is_some());
+        assert!(!hands(&rig).contains(&1));
+        let mut outs = rig.button(1, Button::A, true);
+        outs.extend(rig.button(1, Button::A, false));
+        assert!(hands(&rig).contains(&1));
+        assert_eq!(did(&outs), CLICK);
+        let at = pointer(&outs, None).unwrap();
+        assert!((at.0 - 0.4).hypot(at.1 - 0.4) < 0.03, "{at:?}");
     }
 
     /// Two remotes, side by side.
@@ -621,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn whoever_points_keeps_the_hand_until_another_button_is_pressed() {
+    fn whoever_points_keeps_the_lead_until_another_button_is_pressed() {
         let (mut rig, mut sims) = two(Screen::default());
         points_to(&mut rig, &mut sims, 0, 0.4, 0.4);
         for i in 0..20 {
@@ -635,11 +776,12 @@ mod tests {
         rig.button(2, Button::One, false);
         assert_eq!(rig.seat.owner(), Some(2));
         assert!(rig.seat.engine(2).unwrap().hand().is_some());
-        // The second one is put down, and the first is on somebody's knee.
-        for _ in 0..10 {
-            trembles(&mut rig, &mut sims, &[0], 5.0);
-            assert_eq!(rig.seat.owner(), Some(2));
-        }
+        // The second one is put down: what the other hand points at is
+        // highlighted again.
+        trembles(&mut rig, &mut sims, &[0], 2.0);
+        assert_eq!(rig.seat.owner(), Some(2));
+        trembles(&mut rig, &mut sims, &[0], 2.0);
+        assert_eq!(rig.seat.owner(), Some(1));
     }
 
     /// The volume on the one that lies on the table, while somebody points with
@@ -697,7 +839,8 @@ mod tests {
                 rig.room.covered = None;
                 let outs = rig.run(&[(1, &sims[0]), (2, &sims[1])], 10.0);
                 assert_eq!(moves(&outs), 0, "by itself");
-                rig.button(2, Button::A, true);
+                let outs = rig.button(2, Button::A, true);
+                assert!(did(&outs).contains(&Out::Rumble(40)), "{outs:?}");
                 rig.run(&[(1, &sims[0]), (2, &sims[1])], 0.3);
                 assert_eq!(rig.seat.owner(), Some(2));
                 let hand = rig.seat.engine(2).unwrap().hand().expect("a hand");
@@ -759,7 +902,7 @@ mod tests {
         rig.seat
             .with(1, now, |e| e.extension(Extension::Nunchuk, now));
         sims[0].yaw = 1.2;
-        rig.run(&[(1, &sims[0]), (2, &sims[1])], 2.0);
+        rig.run(&[(1, &sims[0]), (2, &sims[1])], 5.0);
         for (i, x) in [30, -30].into_iter().enumerate() {
             let now = rig.now;
             for (code, v) in [(0x10, x), (0x11, 0)] {
@@ -858,15 +1001,12 @@ mod tests {
     fn a_second_button_does_not_interrupt_the_first() {
         let (mut rig, mut sims) = two(in_app("firefox", true));
         points_to(&mut rig, &mut sims, 0, 0.4, 0.4);
-        let click = |down| {
-            let button = MouseButton::Left;
-            (1, Out::Mouse { button, down })
-        };
-        assert_eq!(rig.button(1, Button::A, true), [click(true)]);
+        let down = did(&rig.button(1, Button::A, true));
+        assert!(matches!(down[..], [Out::Finger(Some(_))]), "{down:?}");
         rig.button(1, Button::Plus, true);
         let outs = rig.button(1, Button::Plus, false);
-        assert!(!outs.contains(&click(false)), "{outs:?}");
-        assert_eq!(rig.button(1, Button::A, false), [click(false)]);
+        assert!(!did(&outs).contains(&Out::Finger(None)), "{outs:?}");
+        assert_eq!(did(&rig.button(1, Button::A, false)), [Out::Finger(None)]);
     }
 
     #[test]
@@ -915,23 +1055,28 @@ mod tests {
         points_to(&mut rig, &mut sims, 0, 0.6, 0.6);
         assert!(rig.seat.engine(1).unwrap().hand().is_some());
 
-        // In an app they are arrow keys next to a pointer in use, and move
-        // the pointer when nobody uses it.
+        // On a website its arrows move its own hand, as they would without
+        // anybody else there.
         let now = rig.now;
         rig.seat.screen(in_app("firefox", true), now);
         points_to(&mut rig, &mut sims, 0, 0.4, 0.4);
+        rig.button(2, Button::Down, true);
+        trembles(&mut rig, &mut sims, &[0], 0.3);
+        rig.button(2, Button::Down, false);
+        assert_eq!(hands(&rig), [1, 2]);
+        assert_eq!(rig.seat.owner(), Some(1), "who points at the bar");
+        let hand = rig.seat.engine(2).unwrap().hand().unwrap();
+        assert!(hand.x == 0.5 && hand.y > 0.5, "{hand:?}");
+        // Elsewhere they are arrow keys, and nobody's hand is in the way.
+        let now = rig.now;
+        rig.seat.screen(in_app("vlc", false), now);
+        points_to(&mut rig, &mut sims, 0, 0.6, 0.4);
+        assert_eq!(hands(&rig), [1]);
         let mut outs = rig.button(2, Button::Down, true);
         outs.extend(rig.button(2, Button::Down, false));
-        assert!(matches!(outs[..], [(2, Out::Key { .. }), _]), "{outs:?}");
-        assert_eq!(rig.seat.owner(), Some(1));
-        rig.run(&[(1, &sims[0]), (2, &sims[1])], 5.0);
-        for _ in 0..2 {
-            rig.button(2, Button::Down, true);
-            rig.run(&[(1, &sims[0]), (2, &sims[1])], 0.3);
-            rig.button(2, Button::Down, false);
-        }
-        assert_eq!(rig.seat.owner(), Some(2));
-        assert!(rig.seat.engine(2).unwrap().hand().is_some());
+        let keys = did(&outs).into_iter();
+        assert_eq!(keys.filter(|o| matches!(o, Out::Key { .. })).count(), 2);
+        assert_eq!(hands(&rig), []);
     }
 
     /// Whatever goes on in front of them; then somebody takes one of them.
@@ -1024,11 +1169,18 @@ mod tests {
         rig.room.others = vec![[2.6, 0.0, 0.0]];
         rig.run(&[(1, &a), (2, &b)], 0.5);
         assert_eq!(rig.seat.engine(2).unwrap().tracker().signal().0, 1);
+        // It may be one end of the bar, so that it has a hand. But it doesn't
+        // get the lead from one that sees both.
+        rig.button(2, Button::A, true);
+        rig.button(2, Button::A, false);
+        rig.run(&[(1, &a), (2, &b)], 0.2);
+        assert_eq!(rig.seat.owner(), Some(1));
+        // Whoever uses its D-pad chooses with that, and A is OK.
+        rig.button(2, Button::Down, true);
+        rig.button(2, Button::Down, false);
         let mut outs = rig.button(2, Button::A, true);
         outs.extend(rig.button(2, Button::A, false));
         assert_eq!(outs, [(2, Out::Shell(ShellCommand::NavOk))]);
-        rig.run(&[(1, &a), (2, &b)], 0.2);
-        assert_eq!(rig.seat.owner(), Some(1), "its hand stays");
     }
 
     #[test]
@@ -1372,6 +1524,9 @@ mod tests {
                 match o {
                     Out::Key { code, down: d } => down.insert(format!("key {code}"), *d),
                     Out::Mouse { button, down: d } => down.insert(format!("{button:?}"), *d),
+                    Out::Finger(at) => down.insert(format!("finger {id}"), at.is_some()),
+                    Out::Drag { .. } => down.insert(format!("page {id}"), true),
+                    Out::DragEnd => down.insert(format!("page {id}"), false),
                     Out::Pad { button, down: d } => down.insert(format!("{id} {button:?}"), *d),
                     Out::PadAxis { axis, value } => {
                         down.insert(format!("{id} {axis:?}"), *value != 0.0)

@@ -128,22 +128,49 @@ differently, and then it helps to know which.
 
 ## Group 2: windows
 
-- [ ] **2.1 Back to the window that was in front.** With Minecraft started from Modrinth,
-      Quick settings led back to Modrinth, with no way to Minecraft. Likely cause, to be
-      proved first: CatosTV remembers *which app* was in front, not which window, and
-      `toplevel::activate` takes the newest window with that app's name. Instead one
-      connection stays open, follows all windows and knows the order in which they were
-      used. Coming back means: that window.
-- [ ] **2.2 Recents shows windows**, one card each, with switching and closing. Two windows
-      of one app are two cards.
-- [ ] **2.3 Running programs**, a page like a task manager: every window and every program
+### What was wrong, and why
+
+| On the TV | Cause in the code |
+| --- | --- |
+| Quick settings over Minecraft lead back to Modrinth, and nothing leads to Minecraft | CatosTV remembered *which app* was in front, not which window. Minecraft is no app on Home, so it did not exist for it |
+| Recents does not show everything that is open | It listed the apps of Home that run, not windows |
+| Steam's small window is stretched over the whole TV | The rule for every window in `rc.xml` says *Maximize*. labwc's rules know that an X11 window calls itself *normal*, not that it is made for one size. The real Steam, run here up to its sign-in, has such a window of 700×440 |
+| (found on the way) A program that does not say what its window is stays small, and comes up on Home's desktop | That rule was only for windows that call themselves *normal* |
+
+### The design
+
+1. **Windows, not apps.** One connection stays open and follows every window
+   (`windows.rs`). `desk.rs` knows in which order they were used, which app on Home each
+   one counts as or was opened from, and which comes next when one goes. Coming back
+   means: that window.
+2. **Recents has a card for each window.** A game out of a launcher says where it came
+   from. Closing an app that has started others asks first.
+3. **Running programs** (`programs.rs`, `usage.rs`): what belongs together is told by its
+   control group and by what CatosTV has started. *Close* asks the program to end, *Stop
+   at once* does not.
+4. **Small windows keep their size**, in the middle of the TV.
+   * The rules send every window to the apps' desktop, and maximize those of the type
+     *normal*.
+   * What labwc's rules cannot see CatosTV puts right (`desk::fit`), before it shows the
+     window: it asks the X server what each window says about itself (`x11.rs`). One size
+     only: that size. No type at all: the whole TV.
+   * Above a small window is a title with an X, large enough for the hand
+     (`themes/CatosTV`), except where the program draws its own. Without a hand it is
+     closed in Recents, or with *Close* in Quick settings.
+   * Behind it is a large window of its own app, or a plain dark one
+     (`backdrop.rs`): never the browser that happens to be open, which would otherwise
+     show around it and get what is pressed beside it.
+   * A message in the corner takes nobody away from Home.
+
+### Steps
+
+- [x] **2.1 Back to the window that was in front.**
+- [x] **2.2 Recents shows windows**, one card each, with switching and closing.
+- [x] **2.3 Running programs**, a page like a task manager: every window and every program
       of the TV account, also those that are not on Home, with memory and processor use.
-      Close asks the program first and ends it after a few seconds.
-- [ ] **2.4 Small windows keep their size.** The catch-all rule in `rc.xml` maximizes every
-      window of the type *normal*. For Wayland programs labwc guesses that type. Dialogs and
-      windows of a fixed size stay as they are, in the middle of their app, with a way to
-      close them by remote. Tests with labwc: a dialog, a fixed-size window, a small X11
-      window, an ordinary app.
+- [x] **2.4 Small windows keep their size.** Tests with labwc: dialogs, windows of a fixed
+      size, splash screens, programs that say nothing about their window, ordinary apps,
+      Wayland and X11; and the real Steam up to its sign-in.
 
 **Needs the TV:** Minecraft from Modrinth; Steam's small window.
 

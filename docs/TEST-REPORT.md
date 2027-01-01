@@ -328,12 +328,19 @@ too.
 13. **Two remotes or more at once**, on Home, on a website, on the keyboard. Then move a
     mouse: its arrow should come, and go again with the next movement of a remote.
 14. **A game** with the profile *Game controller*.
-15. **Let it rest** on the table, once pointing at the bar. The hand should leave after
+15. **Minecraft from Modrinth.** In the game open Quick settings and go back: the game
+    should be there, not Modrinth. Go Home, then to Recents: both should have a card.
+    Close the game there: Modrinth should stay.
+16. **Steam's small window** (signing in, or an update) should keep its own size in the
+    middle, on a plain dark background. Try its X by hand.
+17. **Running programs**: Recents → *All programs*, with Steam, a browser and an Android
+    app open. Is everything there under its own name? Close one, stop another.
+18. **Let it rest** on the table, once pointing at the bar. The hand should leave after
     about ten seconds, and the remote switch itself off after 15 minutes. Press a button.
-16. **Sleep** and wake the TV, then restart it. One button press should be enough
+19. **Sleep** and wake the TV, then restart it. One button press should be enough
     each time.
-17. **The others**: keyboard, controller, phone remote, the TV's own remote.
-18. **Another resolution**: Settings → Display, with 4K if the screen has it.
+20. **The others**: keyboard, controller, phone remote, the TV's own remote.
+21. **Another resolution**: Settings → Display, with 4K if the screen has it.
 
 Then write down:
 

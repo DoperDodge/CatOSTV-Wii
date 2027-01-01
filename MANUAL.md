@@ -5,6 +5,7 @@ doesn't match your TV, please open an issue.
 
 - [Installing](#installing)
 - [Keys and buttons](#keys-and-buttons)
+- [Open windows and running programs](#open-windows-and-running-programs)
 - [The on-screen keyboard](#the-on-screen-keyboard)
 - [CatTube (YouTube)](#cattube-youtube)
 - [Catfyn (Jellyfin and Plex)](#catfyn-jellyfin-and-plex)
@@ -70,6 +71,38 @@ CatosTV; the other controller buttons go to the app.
 Each controller can switch to the **Nintendo layout** (A and B swapped) or
 use other buttons in **Settings → Navigation & controllers**. Turn off
 *Use controllers in CatosTV* if you only want them in games.
+
+---
+
+## Open windows and running programs
+
+**Home** leaves an app open. **Recents** shows everything that is open, with a
+card for each window: a game that a launcher started has its own, and so has the
+second window of a browser.
+
+| In Recents | Does |
+|---|---|
+| Left, right | The next card |
+| OK | Goes to that window |
+| Up, then OK | Closes it (the X) |
+| Down, then OK | Closes everything |
+| Hold OK, or the Menu key | What else there is, such as its place on Home |
+
+An app ends with its last window. Closing a launcher also ends the games it has
+started, so you are asked first. If a program stays open because it wants to ask
+you something, CatosTV says so after a few seconds.
+
+**All programs**, next to *Close all* (also **Settings → Apps → Running
+programs**), lists everything that runs, with the processor time and the memory it
+takes: programs without a window, programs that aren't on Home, and Android. From
+there you can go to a program, close it, or **stop it at once** when it hangs. It
+can't save anything then. Hidden apps are one line without names; OK on it asks for
+the PIN.
+
+Programs fill the TV. A question, or a window that is made for one size (Steam's
+sign-in, for example), keeps its own, in the middle. Close it with the **X** above
+it if you have a Wii Remote or a mouse, and otherwise in Recents or with **Close**
+in Quick settings.
 
 ---
 
@@ -378,7 +411,7 @@ first: otherwise anyone on your network can log in as administrator.
 | No picture after installing on an NVIDIA card | Reinstall with *Install with the open-source NVIDIA driver*. |
 | The edges of the picture are cut off | Settings → Display → *Picture fit*. |
 | No sound over HDMI | Settings → Sound → choose the HDMI output, or turn on *Use TV speakers (HDMI)*. |
-| An app froze | Press Home, then close it in Recents. |
+| An app froze | Press Home, then close it in Recents. If it stays, choose *All programs* there, the app, and *Stop at once*. |
 | CatosTV itself is stuck | Settings → Debug → *Restart the interface*, or Quick settings → Power → Restart. |
 | Android won't start or keeps crashing | Settings → Android → *Reset Android* (see [the Android guide](ANDROID.md)). |
 | The Wii Remote isn't found | Choose *Connect a Wii Remote* first, then press SYNC once. New batteries help; so does switching off a Wii or another computer nearby. |

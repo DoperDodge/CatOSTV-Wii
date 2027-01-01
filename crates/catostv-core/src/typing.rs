@@ -18,10 +18,11 @@
 
 use crate::error::{Error, Result};
 use crate::fdpass::memory;
-use crate::uinput::ascii_key;
+use crate::uinput::{Front, ascii_key};
 use crate::wayland::{Arg, Conn, REGISTRY, connect, now, rd_u32};
 use std::ffi::CStr;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::fs::File;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
@@ -29,6 +30,7 @@ use std::time::Duration;
 pub const KEY_BACKSPACE: u16 = 14;
 pub const KEY_TAB: u16 = 15;
 pub const KEY_ENTER: u16 = 28;
+const KEY_KPENTER: u16 = 96;
 const KEY_LEFTSHIFT: u16 = 42;
 /// Shift in `modifiers`: the first of the eight every key map has.
 const SHIFT: u32 = 1;
@@ -63,6 +65,13 @@ pub enum Event {
     NoBox,
     /// A key of another keyboard, while they are held.
     Key { code: u16, down: bool },
+    /// Somebody writes from somewhere else, like the phone (`wtype`): that
+    /// comes from a keyboard, too, but one whose keys are only characters,
+    /// with numbers that mean nothing.
+    Written { code: u16, down: bool },
+    /// Which of Shift, Ctrl and the like are down there
+    /// ([`Typing::modifiers`]).
+    Modifiers([u32; 4]),
 }
 
 pub struct Typing {
@@ -79,6 +88,8 @@ pub struct Typing {
     hint: u32,
     said: bool,
     grab: Option<u32>,
+    /// What comes from there is writing ([`Event::Written`]).
+    written: bool,
 }
 
 impl Typing {
@@ -119,6 +130,7 @@ impl Typing {
             hint: 0,
             said: false,
             grab: None,
+            written: false,
         })
     }
 
@@ -152,20 +164,19 @@ impl Typing {
                 // something to say.
                 match op {
                     0 => {
-                        if let Some(map) = self.conn.take_fd() {
-                            self.pass_map(word(0), map, word(1))?;
+                        if let Some(map) = self.conn.take_fd().map(File::from) {
+                            self.written = !has_keys(&map);
+                            self.pass_map(word(0), &map, word(1))?;
                         }
                     }
-                    1 => events.push(Event::Key {
-                        code: word(2) as u16,
-                        down: word(3) != 0,
-                    }),
-                    2 => {
-                        if let Some(k) = self.others {
-                            let state: Vec<Arg> = (1..5).map(|i| Arg::U(word(i))).collect();
-                            self.conn.send(k, 2, &state)?;
-                        }
+                    1 => {
+                        let (code, down) = (word(2) as u16, word(3) != 0);
+                        events.push(match self.written {
+                            true => Event::Written { code, down },
+                            false => Event::Key { code, down },
+                        });
                     }
+                    2 => events.push(Event::Modifiers([1, 2, 3, 4].map(word))),
                     _ => {}
                 }
             }
@@ -192,7 +203,7 @@ impl Typing {
         Ok(id)
     }
 
-    fn pass_map(&mut self, format: u32, map: OwnedFd, size: u32) -> Result<()> {
+    fn pass_map(&mut self, format: u32, map: &File, size: u32) -> Result<()> {
         let k = match self.others {
             Some(k) => k,
             None => {
@@ -271,6 +282,14 @@ impl Typing {
         }
     }
 
+    /// Shift and the like, as a keyboard says it.
+    pub fn modifiers(&mut self, state: [u32; 4]) -> Result<()> {
+        match self.others {
+            Some(k) => self.conn.send(k, 2, &state.map(Arg::U)),
+            None => Ok(()),
+        }
+    }
+
     /// This key is for the program in front after all.
     pub fn pass(&mut self, code: u16, down: bool) -> Result<()> {
         match self.others {
@@ -280,11 +299,28 @@ impl Typing {
     }
 }
 
+/// Is this the key map of a keyboard? The names of its keys come first, and
+/// Escape is the very first one.
+fn has_keys(map: &File) -> bool {
+    let mut names = [0; 4096];
+    let n = map.read_at(&mut names, 0).unwrap_or(0);
+    n == 0 || names[..n].windows(5).any(|w| w == b"<ESC>")
+}
+
+/// The number of this key for what is in front: to Android TV, Return is the
+/// OK of a remote, which does nothing in a text box. The one on the number pad
+/// is what it says.
+pub fn number(code: u16, front: Front) -> u16 {
+    match (code, front) {
+        (KEY_ENTER, Front::Android) => KEY_KPENTER,
+        _ => code,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::wayland::fake::{Fake, pair};
-    use std::fs::File;
     use std::io::Read;
 
     /// A compositor with (or without) room for an input method: what it knows
@@ -412,9 +448,11 @@ mod tests {
         assert_eq!(asked.len(), 1, "{asked:?}");
         assert_eq!((asked[0].0, asked[0].1), (method, 5));
         let grab = asked[0].2[0] as u32;
-        let map = memory(7).unwrap();
-        map.write_all_at(b"german\0", 0).unwrap();
-        tv.send_fd(grab, 0, &[Arg::U(1), Arg::U(7)], map.as_fd());
+        let german = b"xkb_keycodes \"german\" {\n\t<ESC> = 9;\n}\0";
+        let size = german.len() as u32;
+        let map = memory(size.into()).unwrap();
+        map.write_all_at(german, 0).unwrap();
+        tv.send_fd(grab, 0, &[Arg::U(1), Arg::U(size)], map.as_fd());
         tv.send(grab, 3, &[Arg::I(25), Arg::I(600)]);
         tv.send(grab, 1, &[9, 1000, 103, 1].map(Arg::U));
         tv.send(grab, 2, &[10, 4, 0, 2, 1].map(Arg::U));
@@ -422,18 +460,20 @@ mod tests {
             code: 103,
             down: true,
         };
-        assert_eq!(t.events().unwrap(), [up]);
+        let state = [4, 0, 2, 1];
+        assert_eq!(t.events().unwrap(), [up, Event::Modifiers(state)]);
         t.pass(103, true).unwrap();
+        t.modifiers(state).unwrap();
         let asked = tv.asked();
         assert_eq!((asked[0].0, asked[0].1), (keyboards, 0));
         let others = asked[0].2[1] as u32;
-        assert_eq!(asked[1], (others, 0, vec![1, 7]));
-        assert_eq!(asked[2], (others, 2, vec![4, 0, 2, 1]));
-        assert_eq!(strokes(&asked[3..], others), [(103, 1)]);
-        let mut text = [0; 7];
+        assert_eq!(asked[1], (others, 0, vec![1, size as i32]));
+        assert_eq!(strokes(&asked[2..3], others), [(103, 1)]);
+        assert_eq!(asked[3], (others, 2, vec![4, 0, 2, 1]));
+        let mut text = vec![0; german.len()];
         let map = File::from(tv.fds.pop_front().expect("its key map"));
         map.read_exact_at(&mut text, 0).unwrap();
-        assert_eq!(&text, b"german\0");
+        assert_eq!(text, german);
 
         t.let_go().unwrap();
         t.let_go().unwrap();
@@ -447,6 +487,38 @@ mod tests {
         assert_eq!(t.events().unwrap(), [up]);
         t.pass(103, false).unwrap();
         assert_eq!(strokes(&tv.asked(), others), [(103, 0)]);
+    }
+
+    /// Its first character is number 1, which is Escape on a keyboard.
+    #[test]
+    fn what_the_phone_writes_is_told_from_keys() {
+        let (mut t, mut tv, _, _) = start(true);
+        t.hold().unwrap();
+        let grab = tv.asked()[0].2[0] as u32;
+        let (esc, k1) = ("<ESC> = 9;", "<K1> = 9;\n\t<K2> = 10;");
+        let (code, down) = (1, true);
+        for (key, want) in [
+            (k1, Event::Written { code, down }),
+            (esc, Event::Key { code, down }),
+        ] {
+            let text = format!("xkb_keymap {{\nxkb_keycodes \"(unnamed)\" {{\n\t{key}\n}};\0");
+            let map = memory(text.len() as u64).unwrap();
+            map.write_all_at(text.as_bytes(), 0).unwrap();
+            let args = [Arg::U(1), Arg::U(text.len() as u32)];
+            tv.send_fd(grab, 0, &args, map.as_fd());
+            tv.send(grab, 1, &[9, 1000, 1, 1].map(Arg::U));
+            assert_eq!(t.events().unwrap(), [want]);
+        }
+        assert!(!tv.asked().is_empty(), "the key maps are passed on, too");
+    }
+
+    #[test]
+    fn return_is_ok_in_android_unless_it_is_the_other_one() {
+        for front in [Front::App, Front::Shell] {
+            assert_eq!(number(KEY_ENTER, front), KEY_ENTER);
+        }
+        assert_ne!(number(KEY_ENTER, Front::Android), KEY_ENTER);
+        assert_eq!(number(KEY_TAB, Front::Android), KEY_TAB);
     }
 
     #[test]

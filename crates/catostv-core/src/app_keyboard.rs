@@ -121,6 +121,7 @@ pub enum Do {
     Write(char),
     Press(u16),
     Pass(u16, bool),
+    Modifiers([u32; 4]),
     Hold,
     LetGo,
     /// This hand came onto another key: let it be felt.
@@ -393,7 +394,9 @@ impl Keyboard {
                 }
             }
             Event::NoBox => self.no_box(now),
-            Event::Key { code, down } => self.key(code, down, now),
+            Event::Key { code, down } => self.key(code, down, false, now),
+            Event::Written { code, down } => self.key(code, down, true, now),
+            Event::Modifiers(state) => self.todo.push(Do::Modifiers(state)),
         }
         self.settle(now);
     }
@@ -407,8 +410,9 @@ impl Keyboard {
         }
     }
 
-    /// A key of another keyboard, while they are held.
-    fn key(&mut self, code: u16, down: bool, now: f64) {
+    /// A key of another keyboard, while they are held, or a character that
+    /// was `written` from somewhere else.
+    fn key(&mut self, code: u16, down: bool, written: bool, now: f64) {
         self.key_at = now;
         if !down {
             self.again.take_if(|a| a.2 == By::Key(code));
@@ -421,6 +425,10 @@ impl Keyboard {
         let elsewhere = !self.outside.is_empty() || self.closes.is_some_and(|c| c.1);
         let ours = match role(code) {
             _ if self.open.is_none() || elsewhere => false,
+            _ if written => {
+                self.shut();
+                false
+            }
             Role::Move(dir) => {
                 let to = match dir {
                     Dir::Up => Edge::Up,
@@ -469,6 +477,13 @@ impl Keyboard {
     /// Where the mouse pointer is.
     pub fn pointer(&mut self, on: On) {
         self.pointer = on != On::Elsewhere;
+        // A click is told before the pointer has come along for it: that one
+        // was for a key.
+        let click =
+            self.closes.is_some_and(|c| c.1) && self.press.as_ref().is_some_and(|p| p.by.is_none());
+        if self.pointer && click {
+            (self.press, self.closes) = (None, None);
+        }
         self.comes(Whose::Pointer, on.key());
     }
 
@@ -1089,6 +1104,65 @@ mod tests {
         assert_eq!(k.take(), [Do::Pass(35, true)]);
         k.until(5.1);
         assert_eq!(k.take(), [Do::Pass(35, false), Do::LetGo]);
+    }
+
+    #[test]
+    fn shift_goes_on_together_with_what_it_is_for() {
+        let mut k = opened();
+        let key = |code, down| Event::Key { code, down };
+        let shift = |n| Event::Modifiers([n, 0, 0, 0]);
+        for e in [key(42, true), shift(1), key(35, true), key(35, false)] {
+            k.hear(e, 2.0);
+        }
+        for e in [key(42, false), shift(0)] {
+            k.hear(e, 2.0);
+        }
+        let want = [
+            Do::Pass(42, true),
+            Do::Modifiers([1, 0, 0, 0]),
+            Do::Pass(35, true),
+            Do::Pass(35, false),
+            Do::Pass(42, false),
+            Do::Modifiers([0; 4]),
+        ];
+        assert_eq!(k.take(), want);
+    }
+
+    /// Whatever the number of a character would be on a keyboard: Escape,
+    /// OK, an arrow or Shift.
+    #[test]
+    fn what_the_phone_writes_reaches_the_program() {
+        for code in [1, 28, 42, 103] {
+            let mut k = opened();
+            for down in [true, false] {
+                k.hear(Event::Written { code, down }, 2.0);
+            }
+            assert_eq!(k.take(), [Do::Pass(code, true), Do::Pass(code, false)]);
+            assert!(!k.is_open(), "{code}");
+        }
+    }
+
+    /// The second player clicks on a key while the first one leads: the click
+    /// is told at once, and where the pointer is a moment later.
+    #[test]
+    fn a_click_that_comes_before_its_pointer_is_no_click_elsewhere() {
+        let mut k = opened();
+        k.click(2.0);
+        k.pointer(On::Key((1, 1)));
+        k.until(3.0);
+        assert!(k.is_open());
+        // In the app it is.
+        k.pointer(On::Elsewhere);
+        k.click(4.0);
+        k.until(5.0);
+        assert!(!k.is_open());
+        // After Return it goes, with the pointer on it or not.
+        let mut k = opened();
+        k.pointer(On::Key((1, 1)));
+        k.hits(KeyKind::Enter, 2.0);
+        k.pointer(On::Panel);
+        k.until(3.0);
+        assert!(!k.is_open());
     }
 
     #[test]

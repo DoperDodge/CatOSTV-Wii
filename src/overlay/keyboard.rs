@@ -13,7 +13,7 @@ use catostv_core::hands::{self, News};
 use catostv_core::osk::{At, KeyCap};
 use catostv_core::outputs::{Layout, Output};
 use catostv_core::overlay::{Board, Overlay, Picture, Sprite, Who};
-use catostv_core::typing::Typing;
+use catostv_core::typing::{Typing, number};
 use catostv_core::uinput::{self, Front};
 use catostv_core::wiimote::seat::Id;
 use catostv_core::wiimote::status::Control;
@@ -288,8 +288,9 @@ impl Panel {
             let Some(t) = &mut self.typing else { continue };
             match d {
                 Do::Write(c) => t.write(c)?,
-                Do::Press(code) => t.press(code)?,
+                Do::Press(code) => t.press(number(code, uinput::front()))?,
                 Do::Pass(code, down) => t.pass(code, down)?,
+                Do::Modifiers(state) => t.modifiers(state)?,
                 Do::Hold => t.hold()?,
                 Do::LetGo => t.let_go()?,
                 Do::Feel(_) => {}

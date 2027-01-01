@@ -12,16 +12,22 @@ use crate::motion;
 use crate::scroll::List;
 use crate::theme::{self, Weight};
 use crate::widgets::{self, ButtonStyle, ListRow};
+use catostv_core::apps::{AppEntry, AppSource};
+use catostv_core::desk::{Card, Place};
 use catostv_core::installer::Scan;
+use catostv_core::playback::Source;
 use catostv_core::prefs;
 use catostv_core::providers;
 use catostv_core::settings::{self, AppView, Category, RowId, RowKind, ShellContext};
 use catostv_core::shell::{
     self, AppOption, BT_OPTIONS, CONFIRM_ITEMS, Overlay, POWER_ITEMS, Page, QUICK_COLS,
     QUICK_ITEMS, QuickApp, QuickAppItem, QuickItem, STORE_CATS, STORE_COLS, SearchFocus, SearchHit,
-    Shell, StoreCat, StoreItem, StoreJob, TOP_ITEMS, Target, TopItem, wii::WiiRow,
+    Shell, StoreCat, StoreItem, StoreJob, TOP_ITEMS, Target, TopItem, recents::InRecents,
+    wii::WiiRow,
 };
+use catostv_core::usage::{AppUsage, bytes_short};
 use eframe::egui::{Align2, Color32, Rect};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 pub(super) type C = Canvas<Target>;
@@ -56,10 +62,8 @@ pub struct ShellView<'a> {
     pub page_t: f32,
     /// Store screenshot URL → downloaded PNG.
     pub shots: &'a HashMap<String, String>,
-    /// Recents previews: app id → (capture, blurred copy).
-    pub thumbs: &'a HashMap<String, (String, String)>,
-    /// CPU and memory per app.
-    pub usage: &'a catostv_core::usage::Usage,
+    /// Recents previews: (capture, blurred copy).
+    pub thumbs: &'a HashMap<Place, (String, String)>,
     /// Catfyn pictures (URL → cached PNG) and the ones this frame wanted.
     pub fin_cache: &'a HashMap<String, Option<String>>,
     pub fin_wanted: &'a std::cell::RefCell<Vec<String>>,
@@ -1300,39 +1304,66 @@ fn move_hint(c: &C, right: f32, cy: f32) {
 
 // ------------------------------------------------------------------ recents
 
-/// Recents: the open apps as cards in a row you slide through.
-/// A card is a preview of what the app showed last
+/// What a card shows of its app. A window that belongs to none has the colour
+/// of the one it was opened from.
+fn face<'a>(card: &Card, apps: &'a [AppView]) -> Cow<'a, AppView> {
+    if let Some(app) = card.entry.and_then(|i| apps.get(i)) {
+        return Cow::Borrowed(app);
+    }
+    let from = card.from.and_then(|i| apps.get(i));
+    Cow::Owned(AppView {
+        entry: AppEntry {
+            id: card.app.clone(),
+            name: card.name.clone(),
+            subtitle: String::new(),
+            icon: Source::from_window(&card.class)
+                .map_or("window", Source::icon)
+                .into(),
+            accent: from.map_or_else(|| "sky".into(), |a| a.entry.accent.clone()),
+            command: String::new(),
+            singleton: true,
+            icon_path: None,
+            source: AppSource::Configured,
+        },
+        installed: true,
+        running: true,
+    })
+}
+
+/// "CPU 3%   ·   840 MB"
+fn uses(u: AppUsage) -> String {
+    tr("CPU %1%   ·   %2")
+        .replace("%1", &format!("{:.0}", u.cpu.max(0.0)))
+        .replace("%2", &bytes_short(u.rss))
+}
+
+/// Recents: what is open, as cards in a row you slide through.
+/// A card is a preview of what the window showed last
 /// (captured while it was in front), in the screen's own 16:9 shape,
-/// never stretched, and the focused app's preview, softly blurred, fills
-/// the page behind. An app not seen yet shows its icon on a glow of its own
+/// never stretched, and the focused one's preview, softly blurred, fills
+/// the page behind. One not seen yet shows its icon on a glow of its own
 /// colour instead. Under each card: name, CPU and memory; the
 /// whole system's use sits by the title. An X above each card, "Close all"
 /// under the row.
 fn draw_recents(c: &C, v: &ShellView) {
     let s = v.shell;
     let ctx = v.ctx;
-    let running = ctx.running();
-    let n = running.len();
+    let cards = &ctx.running.cards;
+    let n = cards.len();
     let active = s.overlay().is_none() && !s.top_focus;
-    let on_all = s.recents_index >= n;
-    let card_i = if on_all {
-        s.recents_card
-    } else {
-        s.recents_index
-    }
-    .min(n.saturating_sub(1));
-    let thumb = |id: &str| {
+    let card_i = s.recents.card.min(n.saturating_sub(1));
+    let thumb = |card: &Card| {
         v.thumbs
-            .get(id)
+            .get(&card.place)
             .map(|(shot, blur)| (v.images.get(&c.ctx, shot), v.images.get(&c.ctx, blur)))
     };
 
-    // Backdrop: the focused app's preview, blurred; else its colour as a
+    // Backdrop: the focused window's preview, blurred; else its colour as a
     // big soft light.
-    if let Some(&i) = running.get(card_i).filter(|_| !theme::flat()) {
-        let a = &ctx.apps[i];
-        let fade = c.appear(("recents-bg", &a.entry.id), 0.4);
-        if let Some((_, Some(blur))) = thumb(&a.entry.id) {
+    if let Some(card) = cards.get(card_i).filter(|_| !theme::flat()) {
+        let a = face(card, ctx.apps);
+        let fade = c.appear(("recents-bg", &card.place), 0.4);
+        if let Some((_, Some(blur))) = thumb(card) {
             c.image(
                 c.r(-20.0, -20.0, 1320.0, 760.0),
                 blur,
@@ -1357,11 +1388,12 @@ fn draw_recents(c: &C, v: &ShellView) {
 
     widgets::title(c, 64.0, 112.0, &tr("Recents"), 40.0);
     // The whole system's use, by the title.
-    if v.usage.mem_total > 0 {
+    let usage = &ctx.running.usage;
+    if usage.mem_total > 0 {
         let text = tr("CPU %1%   ·   Memory %2 of %3")
-            .replace("%1", &format!("{:.0}", v.usage.cpu))
-            .replace("%2", &catostv_core::usage::bytes_short(v.usage.mem_used))
-            .replace("%3", &catostv_core::usage::bytes_short(v.usage.mem_total));
+            .replace("%1", &format!("{:.0}", usage.cpu))
+            .replace("%2", &bytes_short(usage.mem_used))
+            .replace("%3", &bytes_short(usage.mem_total));
         let tw = c.text_width(&text, 16.0, Weight::Medium);
         let rect = c.r(1216.0 - tw - 40.0, 117.0, tw + 40.0, 40.0);
         c.glass(rect, 20.0);
@@ -1408,14 +1440,14 @@ fn draw_recents(c: &C, v: &ShellView) {
     };
     let x0 = -c.anim("recents-scroll", c.scroll("recents", &list));
 
-    for (k, &i) in running.iter().enumerate() {
-        let a = &ctx.apps[i];
+    for (k, card) in cards.iter().enumerate() {
         let x = x0 + k as f32 * step;
         if x > 1320.0 || x + cw < -40.0 {
             continue;
         }
-        let here = s.recents_index == k && active;
-        let t = focus_t(c, ("recent", k), here && !s.recents_close);
+        let a = face(card, ctx.apps);
+        let here = |on| card_i == k && active && s.recents.on == on;
+        let t = focus_t(c, ("recent", k), here(InRecents::Card));
         let near = focus_t(c, ("recent-near", k), card_i == k);
         // Cards away from the centre shrink and dim a little.
         let scale = 0.86 + 0.14 * near;
@@ -1430,14 +1462,14 @@ fn draw_recents(c: &C, v: &ShellView) {
         let (dw, dh) = c.dsize(rect);
         let (cx, cy) = (dx + dw / 2.0, dy + dh / 2.0);
         let shade = (150.0 + 105.0 * near) as u8;
-        if let Some((Some(shot), _)) = thumb(&a.entry.id) {
+        if let Some((Some(shot), _)) = thumb(card) {
             c.fill(rect, radius, theme::rgba(theme::BLACK, 255));
             c.image_rounded(rect, radius, shot, theme::rgba(theme::WHITE, shade));
             // The app's icon as a small badge in the corner.
             let (bx, by) = (dx + 34.0, dy + dh - 34.0);
             c.circle(bx, by, 22.0, theme::rgba(theme::BG_TOP, 200));
             c.ring(bx, by, 22.0, 1.0, theme::rgba(theme::WHITE, 40));
-            widgets::app_icon(c, v.images, a, bx, by, 28.0, shade);
+            widgets::app_icon(c, v.images, &a, bx, by, 28.0, shade);
         } else {
             // Frosted colour: the app's colour as soft light inside the card.
             c.fill(rect, radius, theme::rgba(theme::BG_TOP, 170));
@@ -1451,12 +1483,16 @@ fn draw_recents(c: &C, v: &ShellView) {
                 widgets::lighten(tint, 0.35),
                 (70.0 * near) as u8,
             );
-            widgets::app_icon(c, v.images, a, cx, cy, 96.0 * scale, shade);
+            widgets::app_icon(c, v.images, &a, cx, cy, 96.0 * scale, shade);
         }
         c.frost_edge(rect, radius, 1.0);
         widgets::focus_sheen(c, rect, radius, t);
         // Name, then CPU and memory, under the card.
-        let name = c.fit(&a.entry.name, cw - 20.0, 19.0, Weight::Semibold);
+        let name = match &card.title {
+            Some(title) => &format!("{} · {title}", card.name),
+            None => &card.name,
+        };
+        let name = c.fit(name, w - 20.0, 19.0, Weight::Semibold);
         c.text(
             x + cw / 2.0,
             y + ch + 30.0,
@@ -1466,15 +1502,12 @@ fn draw_recents(c: &C, v: &ShellView) {
             theme::rgba(theme::INK, (120.0 + 135.0 * near) as u8),
             Weight::Semibold,
         );
-        if let Some(u) = v.usage.apps.get(&a.entry.id) {
-            let line = tr("CPU %1%   ·   %2")
-                .replace("%1", &format!("{:.0}", u.cpu.max(0.0)))
-                .replace("%2", &catostv_core::usage::bytes_short(u.rss));
+        if let Some(u) = ctx.running.uses(card, ctx.apps) {
             c.text(
                 x + cw / 2.0,
                 y + ch + 58.0,
                 Align2::CENTER_CENTER,
-                &line,
+                &uses(u),
                 15.0,
                 theme::rgba(theme::INK, (70.0 + 110.0 * near) as u8),
                 Weight::Medium,
@@ -1483,7 +1516,7 @@ fn draw_recents(c: &C, v: &ShellView) {
         c.hit(rect, Target::RecentCard(k));
 
         // The X above the card.
-        let xt = focus_t(c, ("recent-x", k), here && s.recents_close);
+        let xt = focus_t(c, ("recent-x", k), here(InRecents::Close));
         let show = (0.35 + 0.65 * near.max(xt)).min(1.0);
         let (bx, by, br) = (cx, dy - 32.0, 20.0 + 4.0 * xt);
         if xt > 0.01 {
@@ -1522,7 +1555,11 @@ fn draw_recents(c: &C, v: &ShellView) {
 
     // "Close all": a big frosted pill centred under the row.
     {
-        let t = focus_t(c, "recent-all", active && on_all);
+        let t = focus_t(
+            c,
+            "recent-all",
+            active && s.recents.on == InRecents::CloseAll,
+        );
         let (bw, bh) = (260.0, 64.0);
         let rect = c.r(640.0 - bw / 2.0, 604.0, bw, bh);
         c.fill(rect, bh / 2.0, theme::rgba(theme::BG_TOP, 160));
@@ -3057,7 +3094,7 @@ pub(super) fn status_line(c: &C, x: f32, y: f32, text: &str) {
     }
 }
 
-fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
+pub(super) fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
     let s = v.shell;
     let ctx = v.ctx;
     match overlay {
@@ -3954,6 +3991,7 @@ fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
                 c.hit(rect, Target::Item(k));
             }
         }
+        Overlay::CloseWith { card, index } => super::running::close_with(c, card, *index),
         Overlay::PadCapture { action } => {
             let m = widgets::modal(c, 560.0, 240.0);
             c.hit(m, Target::Item(usize::MAX));

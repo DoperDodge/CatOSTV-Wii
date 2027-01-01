@@ -31,6 +31,22 @@ unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
 
+/// To a single process.
+pub(crate) fn send_signal(pid: i32, sig: i32) -> std::io::Result<()> {
+    if pid <= 1 {
+        return Err(std::io::Error::other(
+            "refusing to signal an invalid process",
+        ));
+    }
+    // SAFETY: kill(2) takes integer arguments. The range check excludes
+    // process groups, and the special target values 0 and -1.
+    if unsafe { kill(pid, sig) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 pub(crate) fn signal_group(pgid: i32, sig: i32) -> std::io::Result<()> {
     if pgid <= 1 {
         return Err(std::io::Error::other(

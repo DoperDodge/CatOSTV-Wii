@@ -142,11 +142,12 @@ pub struct Windows {
 }
 
 impl Windows {
-    pub fn open() -> Result<Self> {
-        Self::on(connect()?)
+    /// `after`: the last number that an earlier connection has given out.
+    pub fn open(after: u64) -> Result<Self> {
+        Self::on(connect()?, after)
     }
 
-    pub fn on(s: UnixStream) -> Result<Self> {
+    pub fn on(s: UnixStream, after: u64) -> Result<Self> {
         let mut conn = Conn::new(s);
         let globals = conn.globals()?;
         let find = |interface: &str| globals.iter().find(|(_, i, _)| i == interface);
@@ -164,6 +165,7 @@ impl Windows {
             seat,
             list: List {
                 manager,
+                last_id: after,
                 ..List::default()
             },
         };
@@ -171,6 +173,11 @@ impl Windows {
         // Whoever opens this looks at the list first.
         all.list.changed = false;
         Ok(all)
+    }
+
+    /// The last number given out.
+    pub fn last_id(&self) -> u64 {
+        self.list.last_id
     }
 
     /// Every window, the one used last first.
@@ -272,6 +279,10 @@ mod tests {
 
     /// Two windows: the launcher, and the game that came after it.
     fn two() -> (Windows, Fake) {
+        two_after(0)
+    }
+
+    fn two_after(last: u64) -> (Windows, Fake) {
         let (ours, mut fake) = pair();
         let run = thread::spawn(move || {
             assert_eq!(fake.read().0, DISPLAY); // get_registry
@@ -292,7 +303,7 @@ mod tests {
             fake.sync();
             fake
         });
-        (Windows::on(ours).unwrap(), run.join().unwrap())
+        (Windows::on(ours, last).unwrap(), run.join().unwrap())
     }
 
     fn ids(w: &Windows) -> Vec<u64> {
@@ -348,6 +359,9 @@ mod tests {
         fake.window(B, "Minecraft* 1.21.4", "Minecraft", &[]);
         assert!(w.update().unwrap());
         assert_eq!(ids(&w), [3, 1]);
+        // Nor does a new connection give one a number that was another's.
+        let (w, _fake) = two_after(w.last_id());
+        assert_eq!(ids(&w), [5, 4]);
     }
 
     #[test]

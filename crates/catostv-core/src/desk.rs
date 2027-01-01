@@ -16,6 +16,7 @@ use crate::playback::Source;
 use crate::settings::AppView;
 use crate::toplevel::matches;
 use crate::windows::{Act, Window, Windows};
+use crate::x11;
 use std::os::fd::{AsFd, OwnedFd};
 
 /// CatosTV's own window.
@@ -127,10 +128,18 @@ pub struct Open {
     pub app: String,
     /// The app that was in front when it came, if it is another one.
     pub from: Option<String>,
+    /// Its process, where the X server says so ([`Desk::hears`]).
+    pub pid: Option<u32>,
+    /// So often the X server was asked about it.
+    asked: u8,
 }
 
+/// Most windows are none of the X server's, and a new one may still be
+/// getting its title: so often it is asked about one.
+const ASKS: u8 = 8;
+
 /// Something that can be gone back to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Place {
     Window(u64),
     /// An Android app, or one without a window.
@@ -203,6 +212,17 @@ impl Desk {
         self.open.iter().find(|o| o.window.id == id)
     }
 
+    /// The card of what is in front ([`cards`]), if it has one.
+    pub fn front_card(&self, apps: &[App]) -> Option<Place> {
+        let mut o = self.front()?;
+        while let Some(up) = o.window.parent.and_then(|p| self.get(p)) {
+            o = up;
+        }
+        let from = home_app(&self.open, &o.app);
+        let hidden = |a: &App| a.hidden && [&o.app, &from].contains(&&a.id);
+        (!apps.iter().any(hidden)).then_some(Place::Window(o.window.id))
+    }
+
     /// Is it there to be looked at?
     fn shows(&self, id: u64) -> bool {
         self.get(id).is_some_and(|o| !o.window.minimized)
@@ -269,18 +289,28 @@ impl Desk {
 
     /// The app on Home that stands behind this one: the launcher of a game.
     pub fn home_app(&self, app: &str) -> String {
-        let mut app = app.to_string();
-        for _ in 0..8 {
-            let from = || {
-                let o = self.open.iter().find(|o| o.app == app)?;
-                o.from.clone()
-            };
-            match from() {
-                Some(from) if is_stranger(&app) => app = from,
-                _ => break,
+        home_app(&self.open, app)
+    }
+
+    /// The X server may know more about a window than the compositor says.
+    pub fn asks(&self) -> bool {
+        self.open.iter().any(|o| o.asked < ASKS)
+    }
+
+    /// What the X server says ([`x11::windows`]): about these windows it is
+    /// known from now on.
+    pub fn hears(&mut self, all: &[x11::Window]) -> Vec<(u64, x11::Window)> {
+        let mut found = Vec::new();
+        for o in self.open.iter_mut().filter(|o| o.asked < ASKS) {
+            o.asked += 1;
+            let is = |x: &&x11::Window| (&x.class, &x.title) == (&o.window.app_id, &o.window.title);
+            if let Some(x) = all.iter().find(is) {
+                o.asked = ASKS;
+                o.pid = x.pid;
+                found.push((o.window.id, x.clone()));
             }
         }
-        app
+        found
     }
 
     /// Look at the windows there are (`all`: the one used last first).
@@ -327,6 +357,8 @@ impl Desk {
                 window: w.clone(),
                 from: from.filter(|f| *f != app),
                 app,
+                pid: old.and_then(|o| o.pid),
+                asked: old.map_or(0, |o| o.asked),
             });
         }
         self.looked = true;
@@ -457,10 +489,28 @@ impl Desk {
     }
 }
 
+/// Where this app was opened from: a game's launcher, or itself.
+fn home_app(open: &[Open], app: &str) -> String {
+    let mut app = app.to_string();
+    for _ in 0..8 {
+        let from = || {
+            let o = open.iter().find(|o| o.app == app)?;
+            o.from.clone()
+        };
+        match from() {
+            Some(from) if is_stranger(&app) => app = from,
+            _ => break,
+        }
+    }
+    app
+}
+
 /// The windows and what is known about them, for all of CatosTV's threads.
 #[derive(Default)]
 pub struct Screen {
     windows: Option<Windows>,
+    /// The last number of a window on an earlier connection.
+    last_id: u64,
     pub desk: Desk,
 }
 
@@ -468,19 +518,26 @@ impl Screen {
     /// Every window there is now. `None`: the compositor says nothing.
     pub fn windows(&mut self) -> Option<Vec<Window>> {
         if self.windows.is_none() {
-            // Their numbers begin again.
+            // They all have new numbers then.
             self.desk = Desk {
                 seen: std::mem::take(&mut self.desk.seen),
                 ..Desk::default()
             };
-            self.windows = Windows::open().ok();
+            self.windows = Windows::open(self.last_id).ok();
         }
         let windows = self.windows.as_mut()?;
         if windows.update().is_err() {
-            self.windows = None;
+            self.lost();
             return None;
         }
         Some(windows.all())
+    }
+
+    /// The compositor is gone, or doesn't answer.
+    fn lost(&mut self) {
+        if let Some(windows) = self.windows.take() {
+            self.last_id = windows.last_id();
+        }
     }
 
     /// Something may have happened when this can be read.
@@ -501,7 +558,7 @@ impl Screen {
             return false;
         };
         windows.act(id, act).unwrap_or_else(|_| {
-            self.windows = None;
+            self.lost();
             false
         })
     }
@@ -511,51 +568,87 @@ impl Screen {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Card {
     pub place: Place,
-    /// Where the app is on Home.
+    /// Where its app is on Home.
     pub entry: Option<usize>,
+    pub name: String,
+    /// The window's own title, where the name does not say which one it is.
+    pub title: Option<String>,
     /// The app's id, or what [`stranger`] says.
     pub app: String,
-    pub name: String,
-    /// The window's own title, where the app's name does not say which it is.
-    pub title: Option<String>,
+    /// What the window calls its program, and its process if that is known.
+    pub class: String,
+    pub pid: Option<u32>,
+    /// It is a program of its own. The app on Home it was opened from:
+    pub from: Option<usize>,
+    /// The programs of their own that were opened from this app.
+    pub with: Vec<String>,
 }
 
 /// What Recents shows: every open window, and the apps that run without one,
 /// the one used last first.
 pub fn cards(open: &[Open], used: &[Place], apps: &[App], home: &[AppView]) -> Vec<Card> {
-    let entry = |app: &str| home.iter().position(|v| v.entry.id == app);
+    let index = |app: &str| home.iter().position(|v| v.entry.id == app);
+    // A player counts by itself while it is in front. It is its app's all the
+    // same.
+    let entry = |o: &Open| {
+        let owners = || apps.iter().filter(|a| a.owns(&o.window));
+        index(&o.app).or_else(|| owners().find_map(|a| index(&a.id)))
+    };
     let hidden = |app: &str| apps.iter().any(|a| a.id == app && a.hidden);
     let dialog = |o: &Open| {
-        o.window
-            .parent
-            .is_some_and(|p| open.iter().any(|o| o.window.id == p))
+        let parent = |p: u64| open.iter().any(|o| o.window.id == p);
+        o.window.parent.is_some_and(parent)
     };
-    let seen = |o: &&Open| !dialog(o) && !hidden(&o.app) && !o.from.as_deref().is_some_and(hidden);
+    let seen = |o: &&Open| !dialog(o) && !hidden(&o.app) && !hidden(&home_app(open, &o.app));
+    let title = |o: &Open| match o.window.title.trim() {
+        "" => o.window.app_id.clone(),
+        title => title.to_string(),
+    };
+    let player = |o: &Open| Source::from_window(&o.window.app_id).map(Source::label);
+
+    // (the app it was opened from, its name)
+    let own: Vec<(Option<usize>, String)> = open
+        .iter()
+        .filter(|o| seen(o) && entry(o).is_none())
+        .map(|o| (index(&home_app(open, &o.app)), title(o)))
+        .collect();
+    let with = |i: usize| {
+        let mut names: Vec<String> = Vec::new();
+        for (_, name) in own.iter().filter(|(from, _)| *from == Some(i)) {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        names
+    };
     let window = |o: &Open| {
-        let entry = entry(&o.app);
-        let title = o.window.title.trim();
-        let title = if title.is_empty() {
-            o.window.app_id.as_str()
-        } else {
-            title
-        };
-        let alone = open.iter().filter(seen).filter(|x| x.app == o.app).count() == 1;
+        let app = entry(o);
+        let name = app.map(|i| home[i].entry.name.as_str()).or(player(o));
+        let alone = open.iter().filter(seen).filter(|x| entry(x) == app).count() == 1;
         Card {
             place: Place::Window(o.window.id),
-            entry,
+            entry: app,
+            name: name.map_or_else(|| title(o), str::to_string),
+            title: name.filter(|_| app.is_none() || !alone).map(|_| title(o)),
             app: o.app.clone(),
-            name: entry.map_or(title, |i| &home[i].entry.name).to_string(),
-            title: (entry.is_some() && !alone).then(|| title.to_string()),
+            class: o.window.app_id.clone(),
+            pid: o.pid,
+            from: index(&home_app(open, &o.app)).filter(|_| app.is_none()),
+            with: app.map(with).unwrap_or_default(),
         }
     };
     let app = |i: usize| Card {
         place: Place::App(home[i].entry.id.clone()),
         entry: Some(i),
-        app: home[i].entry.id.clone(),
         name: home[i].entry.name.clone(),
         title: None,
+        app: home[i].entry.id.clone(),
+        class: String::new(),
+        pid: None,
+        from: None,
+        with: with(i),
     };
-    let without = |i: usize| home[i].running && !open.iter().any(|o| o.app == home[i].entry.id);
+    let without = |i: usize| home[i].running && !open.iter().any(|o| entry(o) == Some(i));
 
     let mut all: Vec<Card> = used
         .iter()
@@ -565,7 +658,7 @@ pub fn cards(open: &[Open], used: &[Place], apps: &[App], home: &[AppView]) -> V
                 .filter(seen)
                 .find(|o| o.window.id == *id)
                 .map(window),
-            Place::App(id) => entry(id).filter(|i| without(*i)).map(app),
+            Place::App(id) => index(id).filter(|i| without(*i)).map(app),
         })
         .collect();
     for i in (0..home.len()).filter(|i| without(*i)) {
@@ -1063,6 +1156,7 @@ mod tests {
             app("android-tv-plex", "Plex", true),
             app("modrinth", "Modrinth App", true),
             app("kodi", "Kodi", false),
+            app("cattube", "CatTube", false),
         ]
     }
 
@@ -1113,11 +1207,126 @@ mod tests {
         assert_eq!(title(6), None);
     }
 
+    fn all_cards(desk: &Desk) -> Vec<Card> {
+        cards(desk.open(), desk.used(), &apps(), &home())
+    }
+
+    fn named<'a>(all: &'a [Card], name: &str) -> &'a Card {
+        let card = all.iter().find(|c| c.name.starts_with(name));
+        card.unwrap_or_else(|| panic!("no {name} in {all:?}"))
+    }
+
+    #[test]
+    fn a_launcher_takes_its_game_along() {
+        let mut tv = Tv::new(&[in_front(launcher())], "modrinth");
+        tv.look(&[in_front(game()), launcher()]);
+        // The game has opened something, too.
+        let editor = window(3, "world-editor");
+        tv.look(&[in_front(editor.clone()), game(), launcher()]);
+        // (A second one with the same title is no news.)
+        let again = Window {
+            id: 4,
+            ..editor.clone()
+        };
+        tv.look(&[in_front(again), game(), editor, launcher()]);
+        let all = all_cards(&tv.desk);
+        let launcher = named(&all, "Modrinth");
+        assert_eq!(launcher.with.len(), 2, "{:?}", launcher.with);
+        assert_eq!(named(&all, "Minecraft").from, launcher.entry);
+        assert_eq!(named(&all, "world-editor").from, launcher.entry);
+        assert!(named(&all, "Minecraft").with.is_empty());
+        assert!(named(&all, "Steam").with.is_empty());
+    }
+
+    #[test]
+    fn a_player_is_a_part_of_its_app() {
+        // In front it counts by itself …
+        let film = |id| in_front(window(id, "cattube-player"));
+        let mut tv = Tv::new(&[film(1)], "cattube-player");
+        let all = all_cards(&tv.desk);
+        let card = named(&all, "CatTube");
+        assert_eq!((card.entry, &card.title), (Some(5), &None));
+        // Next to its app's own window it says which one it is.
+        let page = window(7, "io.github.coderastic.CatTube");
+        tv.look(&[film(1), page.clone()]);
+        let all = all_cards(&tv.desk);
+        let titles: Vec<_> = all
+            .iter()
+            .filter(|c| c.entry == Some(5))
+            .filter_map(|c| c.title.as_deref())
+            .collect();
+        let both = ["cattube-player 1", "io.github.coderastic.CatTube 7"];
+        assert_eq!(titles, both);
+        // … and what is cast to the TV has no app.
+        let mut cast = in_front(window(2, "tv.catostv.cast"));
+        cast.title = "A film".into();
+        tv.look(&[cast, window(1, "cattube-player")]);
+        let all = all_cards(&tv.desk);
+        let card = named(&all, Source::Cast.label());
+        assert_eq!((card.entry, card.title.as_deref()), (None, Some("A film")));
+    }
+
+    #[test]
+    fn what_the_x_server_says_stays_with_the_window() {
+        let x = |class: &str, title: &str, pid| x11::Window {
+            class: class.into(),
+            title: title.into(),
+            pid: Some(pid),
+            ..x11::Window::default()
+        };
+        let mut tv = Tv::new(&[in_front(launcher())], "modrinth");
+        assert!(tv.desk.asks());
+        assert!(tv.desk.hears(&[]).is_empty());
+        // The game comes, and gets its title a moment later.
+        let mut early = in_front(game());
+        early.title.clear();
+        tv.look(&[early, launcher()]);
+        let says = [x("Minecraft* 1.21.4", "Minecraft* 1.21.4 2", 4711)];
+        assert!(tv.desk.hears(&says).is_empty());
+        tv.look(&[in_front(game()), launcher()]);
+        assert_eq!(tv.desk.hears(&says), [(2, says[0].clone())]);
+        // It says it once. The title may change after that.
+        let mut playing = in_front(game());
+        playing.title = "Minecraft* 1.21.4 - Singleplayer".into();
+        tv.look(&[playing, launcher()]);
+        assert!(tv.desk.hears(&says).is_empty());
+        assert_eq!(named(&all_cards(&tv.desk), "Minecraft").pid, Some(4711));
+        // The launcher is no X11 program. Nobody asks for ever.
+        for _ in 0..ASKS {
+            tv.desk.hears(&says);
+        }
+        assert!(!tv.desk.asks());
+        assert_eq!(named(&all_cards(&tv.desk), "Modrinth").pid, None);
+    }
+
+    #[test]
+    fn a_picture_of_the_screen_belongs_to_a_card() {
+        let mut tv = Tv::new(&[in_front(launcher())], "modrinth");
+        let front = |tv: &Tv| tv.desk.front_card(&tv.apps);
+        assert_eq!(front(&tv), Some(Place::Window(1)));
+        let dialog = Window {
+            parent: Some(1),
+            ..window(5, "ModrinthApp")
+        };
+        tv.look(&[in_front(dialog), launcher()]);
+        assert_eq!(front(&tv), Some(Place::Window(1)));
+        tv.look(&[in_front(game()), launcher()]);
+        assert_eq!(front(&tv), Some(Place::Window(2)));
+    }
+
     #[test]
     fn recents_keeps_hidden_apps_to_itself() {
         let diary = in_front(window(1, "org.gnome.Diary"));
         let mut tv = Tv::new(std::slice::from_ref(&diary), "diary");
-        tv.look(&[in_front(window(2, "secret-viewer")), diary]);
+        assert_eq!(tv.desk.front_card(&tv.apps), None);
+        let viewer = window(2, "secret-viewer");
+        tv.look(&[in_front(viewer.clone()), diary.clone()]);
+        assert_eq!(tv.desk.front_card(&tv.apps), None);
+        // What that one opens is no secret less, even when it goes.
+        let picture = in_front(window(3, "secret-picture"));
+        tv.look(&[picture.clone(), viewer, diary.clone()]);
+        tv.look(&[picture, diary]);
+        assert_eq!(tv.desk.front_card(&tv.apps), None);
         let all = shown(&tv.desk);
         assert!(
             all.iter().all(|(_, _, p)| matches!(p, Place::App(_))),

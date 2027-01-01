@@ -6,6 +6,7 @@ pub mod fin;
 pub mod installer;
 #[cfg(test)]
 mod preview;
+pub mod running;
 pub mod saver;
 pub mod services;
 pub mod shell;

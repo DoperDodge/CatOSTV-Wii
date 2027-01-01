@@ -97,6 +97,8 @@ pub mod net;
 pub mod outputs;
 pub mod overlay;
 pub mod power;
+pub mod programs;
+pub mod running;
 pub mod toplevel;
 pub mod touch;
 pub mod typing;

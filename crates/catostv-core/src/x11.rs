@@ -1,8 +1,13 @@
-//! The arrow of X11 programs (Steam, many games). They draw the pointer
-//! themselves and know nothing of the compositor's cursor theme, so that
-//! there would be an arrow under the Wii hand. The X server has a request to
-//! hide it, for everybody and for as long as the program that asked stays
-//! connected ([`Hidden`]): it cannot be left behind.
+//! What only the X server knows about X11 programs (Steam, many games).
+//!
+//! * Their arrow: they draw the pointer themselves and know nothing of the
+//!   compositor's cursor theme, so that there would be an arrow under the Wii
+//!   hand. The X server has a request to hide it, for everybody and for as
+//!   long as the program that asked stays connected ([`Hidden`]): it cannot be
+//!   left behind.
+//! * Their windows ([`windows`]): which process one belongs to, whether its
+//!   size may be changed, and what it says it is. The compositor passes none
+//!   of that on.
 //!
 //! Just enough of the X11 protocol for that, without a library.
 
@@ -16,9 +21,24 @@ const TIMEOUT: Duration = Duration::from_millis(500);
 
 const QUERY_EXTENSION: u8 = 98;
 const GET_INPUT_FOCUS: u8 = 43;
+const INTERN_ATOM: u8 = 16;
+const GET_PROPERTY: u8 = 20;
 /// Requests of the XFIXES extension (version 4 and later).
 const FIXES_VERSION: u8 = 0;
 const FIXES_HIDE_CURSOR: u8 = 29;
+/// Of X-Resource: which client a window belongs to; its process.
+const RES_CLIENT_IDS: u8 = 4;
+const RES_PID: u32 = 2;
+
+/// Names every X server knows by number.
+const WM_NAME: u32 = 39;
+const WM_NORMAL_HINTS: u32 = 40;
+const WM_CLASS: u32 = 67;
+const WM_TRANSIENT_FOR: u32 = 68;
+/// In `WM_NORMAL_HINTS`: a smallest and a largest size are given.
+const SIZES: u32 = 0x10 | 0x20;
+/// Properties longer than this (in units of four bytes) are cut off.
+const LONGEST: u32 = 1024;
 
 /// No X11 program shows a pointer while this exists.
 pub struct Hidden {
@@ -48,72 +68,234 @@ fn socket(display: &str) -> Option<PathBuf> {
 
 /// Hide the pointer of this session's X server.
 pub fn hide_pointer() -> Result<Hidden> {
-    let display = std::env::var("DISPLAY").unwrap_or_default();
-    let path = socket(&display).ok_or_else(|| Error::msg("no X11 display"))?;
-    hide_on(UnixStream::connect(path)?)
+    hide_on(connect()?)
 }
 
-fn hide_on(mut s: UnixStream) -> Result<Hidden> {
-    s.set_read_timeout(Some(TIMEOUT))?;
-    s.set_write_timeout(Some(TIMEOUT))?;
-    // Little endian, protocol 11.0, no authorisation.
-    s.write_all(&[b'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0])?;
-    let mut head = [0u8; 8];
-    s.read_exact(&mut head)?;
-    let mut about = vec![0u8; 4 * usize::from(u16::from_le_bytes([head[6], head[7]]))];
-    s.read_exact(&mut about)?;
-    if head[0] != 1 {
-        return Err(Error::msg("the X server lets nobody in"));
-    }
-    let root = root_window(&about).ok_or_else(|| Error::msg("an X server without a screen"))?;
-
-    let name = b"XFIXES";
-    let mut ask = vec![QUERY_EXTENSION, 0, 4, 0, name.len() as u8, 0, 0, 0];
-    ask.extend(name);
-    ask.extend([0, 0]);
-    let answer = request(&mut s, &ask)?;
-    let fixes = (answer[8] != 0).then_some(answer[9]);
-    let fixes = fixes.ok_or_else(|| Error::msg("an X server without XFIXES"))?;
-    let version = request(
-        &mut s,
-        &[fixes, FIXES_VERSION, 3, 0, 4, 0, 0, 0, 0, 0, 0, 0],
-    )?;
-    if u32::from_le_bytes([version[8], version[9], version[10], version[11]]) < 4 {
+fn hide_on(s: UnixStream) -> Result<Hidden> {
+    let mut x = Server::on(s)?;
+    let fixes = x.extension("XFIXES")?;
+    let version = x.ask(&[fixes, FIXES_VERSION, 3, 0, 4, 0, 0, 0, 0, 0, 0, 0])?;
+    if number(&version, 8) < Some(4) {
         return Err(Error::msg("an X server that cannot hide its pointer"));
     }
     let mut hide = vec![fixes, FIXES_HIDE_CURSOR, 2, 0];
-    hide.extend(root.to_le_bytes());
+    hide.extend(x.root.to_le_bytes());
     // It only answers if that went wrong; this one it always does.
     hide.extend([GET_INPUT_FOCUS, 0, 1, 0]);
-    request(&mut s, &hide)?;
-    Ok(Hidden { _conn: s })
+    x.ask(&hide)?;
+    Ok(Hidden { _conn: x.s })
+}
+
+/// What a window says it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The window of a program.
+    Normal,
+    /// A dialog, a splash screen, a box with tools.
+    Small,
+}
+
+/// An X11 program's window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Window {
+    /// What the compositor calls its app.
+    pub class: String,
+    pub title: String,
+    pub pid: Option<u32>,
+    /// It is made for one size.
+    pub fixed: bool,
+    /// Older programs don't say.
+    pub kind: Option<Kind>,
+    /// It belongs to another window.
+    pub belongs: bool,
+}
+
+/// The windows there are now. Only while the server runs ([`is_running`]).
+pub fn windows() -> Result<Vec<Window>> {
+    windows_on(connect()?)
+}
+
+fn windows_on(s: UnixStream) -> Result<Vec<Window>> {
+    let mut x = Server::on(s)?;
+    let list = x.atom("_NET_CLIENT_LIST")?;
+    let name = x.atom("_NET_WM_NAME")?;
+    let kind = x.atom("_NET_WM_WINDOW_TYPE")?;
+    let normal = x.atom("_NET_WM_WINDOW_TYPE_NORMAL")?;
+    // (Without it nothing is said about processes.)
+    let resources = x.extension("X-Resource").ok();
+    let all = numbers(&x.property(x.root, list)?);
+    let mut found = Vec::new();
+    for id in all {
+        // One that is gone by now is an error, and no window any more.
+        let mut look = || -> Result<Window> {
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            let class = x.property(id, WM_CLASS)?;
+            let mut title = x.property(id, name)?;
+            if title.is_empty() {
+                title = x.property(id, WM_NAME)?;
+            }
+            let kinds = numbers(&x.property(id, kind)?);
+            let hints = numbers(&x.property(id, WM_NORMAL_HINTS)?);
+            Ok(Window {
+                // "instance\0class\0"
+                class: text(class.split(|b| *b == 0).nth(1).unwrap_or_default()),
+                title: text(title.split(|b| *b == 0).next().unwrap_or_default()),
+                pid: resources.and_then(|r| x.process(r, id).ok().flatten()),
+                fixed: is_fixed(&hints),
+                kind: (!kinds.is_empty()).then(|| match kinds.contains(&normal) {
+                    true => Kind::Normal,
+                    false => Kind::Small,
+                }),
+                belongs: numbers(&x.property(id, WM_TRANSIENT_FOR)?)
+                    .first()
+                    .is_some_and(|w| *w != 0),
+            })
+        };
+        found.extend(look());
+    }
+    Ok(found)
+}
+
+/// `WM_NORMAL_HINTS`: flags, place, size, the smallest size, the largest.
+fn is_fixed(hints: &[u32]) -> bool {
+    match hints {
+        [flags, _, _, _, _, min_w, min_h, max_w, max_h, ..] => {
+            flags & SIZES == SIZES && *max_w > 0 && (min_w, min_h) == (max_w, max_h)
+        }
+        _ => false,
+    }
+}
+
+/// This session's.
+fn connect() -> Result<UnixStream> {
+    let display = std::env::var("DISPLAY").unwrap_or_default();
+    let path = socket(&display).ok_or_else(|| Error::msg("no X11 display"))?;
+    Ok(UnixStream::connect(path)?)
+}
+
+/// A connection to an X server.
+struct Server {
+    s: UnixStream,
+    root: u32,
+}
+
+impl Server {
+    fn on(mut s: UnixStream) -> Result<Self> {
+        s.set_read_timeout(Some(TIMEOUT))?;
+        s.set_write_timeout(Some(TIMEOUT))?;
+        // Little endian, protocol 11.0, no authorisation.
+        s.write_all(&[b'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0])?;
+        let mut head = [0u8; 8];
+        s.read_exact(&mut head)?;
+        let mut about = vec![0u8; 4 * usize::from(u16::from_le_bytes([head[6], head[7]]))];
+        s.read_exact(&mut about)?;
+        if head[0] != 1 {
+            return Err(Error::msg("the X server lets nobody in"));
+        }
+        let root = root_window(&about).ok_or_else(|| Error::msg("an X server without a screen"))?;
+        Ok(Self { s, root })
+    }
+
+    /// Ask for something that is answered.
+    fn ask(&mut self, bytes: &[u8]) -> Result<Vec<u8>> {
+        self.s.write_all(bytes)?;
+        loop {
+            let mut answer = vec![0u8; 32];
+            self.s.read_exact(&mut answer)?;
+            match answer[0] {
+                1 => {
+                    let more = 4 * u64::from(number(&answer, 4).unwrap_or_default());
+                    let got = (&self.s).take(more).read_to_end(&mut answer)?;
+                    return match got as u64 == more {
+                        true => Ok(answer),
+                        false => Err(Error::msg("the X server is gone")),
+                    };
+                }
+                0 => {
+                    let code = answer[1];
+                    return Err(Error::msg(format!("the X server says error {code}")));
+                }
+                // An event nobody asked for.
+                _ => {}
+            }
+        }
+    }
+
+    /// The number its requests begin with.
+    fn extension(&mut self, name: &str) -> Result<u8> {
+        let answer = self.ask(&named(QUERY_EXTENSION, name))?;
+        (answer[8] != 0)
+            .then_some(answer[9])
+            .ok_or_else(|| Error::msg(format!("an X server without {name}")))
+    }
+
+    fn atom(&mut self, name: &str) -> Result<u32> {
+        let answer = self.ask(&named(INTERN_ATOM, name))?;
+        number(&answer, 8).ok_or_else(|| Error::msg("an X server without names"))
+    }
+
+    /// Empty if the window doesn't have it.
+    fn property(&mut self, window: u32, name: u32) -> Result<Vec<u8>> {
+        let mut ask = vec![GET_PROPERTY, 0, 6, 0];
+        for n in [window, name, 0, 0, LONGEST] {
+            ask.extend(n.to_le_bytes());
+        }
+        let answer = self.ask(&ask)?;
+        // So many units of 8, 16 or 32 bits.
+        let len = number(&answer, 16).unwrap_or_default() as usize * usize::from(answer[1]) / 8;
+        Ok(answer[32..].iter().take(len).copied().collect())
+    }
+
+    /// The process of a window.
+    fn process(&mut self, resources: u8, window: u32) -> Result<Option<u32>> {
+        let mut ask = vec![resources, RES_CLIENT_IDS, 4, 0];
+        for n in [1, window, RES_PID] {
+            ask.extend(n.to_le_bytes());
+        }
+        // One answer: whose (two numbers), its length, and the number itself.
+        let answer = numbers(&self.ask(&ask)?[32..]);
+        Ok(match answer[..] {
+            [_, mask, 4, pid, ..] if mask & RES_PID != 0 && pid != 0 => Some(pid),
+            _ => None,
+        })
+    }
+}
+
+/// A request with a name in it.
+fn named(request: u8, name: &str) -> Vec<u8> {
+    let len = name.len().next_multiple_of(4);
+    let mut ask = vec![
+        request,
+        0,
+        2 + (len / 4) as u8,
+        0,
+        name.len() as u8,
+        0,
+        0,
+        0,
+    ];
+    ask.extend(name.as_bytes());
+    ask.resize(8 + len, 0);
+    ask
+}
+
+fn number(bytes: &[u8], at: usize) -> Option<u32> {
+    let four = bytes.get(at..at + 4)?;
+    Some(u32::from_le_bytes([four[0], four[1], four[2], four[3]]))
+}
+
+fn numbers(bytes: &[u8]) -> Vec<u32> {
+    (0..bytes.len() / 4)
+        .filter_map(|i| number(bytes, 4 * i))
+        .collect()
 }
 
 /// The first screen's root window, in what the server says about itself.
 fn root_window(about: &[u8]) -> Option<u32> {
     let vendor = usize::from(u16::from_le_bytes([*about.get(16)?, *about.get(17)?]));
     let (screens, formats) = (*about.get(20)?, usize::from(*about.get(21)?));
-    let at = 32 + vendor.next_multiple_of(4) + 8 * formats;
-    let root = about.get(at..at + 4)?;
-    (screens > 0).then(|| u32::from_le_bytes([root[0], root[1], root[2], root[3]]))
-}
-
-/// Ask for something that is answered with 32 bytes.
-fn request(s: &mut UnixStream, bytes: &[u8]) -> Result<[u8; 32]> {
-    s.write_all(bytes)?;
-    loop {
-        let mut answer = [0u8; 32];
-        s.read_exact(&mut answer)?;
-        match answer[0] {
-            1 => return Ok(answer),
-            0 => {
-                let code = answer[1];
-                return Err(Error::msg(format!("the X server says error {code}")));
-            }
-            // An event nobody asked for.
-            _ => {}
-        }
-    }
+    let root = number(about, 32 + vendor.next_multiple_of(4) + 8 * formats);
+    root.filter(|_| screens > 0)
 }
 
 #[cfg(test)]
@@ -122,8 +304,10 @@ mod tests {
     use crate::testutil::TempDir;
     use std::thread;
 
-    /// An X server that knows what is asked here, and what it was asked.
-    fn server(fixes: u8, version: u8, error: u8) -> (UnixStream, thread::JoinHandle<Vec<Vec<u8>>>) {
+    /// An X server that answers like this, and what it was asked.
+    fn serve(
+        mut answer: impl FnMut(&[u8]) -> Vec<u8> + Send + 'static,
+    ) -> (UnixStream, thread::JoinHandle<Vec<Vec<u8>>>) {
         let (ours, mut s) = UnixStream::pair().unwrap();
         let run = thread::spawn(move || {
             let mut asked = Vec::new();
@@ -143,25 +327,144 @@ mod tests {
                 let len = 4 * usize::from(u16::from_le_bytes([head[2], head[3]]));
                 let mut rest = vec![0u8; len - 4];
                 s.read_exact(&mut rest).unwrap();
-                asked.push([&head[..], &rest].concat());
-                let mut answer = vec![0u8; 32];
-                answer[0] = 1;
-                match (head[0], head[1]) {
-                    (QUERY_EXTENSION, _) => (answer[8], answer[9]) = (u8::from(fixes > 0), fixes),
-                    (f, FIXES_VERSION) if f == fixes => answer[8] = version,
-                    (f, _) if f == fixes && error == 0 => answer.clear(),
-                    (f, _) if f == fixes => (answer[0], answer[1]) = (0, error),
-                    // An event comes first.
-                    _ => answer.splice(..0, [34; 32]).for_each(drop),
-                }
+                let asks = [&head[..], &rest].concat();
                 // Whoever was told of an error may have hung up already.
-                if s.write_all(&answer).is_err() {
+                if s.write_all(&answer(&asks)).is_err() {
                     break;
                 }
+                asked.push(asks);
             }
             asked
         });
         (ours, run)
+    }
+
+    /// An answer: these numbers from byte 8 on, and what follows.
+    fn says(numbers: &[u32], more: &[u8]) -> Vec<u8> {
+        let mut a = vec![1, 0, 0, 0];
+        a.extend((more.len().div_ceil(4) as u32).to_le_bytes());
+        a.extend(numbers.iter().flat_map(|n| n.to_le_bytes()));
+        a.resize(32, 0);
+        a.extend(more);
+        a.resize(a.len().next_multiple_of(4), 0);
+        a
+    }
+
+    /// One that knows how to hide the pointer, or not.
+    fn server(fixes: u8, version: u8, error: u8) -> (UnixStream, thread::JoinHandle<Vec<Vec<u8>>>) {
+        serve(move |asks| match (asks[0], asks[1]) {
+            (QUERY_EXTENSION, _) => says(
+                &[u32::from_le_bytes([(fixes > 0).into(), fixes, 0, 0])],
+                &[],
+            ),
+            (f, FIXES_VERSION) if f == fixes => says(&[version.into()], &[]),
+            (f, _) if f == fixes && error == 0 => vec![],
+            (f, _) if f == fixes => {
+                let mut a = says(&[], &[]);
+                (a[0], a[1]) = (0, error);
+                a
+            }
+            // An event comes first.
+            _ => [vec![34; 32], says(&[], &[])].concat(),
+        })
+    }
+
+    /// Windows, as Steam, an old game and an installer have them.
+    #[test]
+    fn windows_say_what_they_are() {
+        const NAMES: [&str; 6] = [
+            "_NET_CLIENT_LIST",
+            "_NET_WM_NAME",
+            "_NET_WM_WINDOW_TYPE",
+            "_NET_WM_WINDOW_TYPE_NORMAL",
+            "_NET_WM_WINDOW_TYPE_DIALOG",
+            "",
+        ];
+        let atom = |name: &str| 500 + NAMES.iter().position(|n| *n == name).unwrap() as u32;
+        let words = |w: &[u32]| {
+            (
+                32,
+                w.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<u8>>(),
+            )
+        };
+        let text = |t: &str| (8, t.as_bytes().to_vec());
+        let hints = move |flags, min: [u32; 2], max: [u32; 2]| {
+            let mut h = [0; 18];
+            h[0] = flags;
+            (h[5], h[6], h[7], h[8]) = (min[0], min[1], max[0], max[1]);
+            words(&h)
+        };
+        let normal = words(&[atom("_NET_WM_WINDOW_TYPE_NORMAL")]);
+        let of = move |window: u32, name: u32| match (window, name) {
+            (0x4a5, n) if n == atom("_NET_CLIENT_LIST") => words(&[7, 8, 9, 10]),
+            (7, WM_CLASS) => text("steamwebhelper\0steam\0"),
+            (7, n) if n == atom("_NET_WM_NAME") => text("Steam – Anmelden"),
+            (7, WM_NAME) => text("?"),
+            (7, n) if n == atom("_NET_WM_WINDOW_TYPE") => normal.clone(),
+            (7, WM_NORMAL_HINTS) => hints(0x30, [700, 440], [700, 440]),
+            (8, WM_CLASS) => text("game.exe\0game.exe\0"),
+            (8, WM_NAME) => text("Red Alert\0"),
+            (8, WM_NORMAL_HINTS) => hints(0x30, [640, 480], [0, 0]),
+            (10, n) if n == atom("_NET_WM_WINDOW_TYPE") => {
+                words(&[atom("_NET_WM_WINDOW_TYPE_DIALOG")])
+            }
+            (10, WM_TRANSIENT_FOR) => words(&[8]),
+            (10, WM_NORMAL_HINTS) => hints(0x10, [300, 200], [300, 200]),
+            _ => (0, vec![]),
+        };
+        let (ours, run) = serve(move |asks| {
+            let n = |i: usize| number(asks, 4 * i).unwrap();
+            let name = || {
+                let len = usize::from(asks[4]);
+                std::str::from_utf8(&asks[8..8 + len]).unwrap()
+            };
+            match (asks[0], asks[1]) {
+                (QUERY_EXTENSION, _) => {
+                    assert_eq!(name(), "X-Resource");
+                    says(&[u32::from_le_bytes([1, 150, 0, 0])], &[])
+                }
+                (INTERN_ATOM, _) => says(&[atom(name())], &[]),
+                // Window 9 closes in this moment.
+                (GET_PROPERTY, _) if n(1) == 9 => {
+                    let mut a = says(&[], &[]);
+                    (a[0], a[1]) = (0, 3);
+                    a
+                }
+                (GET_PROPERTY, _) => {
+                    let (format, value) = of(n(1), n(2));
+                    let units = value.len() as u32 * 8 / u32::from(format).max(1);
+                    let mut a = says(&[1, 0, units], &value);
+                    a[1] = format;
+                    a
+                }
+                (150, RES_CLIENT_IDS) => {
+                    let pid = if n(2) == 7 { 4711 } else { 0 };
+                    says(&[1], &words(&[n(2), RES_PID, 4, pid]).1)
+                }
+                other => panic!("{other:?}"),
+            }
+        });
+        let found = windows_on(ours).unwrap();
+        let steam = Window {
+            class: "steam".into(),
+            title: "Steam – Anmelden".into(),
+            pid: Some(4711),
+            fixed: true,
+            kind: Some(Kind::Normal),
+            belongs: false,
+        };
+        let game = Window {
+            class: "game.exe".into(),
+            title: "Red Alert".into(),
+            ..Window::default()
+        };
+        let asks = Window {
+            kind: Some(Kind::Small),
+            belongs: true,
+            ..Window::default()
+        };
+        assert_eq!(found, [steam, game, asks]);
+        run.join().unwrap();
     }
 
     #[test]

@@ -37,6 +37,9 @@
 "CPU %1%   ·   %2": "CPU %1%   ·   %2"
 "No background apps": "没有后台应用"
 "Close all": "全部关闭"
+"Close %1?": "关闭 %1？"
+"%1 was opened from it and closes too.": "%1 由它打开，也会一起关闭。"
+"These were opened from it and close too: %1": "以下程序由它打开，也会一起关闭：%1"
 
 # ------- 应用商店
 "Installing %1%": "正在安装 %1%"

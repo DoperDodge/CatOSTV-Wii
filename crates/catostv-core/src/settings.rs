@@ -149,19 +149,11 @@ pub struct ShellContext<'a> {
     pub display: &'a DisplayPrefs,
     /// Catfyn accounts and the Home "Continue watching" row.
     pub media: &'a crate::fin::Media,
+    /// Every open window, and what the programs use.
+    pub running: &'a crate::running::Running,
 }
 
 impl ShellContext<'_> {
-    /// Indices (into `apps`) of running apps, in registry order.
-    pub fn running(&self) -> Vec<usize> {
-        self.apps
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.running)
-            .map(|(i, _)| i)
-            .collect()
-    }
-
     /// The preferred display while it is connected, with an enabled fallback.
     pub fn output(&self) -> Option<&Output> {
         self.video_outputs()
@@ -1450,6 +1442,7 @@ mod tests {
     ) -> ShellContext<'a> {
         ShellContext {
             media: &crate::fin::NO_MEDIA,
+            running: &crate::running::NOTHING,
             apps: &[],
             sys,
             prefs,

@@ -248,6 +248,11 @@ pub fn draw<H: Copy>(c: &Canvas<H>, name: &str, cx: f32, cy: f32, size: f32, col
                 c.segment(at(-0.35, 0.85), at(0.35, 0.85), w, color);
             }
         }
+        "window" => {
+            let (x0, y0) = at(-0.85, -0.7);
+            c.outline(c.r(x0, y0, 1.7 * u, 1.4 * u), 0.2 * u, w, color);
+            c.segment(at(-0.85, -0.25), at(0.85, -0.25), w, color);
+        }
         "play" => c.polygon(&[at(-0.45, -0.75), at(0.75, 0.0), at(-0.45, 0.75)], color),
         // The brand mark: a cat's head that is also a TV, the screen is the
         // face, two ears on top. "catfyn" puts a play triangle on

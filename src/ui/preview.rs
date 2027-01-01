@@ -12,7 +12,6 @@ use crate::theme;
 use crate::ui::shell::ShellView;
 use catostv_core::settings::ShellContext;
 use catostv_core::shell::{Shell, Target};
-use catostv_core::usage::Usage;
 use eframe::egui::{self, Color32, ColorImage, ImageData, Pos2, Rect, TextureId, vec2};
 use egui::epaint::{ClippedShape, ImageDelta, Mesh, Primitive, Shape, Vertex};
 use std::cell::RefCell;
@@ -39,7 +38,6 @@ pub fn view<R>(shell: &Shell, ctx: &ShellContext, now: f64, f: impl FnOnce(&Shel
         page_t: 1.0,
         shots: &none,
         thumbs: &thumbs,
-        usage: &Usage::default(),
         fin_cache: &cache,
         fin_wanted: &RefCell::default(),
         over_app: false,

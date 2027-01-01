@@ -6,6 +6,7 @@ use crate::display::DisplayPrefs;
 use crate::prefs::UiPrefs;
 use crate::settings::{AppView, SystemSnapshot};
 
+mod recents_flow;
 mod services_flow;
 mod wii_flow;
 
@@ -15,6 +16,7 @@ struct Fixture {
     prefs: UiPrefs,
     display: DisplayPrefs,
     media: crate::fin::Media,
+    running: crate::running::Running,
 }
 
 const RANDR: &str = "HDMI-A-1 \"Samsung (HDMI-A-1)\"\n  Enabled: yes\n  Modes:\n    1920x1080 px, 60.000000 Hz\n    3840x2160 px, 60.000000 Hz (preferred, current)\n    3840x2160 px, 30.000000 Hz\n  Scale: 1.000000\n";
@@ -66,11 +68,13 @@ impl Fixture {
             prefs: UiPrefs::default(),
             display: DisplayPrefs::default(),
             media: crate::fin::Media::default(),
+            running: Default::default(),
         }
     }
     fn ctx(&self) -> ShellContext<'_> {
         ShellContext {
             media: &self.media,
+            running: &self.running,
             apps: &self.apps,
             sys: &self.sys,
             prefs: &self.prefs,
@@ -1705,68 +1709,6 @@ fn a_click_on_the_volume_in_quick_settings_sets_it() {
     f.sys.volume = None;
     assert_eq!(s.pointer(level, true, &f.ctx()), []);
     assert!(matches!(s.overlay(), Some(Overlay::Quick { index: 0 })));
-}
-
-#[test]
-fn recents_resume_close_and_close_all() {
-    let mut f = Fixture::new();
-    f.apps[1].running = true;
-    f.apps[3].running = true;
-    let mut s = Shell::new();
-    press(&mut s, &f, &[Up, Right, Ok]);
-    assert_eq!(s.page, Page::Recents);
-    // Cards follow ctx.running(): [1, 3]; "Close all" sits under them.
-    assert_eq!(press(&mut s, &f, &[Ok]), vec![Effect::Resume(1)]);
-    assert_eq!(press(&mut s, &f, &[Right, Up, Ok]), vec![Effect::Close(3)]);
-    assert!(!s.recents_close);
-    // Right stops at the last card (Close all is not in the row).
-    assert!(press(&mut s, &f, &[Right]).is_empty());
-    assert_eq!(s.recents_index, 1);
-    // Card → Down → Close all.
-    assert_eq!(
-        press(&mut s, &f, &[Down, Ok]),
-        vec![Effect::Close(1), Effect::Close(3)]
-    );
-    // Up from Close all returns to the card.
-    press(&mut s, &f, &[Up]);
-    assert_eq!((s.recents_index, s.recents_close), (1, false));
-    // Card → X → top bar.
-    press(&mut s, &f, &[Up, Up]);
-    assert!(s.top_focus);
-    // Mouse: the X of card 0.
-    s.top_focus = false;
-    assert_eq!(
-        s.pointer(Target::RecentClose(0), true, &f.ctx()),
-        vec![Effect::Close(1)]
-    );
-    // Nothing running: Up reaches the top bar, nothing else happens.
-    f.apps[1].running = false;
-    f.apps[3].running = false;
-    s.top_focus = false;
-    assert!(press(&mut s, &f, &[Ok]).is_empty());
-    // When nothing is running (e.g. after clearing apps from recents),
-    // ESC / Back takes us back to Home.
-    assert_eq!(s.page, Page::Recents);
-    press(&mut s, &f, &[Back]);
-    assert_eq!(s.page, Page::Home);
-    assert!(!s.top_focus);
-}
-
-#[test]
-fn recents_esc_after_clearing_apps_goes_home() {
-    let mut f = Fixture::new();
-    f.apps[1].running = true;
-    let mut s = Shell::new();
-    s.open_page(Page::Recents);
-    s.top_focus = false;
-    // Down to Close all, Ok to close.
-    let effects = press(&mut s, &f, &[Down, Ok]);
-    assert_eq!(effects, vec![Effect::Close(1)]);
-    f.apps[1].running = false;
-    // After clearing apps from recents, typing ESC (Back) takes us back to Home.
-    press(&mut s, &f, &[Back]);
-    assert_eq!(s.page, Page::Home);
-    assert!(!s.top_focus);
 }
 
 #[test]

@@ -43,8 +43,10 @@ use crate::osk::{Edge, Osk, OskEvent};
 use crate::power::PowerAction;
 use crate::prefs;
 use crate::settings::{self, Category, RowId, RowKind, ShellContext};
+use recents::InRecents;
 
 mod hidden;
+pub mod recents;
 pub mod services;
 pub mod wii;
 
@@ -1060,6 +1062,12 @@ pub enum Overlay {
         id: String,
         index: usize,
     },
+    /// "Close Modrinth App?": what was opened from it ends with it. Cancel
+    /// (0) / Close (1).
+    CloseWith {
+        card: crate::desk::Card,
+        index: usize,
+    },
     KeyGuide,
     /// APKs found on USB drives; `len` is "Search again".
     ApkList {
@@ -1101,6 +1109,7 @@ impl Overlay {
             | Overlay::Service { index, .. }
             | Overlay::StoreChoice { index }
             | Overlay::RepairConfirm { index }
+            | Overlay::CloseWith { index, .. }
             | Overlay::ApkList { index }
             | Overlay::KdeDevice { index, .. }
             | Overlay::QuickNetwork { index }
@@ -1155,7 +1164,7 @@ pub enum Target {
     SettingsLevel(usize, u8),
     /// One of the accent colours (an index into them) in that row.
     SettingsColour(usize, usize),
-    /// Recents: card `i` (an index into the running apps) …
+    /// Recents: card `i` …
     RecentCard(usize),
     /// … its close (X) button …
     RecentClose(usize),
@@ -1225,6 +1234,10 @@ pub enum Effect {
     Resume(usize),
     ResumeNowPlaying(crate::playback::Source),
     Close(usize),
+    /// The same with one window ([`crate::windows::Window::id`]).
+    ShowWindow(u64),
+    /// Its program may ask something first, and stay.
+    CloseWindow(u64),
     /// Close, then launch again once it has exited.
     Restart(usize),
     /// Remove a Flatpak / Android app (index into `ctx.apps`).
@@ -1470,13 +1483,7 @@ pub struct Shell {
     pub search_osk: Osk,
     pub search_focus: SearchFocus,
     pub search_index: usize,
-    /// Recents: focused card (index into [`ShellContext::running`]); the
-    /// card count itself means "Close all".
-    pub recents_index: usize,
-    /// Recents: the focused card's close (X) button is focused.
-    pub recents_close: bool,
-    /// The card to return to from "Close all" (Up).
-    pub recents_card: usize,
+    pub recents: recents::Recents,
     /// Quick settings were opened from inside an app: closing them with
     /// Back goes back into that app, and a row of controls for
     /// that app sits at the top: back, full screen, close.
@@ -1605,9 +1612,7 @@ impl Shell {
             search_osk: Osk::new(false, "Search"),
             search_focus: SearchFocus::Keyboard,
             search_index: 0,
-            recents_index: 0,
-            recents_close: false,
-            recents_card: 0,
+            recents: recents::Recents::default(),
             quick_over_app: false,
             volume: None,
             quick_app: None,
@@ -1792,11 +1797,7 @@ impl Shell {
                 self.wii_pages.clear();
             }
             Page::Store => self.store_grid = false,
-            Page::Recents => {
-                self.recents_index = 0;
-                self.recents_close = false;
-                self.recents_card = 0;
-            }
+            Page::Recents => self.recents = recents::Recents::default(),
             Page::Home | Page::Apps => {}
         }
     }
@@ -1855,7 +1856,9 @@ impl Shell {
             // While a folder loads, keep the row index (Back restores it).
             Overlay::ApkList { .. } if matches!(self.apks, Scan::Busy) => usize::MAX,
             Overlay::ApkList { .. } => self.apks.items().len().max(1),
-            Overlay::StoreChoice { .. } | Overlay::RepairConfirm { .. } => 2,
+            Overlay::StoreChoice { .. }
+            | Overlay::RepairConfirm { .. }
+            | Overlay::CloseWith { .. } => 2,
             Overlay::WifiPassword { .. }
             | Overlay::DebugPassword { .. }
             | Overlay::EthField { .. }
@@ -2023,15 +2026,10 @@ impl Shell {
             self.search_focus = SearchFocus::Keyboard;
         }
         self.search_index = self.search_index.min(n_hits.saturating_sub(1));
-        let n_recent = ctx.running().len();
-        // n_recent itself is the "Close all" button (only when there are apps).
-        self.recents_index = self.recents_index.min(n_recent);
-        if self.recents_index >= n_recent {
-            self.recents_close = false;
-        }
+        self.recents.follow(&ctx.running.cards);
         // Nothing to focus on an empty Recents page: focus stays in
         // the top bar, so Down never leaves you on a blank page.
-        if n_recent == 0 && self.page == Page::Recents && !self.top_focus {
+        if ctx.running.cards.is_empty() && self.page == Page::Recents && !self.top_focus {
             self.top_focus = true;
             self.top_index = top_index_of(Page::Recents);
         }
@@ -2620,20 +2618,21 @@ impl Shell {
                 true
             }
             Target::RecentCard(i) | Target::RecentClose(i)
-                if self.page == Page::Recents && i < ctx.running().len() =>
+                if self.page == Page::Recents && i < ctx.running.cards.len() =>
             {
                 self.top_focus = false;
-                self.recents_index = i;
-                self.recents_close = matches!(target, Target::RecentClose(_));
+                self.recents.card = i;
+                self.recents.on = match target {
+                    Target::RecentClose(_) => InRecents::Close,
+                    _ => InRecents::Card,
+                };
                 true
             }
-            Target::RecentCloseAll if self.page == Page::Recents && !ctx.running().is_empty() => {
+            Target::RecentCloseAll
+                if self.page == Page::Recents && !ctx.running.cards.is_empty() =>
+            {
                 self.top_focus = false;
-                if self.recents_index < ctx.running().len() {
-                    self.recents_card = self.recents_index;
-                }
-                self.recents_index = ctx.running().len();
-                self.recents_close = false;
+                self.recents.on = InRecents::CloseAll;
                 true
             }
             Target::Grid(i) if self.page == Page::Apps && i < ctx.apps.len() => {
@@ -2720,7 +2719,7 @@ impl Shell {
                     self.page == Page::Home && !ctx.media.now_playing.is_empty();
             }
             Action::Back => {
-                if self.page == Page::Recents && ctx.running().is_empty() {
+                if self.page == Page::Recents && ctx.running.cards.is_empty() {
                     self.go_home();
                 } else {
                     self.top_focus = false;
@@ -2872,62 +2871,6 @@ impl Shell {
             // opens its options.
             Action::OkLong if n_apps > 0 => self.moving = true,
             Action::Options => self.open_app_options(self.rail_index, ctx, true),
-            _ => {}
-        }
-        vec![]
-    }
-
-    /// Recents: a sliding row of running-app cards, an X above each card
-    /// and a big "Close all" button centred under the row.
-    /// Up from a card focuses its X, Up from the X reaches
-    /// the top bar; Down from a card reaches Close all, Up comes back.
-    fn handle_recents(&mut self, action: Action, ctx: &ShellContext) -> Vec<Effect> {
-        let running = ctx.running();
-        let n = running.len();
-        let to_top = |s: &mut Self| {
-            s.top_focus = true;
-            s.top_index = top_index_of(Page::Recents);
-        };
-        if n == 0 {
-            match action {
-                Action::Up => to_top(self),
-                Action::Back => self.go_home(),
-                _ => {}
-            }
-            return vec![];
-        }
-        self.recents_card = self.recents_card.min(n - 1);
-        if self.recents_index >= n {
-            match action {
-                Action::Ok | Action::OkLong => {
-                    return running.into_iter().map(Effect::Close).collect();
-                }
-                Action::Up => {
-                    self.recents_index = self.recents_card;
-                    self.recents_close = false;
-                }
-                Action::Back => self.go_home(),
-                _ => {}
-            }
-            return vec![];
-        }
-        match action {
-            Action::Left if self.recents_index > 0 => self.recents_index -= 1,
-            Action::Right if self.recents_index + 1 < n => self.recents_index += 1,
-            Action::Up if !self.recents_close => self.recents_close = true,
-            Action::Up => to_top(self),
-            Action::Down if self.recents_close => self.recents_close = false,
-            Action::Down => {
-                self.recents_card = self.recents_index;
-                self.recents_index = n;
-            }
-            Action::Ok | Action::OkLong if self.recents_close => {
-                self.recents_close = false;
-                return vec![Effect::Close(running[self.recents_index])];
-            }
-            Action::Ok => return vec![Effect::Resume(running[self.recents_index])],
-            Action::Options => self.open_app_options(running[self.recents_index], ctx, false),
-            Action::Back => self.go_home(),
             _ => {}
         }
         vec![]
@@ -3650,6 +3593,9 @@ impl Shell {
         if matches!(self.overlay(), Some(Overlay::Service { .. })) {
             return self.handle_service(action, ctx);
         }
+        if matches!(self.overlay(), Some(Overlay::CloseWith { .. })) {
+            return self.handle_close_with(action, ctx);
+        }
         let len = match self.overlays.last() {
             Some(o) => self.overlay_len(o, ctx),
             None => return vec![],
@@ -3699,6 +3645,7 @@ impl Shell {
             | Overlay::HiddenApps { .. }
             | Overlay::HiddenAppOptions { .. }
             | Overlay::Service { .. }
+            | Overlay::CloseWith { .. }
             | Overlay::Wii(_) => vec![],
             Overlay::Quick { index } => {
                 let off = if self.quick_over_app {

@@ -55,6 +55,7 @@ impl World {
     fn ctx(&self) -> ShellContext<'_> {
         ShellContext {
             media: &self.media,
+            running: &catostv_core::running::NOTHING,
             apps: &self.apps,
             sys: &self.sys,
             prefs: &self.prefs,

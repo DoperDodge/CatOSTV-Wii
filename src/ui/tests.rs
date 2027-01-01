@@ -69,6 +69,7 @@ impl World {
             prefs: &self.prefs,
             display: &self.display,
             media: &self.media,
+            running: &catostv_core::running::NOTHING,
         };
         let r = f(&mut shell, &ctx);
         shell.clamp(&ctx);
@@ -88,6 +89,7 @@ impl World {
             prefs: &self.prefs,
             display: &self.display,
             media: &self.media,
+            running: &catostv_core::running::NOTHING,
         };
         self.hits = self.stage.play(secs, |c, now| {
             let mut c = c.clone();

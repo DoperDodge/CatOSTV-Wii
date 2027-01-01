@@ -21,7 +21,7 @@ use catostv_core::apps::{self, AppEntry, AppSource};
 use catostv_core::audio::{self, VolumeState};
 use catostv_core::bluetooth::{self, Device};
 use catostv_core::catos_apps::{self, App as CatosApp};
-use catostv_core::desk::{self, Screen};
+use catostv_core::desk::{self, Place, Screen};
 use catostv_core::display::{self, DisplayPrefs};
 use catostv_core::fin::{self, Fin, FinEffect};
 use catostv_core::first_party;
@@ -32,18 +32,22 @@ use catostv_core::jellyfin::{self as jf, Item};
 use catostv_core::key_mapper;
 use catostv_core::lifecycle::{AppManager, AppState, LaunchResult, LifecycleEvent};
 use catostv_core::net::{self, WifiNetwork};
+use catostv_core::playback::Source;
 use catostv_core::prefs::{self, UiPrefs};
 use catostv_core::process::{Cmd, Runner, SystemRunner, find_executable};
 use catostv_core::providers::website;
+use catostv_core::running::{self, Running};
 use catostv_core::settings::{AppView, RemoteInfo, ShellContext, SystemSnapshot};
 use catostv_core::shell::services::ServiceEffect;
 use catostv_core::shell::wii::{RUMBLE_MS, WiiEffect, WiiWatch};
 use catostv_core::shell::{Effect, Page, Shell, StoreItem, StoreJob, Target};
+use catostv_core::usage::{Sampler, Usage};
 use catostv_core::wiimote::button::Button;
 use catostv_core::wiimote::pairing::PairEvent;
 use catostv_core::wiimote::status::{self as wii_status, Control};
 use catostv_core::windows::{Act, Window};
 use catostv_core::wlpointer::PAGE_STEP;
+use catostv_core::x11;
 use catostv_core::{
     android, cec, compositor, cursor, desktop, env, hands, idle, kdeconnect, keyboard, power,
     remote, uinput, wait,
@@ -84,7 +88,9 @@ enum Msg {
     AppUpdatesDone(Result<(), String>),
     /// A fresh Recents preview of an app: app id, the capture and
     /// its blurred copy.
-    Thumb(String, String, String),
+    /// A new preview for Recents: of what, the picture, and its blurred copy.
+    Thumb(Place, String, String),
+    Usage(Usage),
     /// The app in front closed its window (it is on its way out).
     AppWindowGone(String),
     /// CatosTV switched to an app: its launch screen is done.
@@ -215,6 +221,9 @@ struct Watch {
     foreground: Option<String>,
     /// What is known about the apps' windows.
     apps: Arc<Vec<desk::App>>,
+    /// The windows there are, and what was in front last, for Recents.
+    open: Vec<desk::Open>,
+    used: Vec<Place>,
     /// The app started last, and when: its window may be called anything.
     starting: Option<(String, Instant)>,
     /// Mouse mode was on when the app was last in front (Back in the app
@@ -427,9 +436,11 @@ fn spawn_app_watcher(
         let mut last_android_display_check = None::<Instant>;
         let mut android_display_changed = false;
         let mut last_thumb: Option<Instant> = None;
-        // The app the captures are for, and since when it is in front.
-        let mut thumb_app: Option<(String, Instant)> = None;
-        let mut generation: HashMap<String, u32> = HashMap::new();
+        // What the captures are of, and since when it is in front.
+        let mut thumb_of: Option<(Place, Instant)> = None;
+        let mut generation: HashMap<Place, u32> = HashMap::new();
+        // (Those of an earlier run: their windows have other numbers now.)
+        let _ = std::fs::remove_dir_all(shots_dir());
         // A capture is under way (its own thread: at 4K it takes about a
         // second, and this loop must notice leaving an app meanwhile).
         let capturing = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -496,6 +507,23 @@ fn spawn_app_watcher(
             } else {
                 (None, vec![])
             };
+            // (Without the lock: the X server may take its time.)
+            if lock(&screen).desk.asks() {
+                let running = x11::is_running(Path::new("/proc"));
+                let all = running.then(|| x11::windows().ok()).flatten();
+                lock(&screen).desk.hears(all.as_deref().unwrap_or_default());
+            }
+            let (open, used) = {
+                let desk = &lock(&screen).desk;
+                (desk.open().to_vec(), desk.used().to_vec())
+            };
+            {
+                let mut w = lock(&watch);
+                if (&w.open, &w.used) != (&open, &used) {
+                    (w.open, w.used) = (open, used);
+                    ctx.request_repaint();
+                }
+            }
             let mut gone = None;
             for event in news {
                 match event {
@@ -898,27 +926,29 @@ fn spawn_app_watcher(
                 ctx.request_repaint();
                 continue;
             }
-            // Recents preview of the app in front: a small
+            // Recents preview of the window in front: a small
             // screenshot every few seconds while CatosTV itself is hidden
             // (so a capture never shows CatosTV), plus a blurred copy for
             // the Recents backdrop. Android apps are named by the package
             // Android shows, so each Android app gets its own preview.
-            let id = if android_front {
+            let place = if android_front {
                 android::read_top()
                     .filter(|t| !android::is_android_home(t))
                     .map(|t| format!("android-{}", catostv_core::apps::slug(&t)))
+                    .filter(|id| !known(&apps, id).hidden)
+                    .map(Place::App)
             } else {
-                fg
+                lock(&screen).desk.front_card(&apps)
             };
-            let Some(id) = id else { continue };
+            let Some(place) = place else { continue };
             if !hidden {
-                thumb_app = None;
-            } else if thumb_app.as_ref().is_none_or(|(a, _)| *a != id) {
-                // A different app in front: its first capture comes soon.
-                thumb_app = Some((id.clone(), Instant::now()));
+                thumb_of = None;
+            } else if thumb_of.as_ref().is_none_or(|(of, _)| *of != place) {
+                // Something else in front: its first capture comes soon.
+                thumb_of = Some((place.clone(), Instant::now()));
                 last_thumb = None;
             }
-            let settled = thumb_app
+            let settled = thumb_of
                 .as_ref()
                 .is_some_and(|(_, since)| since.elapsed() >= THUMB_FIRST);
             if !appliance
@@ -930,21 +960,10 @@ fn spawn_app_watcher(
                 continue;
             }
             last_thumb = Some(Instant::now());
-            let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") else {
-                continue;
-            };
-            let dir = PathBuf::from(dir).join("catostv-recents");
-            let _ = std::fs::create_dir_all(&dir);
-            let g = generation.entry(id.clone()).or_insert(0);
+            let _ = std::fs::create_dir_all(shots_dir());
+            let g = generation.entry(place.clone()).or_insert(0);
             *g = g.wrapping_add(1);
-            let shot = dir
-                .join(format!("{id}-{}.png", *g % 2))
-                .to_string_lossy()
-                .into_owned();
-            let blur = dir
-                .join(format!("{id}-{}-blur.png", *g % 2))
-                .to_string_lossy()
-                .into_owned();
+            let [shot, blur] = shots(&place, *g % 2);
             let cmd = Cmd::new("grim")
                 .args(["-s", "0.25", "-l", "1", "-t", "png", &shot])
                 .timeout(Duration::from_secs(5));
@@ -954,7 +973,7 @@ fn spawn_app_watcher(
                 if SystemRunner.run(&cmd).is_ok_and(|o| o.success())
                     && catostv::images::blurred_copy(&shot, &blur)
                 {
-                    let _ = tx.send(Msg::Thumb(id, shot, blur));
+                    let _ = tx.send(Msg::Thumb(place, shot, blur));
                     ctx.request_repaint();
                 }
                 capturing.store(false, std::sync::atomic::Ordering::Release);
@@ -967,6 +986,24 @@ fn spawn_app_watcher(
     {
         eprintln!("catostv-shell: could not start the app watcher: {e}");
     }
+}
+
+/// The previews for Recents.
+fn shots_dir() -> PathBuf {
+    catostv_core::env::runtime_dir().join("catostv-recents")
+}
+
+/// The two pictures of one of them. (A new one never overwrites the one that
+/// is on screen: they take turns.)
+fn shots(place: &Place, turn: u32) -> [String; 2] {
+    let name = match place {
+        Place::Window(id) => format!("window-{id}"),
+        Place::App(id) => id.clone(),
+    };
+    ["", "-blur"].map(|kind| {
+        let file = shots_dir().join(format!("{name}-{turn}{kind}.png"));
+        file.to_string_lossy().into_owned()
+    })
 }
 
 /// The first key, click or movement lights a dark display. swayidle does that
@@ -1013,11 +1050,11 @@ struct ShellApp {
     updates_checked_at: Option<Instant>,
     catos_apps_checked_at: Option<Instant>,
     update_notice: String,
-    /// Recents previews: app id → (capture, blurred copy).
-    thumbs: HashMap<String, (String, String)>,
-    /// CPU/memory per app for Recents, sampled while it is open.
-    usage: catostv_core::usage::Usage,
-    sampler: catostv_core::usage::Sampler,
+    /// Recents previews: (capture, blurred copy).
+    thumbs: HashMap<Place, (String, String)>,
+    /// What is open. What it uses is measured while Recents is shown.
+    running: Running,
+    sampler: Arc<Mutex<Sampler>>,
     usage_at: Option<Instant>,
     shell: Shell,
     mapper: InputMapper,
@@ -1404,8 +1441,8 @@ impl ShellApp {
             update_notice: String::new(),
             kde_named: false,
             thumbs: HashMap::new(),
-            usage: Default::default(),
-            sampler: catostv_core::usage::Sampler::new(),
+            running: Running::default(),
+            sampler: Default::default(),
             usage_at: None,
             mapper: InputMapper::new(),
             pointer: Pointer::new(),
@@ -1946,6 +1983,26 @@ impl ShellApp {
                         if self.android_running.contains(package)),
             })
             .collect()
+    }
+
+    /// The apps as they are now, and with them what is open.
+    fn look_around(&mut self) -> Vec<AppView> {
+        let views = self.views();
+        self.running.cards = {
+            let w = lock(&self.watch);
+            desk::cards(&w.open, &w.used, &w.apps, &views)
+        };
+        // Previews go with what they show.
+        let cards = &self.running.cards;
+        let gone = |place: &Place| !cards.iter().any(|c| c.place == *place);
+        for (place, (shot, blur)) in self.thumbs.extract_if(|place, _| gone(place)) {
+            self.images.forget(&shot);
+            self.images.forget(&blur);
+            for file in [0, 1].map(|turn| shots(&place, turn)).concat() {
+                let _ = std::fs::remove_file(file);
+            }
+        }
+        views
     }
 
     /// Quick settings over the app in front, with that app's controls.
@@ -2980,6 +3037,28 @@ impl ShellApp {
                 } else {
                     self.show_toast(ctx, &format!("{} is in its own window", app.name));
                 }
+            }
+            Effect::ShowWindow(id) => {
+                let place = Place::Window(id);
+                let Some(card) = self.running.cards.iter().find(|c| c.place == place) else {
+                    return;
+                };
+                let entry = card.entry.and_then(|i| self.apps.get(i));
+                let app = match (entry, Source::from_window(&card.class)) {
+                    // CatosTV's own players go by their own name.
+                    (Some(app), _) if !app.is_builtin() => app.id.clone(),
+                    (_, Some(player)) => player.window().into(),
+                    _ => card.app.clone(),
+                };
+                self.set_front(Some(app.clone()));
+                self.show_window(id, app);
+            }
+            Effect::CloseWindow(id) => {
+                let screen = self.screen.clone();
+                self.jobs.spawn(move || {
+                    lock(&screen).act(id, Act::Close);
+                    Msg::Nothing
+                });
             }
             Effect::Close(i) => {
                 let Some(app) = self.apps.get(i).cloned() else {
@@ -4485,10 +4564,11 @@ impl ShellApp {
                         .is_some_and(|deadline| at < deadline)
                 {
                     self.last_input = Instant::now();
-                    let views = self.views();
+                    let views = self.look_around();
                     let media = self.visible_media();
                     let sctx = ShellContext {
                         apps: &views,
+                        running: &self.running,
                         sys: &self.sys,
                         prefs: &self.prefs,
                         display: &self.display,
@@ -4529,10 +4609,11 @@ impl ShellApp {
             Msg::Ipc(ShellCommand::WiiButton(button, down), _) => {
                 self.last_input = Instant::now();
                 let over = self.under_hand();
-                let views = self.views();
+                let views = self.look_around();
                 let media = self.visible_media();
                 let sctx = ShellContext {
                     apps: &views,
+                    running: &self.running,
                     sys: &self.sys,
                     prefs: &self.prefs,
                     display: &self.display,
@@ -5004,9 +5085,10 @@ impl ShellApp {
                     self.shell.go_home();
                 }
             }
-            Msg::Thumb(id, shot, blur) => {
+            Msg::Usage(usage) => self.running.usage = usage,
+            Msg::Thumb(place, shot, blur) => {
                 // Same file names alternate: drop the old pictures first.
-                if let Some((s, b)) = self.thumbs.insert(id, (shot.clone(), blur.clone())) {
+                if let Some((s, b)) = self.thumbs.insert(place, (shot.clone(), blur.clone())) {
                     self.images.forget(&s);
                     self.images.forget(&b);
                 }
@@ -5368,10 +5450,11 @@ impl ShellApp {
         self.refresh_home_media();
         // A phone asking to pair gets a pop-up right away.
         {
-            let views = self.views();
+            let views = self.look_around();
             let media = self.visible_media();
             let sctx = ShellContext {
                 apps: &views,
+                running: &self.running,
                 sys: &self.sys,
                 prefs: &self.prefs,
                 display: &self.display,
@@ -5900,10 +5983,11 @@ impl eframe::App for ShellApp {
         }
         let mut effects = Vec::new();
         {
-            let views = self.views();
+            let views = self.look_around();
             let media = self.visible_media();
             let sctx = ShellContext {
                 apps: &views,
+                running: &self.running,
                 sys: &self.sys,
                 prefs: &self.prefs,
                 display: &self.display,
@@ -6065,11 +6149,12 @@ impl eframe::App for ShellApp {
             self.restart_after_update = None;
             self.apply(&ctx, Effect::RestartShell);
         }
-        let views = self.views();
+        let views = self.look_around();
         self.tick_home_bg(&ctx);
         let media = self.visible_media();
         let sctx = ShellContext {
             apps: &views,
+            running: &self.running,
             sys: &self.sys,
             prefs: &self.prefs,
             display: &self.display,
@@ -6116,15 +6201,10 @@ impl eframe::App for ShellApp {
                 .usage_at
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
         {
-            let packages: Vec<(String, String)> = self
-                .apps
-                .iter()
-                .filter_map(|a| match &a.source {
-                    AppSource::Android { package } => Some((a.id.clone(), package.clone())),
-                    _ => None,
-                })
-                .collect();
-            self.usage = self.sampler.sample(&packages);
+            let known = running::known(&self.running.cards, &views);
+            let sampler = self.sampler.clone();
+            self.jobs
+                .spawn(move || Msg::Usage(lock(&sampler).sample(&known)));
             self.usage_at = Some(now);
             ctx.request_repaint_after(Duration::from_secs(2));
         }
@@ -6134,7 +6214,6 @@ impl eframe::App for ShellApp {
             &c,
             &ShellView {
                 thumbs: &self.thumbs,
-                usage: &self.usage,
                 shots: &self.store_shots,
                 fin_cache: &self.fin_images,
                 fin_wanted: &self.fin_wanted,

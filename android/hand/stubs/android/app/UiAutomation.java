@@ -22,4 +22,6 @@ public final class UiAutomation {
     public native java.util.List<android.view.accessibility.AccessibilityWindowInfo> getWindows();
 
     public native android.view.accessibility.AccessibilityNodeInfo findFocus(int kind);
+
+    public native boolean clearCache();
 }

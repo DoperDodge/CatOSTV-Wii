@@ -19,11 +19,11 @@ flock 9 9>&9
   ime list -s
   settings get secure default_input_method
 } >$KEYBOARDS
-for keyboard in $(ime list -s); do
-  ime disable "$keyboard" >/dev/null
-done
+# The helper does this once more whenever Android switches one on again.
+OFF='for keyboard in $(ime list -s); do ime disable "$keyboard"; done >/dev/null'
+eval "$OFF"
 
-CLASSPATH=$TMP/catostv-hand.jar app_process /system/bin catostv.Hand
+CLASSPATH=$TMP/catostv-hand.jar app_process /system/bin catostv.Hand "$OFF"
 
 used=null
 while read -r keyboard; do

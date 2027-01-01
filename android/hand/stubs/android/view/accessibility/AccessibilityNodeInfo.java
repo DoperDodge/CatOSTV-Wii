@@ -13,6 +13,10 @@ public class AccessibilityNodeInfo {
 
     public native AccessibilityNodeInfo getChild(int i);
 
+    public native AccessibilityNodeInfo getParent();
+
+    public native int getWindowId();
+
     public native int getDrawingOrder();
 
     public native void getBoundsInScreen(android.graphics.Rect bounds);

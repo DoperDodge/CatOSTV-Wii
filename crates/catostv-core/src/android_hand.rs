@@ -223,6 +223,15 @@ impl Reach {
         out
     }
 
+    /// OK of a remote was let go of, without a hand: the helper sees to the
+    /// text box that this may have led to, too.
+    pub fn ok(&self) -> Vec<Do> {
+        match self.ready && self.keyboard.is_none() {
+            true => vec![Do::Say("ok".into())],
+            false => Vec::new(),
+        }
+    }
+
     /// The keyboard is there now, or nowhere.
     pub fn keyboard(&mut self, at: Option<Spot>, now: f64) -> Vec<Do> {
         let mut out = Vec::new();
@@ -667,6 +676,19 @@ mod tests {
         for at in [Some((0.5, 0.5)), None] {
             assert_eq!(r.finger(1, at, 1.0), [Do::Finger(1, at)]);
         }
+    }
+
+    #[test]
+    fn a_remotes_ok_may_lead_to_a_text_box_too() {
+        let mut r = Reach::default();
+        assert_eq!(r.ok(), []);
+        r.heard("ready", 0.0);
+        assert_eq!(r.ok(), [say("ok")]);
+        // The keyboard's own keys are no business of the app's.
+        r.keyboard(Some([0.12, 0.58, 0.88, 0.97]), 0.1);
+        assert_eq!(r.ok(), []);
+        r.keyboard(None, 0.2);
+        assert_eq!(r.ok(), [say("ok")]);
     }
 
     #[test]

@@ -479,7 +479,12 @@ impl Sink for Tv {
             Out::MouseMode(on) => cursor::set_on(on),
             Out::Keyboard => self.draw(&News::Keyboard(None)),
             Out::MouseEnds => cursor::end(),
-            Out::Key { code, down } => self.key(code, down),
+            Out::Key { code, down } => {
+                self.key(code, down);
+                if self.android && code == KEY_ENTER && !down {
+                    self.reach(|r, _| r.ok());
+                }
+            }
             Out::Mouse { button, down } => {
                 if button == MouseButton::Left && down {
                     self.draw(&News::Click);

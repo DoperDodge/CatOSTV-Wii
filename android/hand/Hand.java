@@ -15,7 +15,9 @@ import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
+import android.view.inputmethod.InputMethodManager;
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.util.ArrayList;
@@ -37,6 +39,8 @@ import java.util.Set;
  * <p>It also tells when a press led to a text box, for CatosTV's keyboard: that one works with a
  * hand, Android TV's own does not.
  *
+ * <p>Its argument is the command that switches Android's own keyboards off.
+ *
  * <p>It is started by CatosTV while a hand is used in Android
  * (/usr/local/lib/catostv/android-hand), as the user "shell", and ends with its input. It knows
  * places and nothing else: no text of an app is read, kept or passed on.
@@ -52,6 +56,7 @@ import java.util.Set;
  *   drag N X Y  it is here now (after "held N list")
  *   drop N      A is let go of
  *   touch N X Y   a finger touches the screen there, without any help
+ *   ok          a remote's OK was pressed without a hand
  * </pre>
  *
  * Out:
@@ -94,8 +99,20 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
     /** A text box that gets the focus so long after a press (milliseconds) gets it by that press. */
     private static final long WRITES = 3000;
 
+    /**
+     * Each thing in a web page costs a question, and the page says nothing by itself. So all of it
+     * is gone through only so long after a press and after the time before, and only for so long
+     * (milliseconds).
+     */
+    private static final long SEARCHES = 750;
+
+    private static final long SEARCH = 300;
+
     /** What a list of Android TV's toolkit says it is. */
     private static final String LIST = "android.widget.GridView";
+
+    /** What a web page in an app says it is. */
+    private static final String WEB_PAGE = "android.webkit.WebView";
 
     private static final int EVENTS =
             AccessibilityEvent.TYPE_WINDOWS_CHANGED
@@ -234,6 +251,11 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
 
     private final UiAutomation ui;
     private final PackageManager packages;
+    private final InputMethodManager keyboards;
+
+    /** The command that switches them off. */
+    private final String off;
+
     private final Handler handler;
     private final Rect screen;
 
@@ -261,6 +283,12 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
     /** The text box that CatosTV's keyboard writes in. */
     private AccessibilityNodeInfo box;
 
+    /** The one that had the focus when this looked last. */
+    private AccessibilityNodeInfo last;
+
+    /** When all of a web page is gone through again at the earliest. */
+    private long searches;
+
     /** Somebody will have another look at it. */
     private boolean asks;
 
@@ -282,7 +310,8 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
         info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
         ui.setServiceInfo(info);
 
-        Hand hand = new Hand(ui, packages);
+        InputMethodManager keyboards = context.getSystemService(InputMethodManager.class);
+        Hand hand = new Hand(ui, packages, keyboards, args[0]);
         ui.setOnAccessibilityEventListener(hand);
         Thread reader = new Thread(() -> read(hand), "input");
         reader.setDaemon(true);
@@ -313,9 +342,12 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
         System.out.flush();
     }
 
-    private Hand(UiAutomation ui, PackageManager packages) {
+    private Hand(
+            UiAutomation ui, PackageManager packages, InputMethodManager keyboards, String off) {
         this.ui = ui;
         this.packages = packages;
+        this.keyboards = keyboards;
+        this.off = off;
         handler = new Handler(Looper.getMainLooper());
         screen = new Rect();
         Display display = android.hardware.display.DisplayManagerGlobal.getInstance().getRealDisplay(0);
@@ -332,8 +364,8 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
                 () -> {
                     if (source != null && source.isEditable()) {
                         // By OK on any remote.
-                        press = new Press(null, null);
-                        box = null;
+                        last = source;
+                        press(null);
                     }
                     stale = true;
                     look();
@@ -343,7 +375,7 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
 
     private void heard(String[] words) {
         try {
-            int n = Integer.parseInt(words[1]);
+            int n = words.length > 1 ? Integer.parseInt(words[1]) : 0;
             switch (words[0]) {
                 case "at":
                     hands.put(n, place(words));
@@ -363,6 +395,9 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
                     break;
                 case "touch":
                     press(place(words));
+                    break;
+                case "ok":
+                    press(null);
                     break;
                 case "click":
                     AccessibilityNodeInfo node = aims.remove(n);
@@ -462,11 +497,36 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
         return null;
     }
 
-    /** A is pressed there. What was written in so far counts only if this leads to it again. */
+    /**
+     * A is pressed there (or OK, and nobody knows where). What was written in so far counts only if
+     * this leads to it again.
+     */
     private void press(float[] at) {
-        press = new Press(at, focused());
+        keyboardsOff();
+        press = new Press(at, at == null ? null : focused(null, false));
         box = null;
+        searches = SystemClock.uptimeMillis() + SEARCHES;
         write();
+    }
+
+    /**
+     * Android's own keyboards are off while this runs, but Android switches one on again whenever
+     * it finds none, which it does at the end of any app.
+     */
+    private void keyboardsOff() {
+        if (keyboards.getEnabledInputMethodList().isEmpty()) {
+            return;
+        }
+        File none = new File("/dev/null");
+        try {
+            new ProcessBuilder("/system/bin/sh", "-c", off)
+                    .redirectInput(none)
+                    .redirectOutput(none)
+                    .redirectError(ProcessBuilder.Redirect.INHERIT)
+                    .start();
+        } catch (IOException e) {
+            System.err.println("hand: " + e);
+        }
     }
 
     /** Say which text box wants the keyboard, if that is another one now. */
@@ -486,7 +546,11 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
                     write();
                 },
                 EVERY);
-        AccessibilityNodeInfo focus = focused();
+        boolean all = box != null || now >= searches;
+        if (all) {
+            searches = now + SEARCHES;
+        }
+        AccessibilityNodeInfo focus = focused(press == null ? null : press.at, all);
         if (focus == null) {
             if (box != null) {
                 say("nobox");
@@ -514,15 +578,65 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
                         + (focus.isMultiLine() ? " lines" : ""));
     }
 
-    /** The text box that has the focus. */
-    private AccessibilityNodeInfo focused() {
+    /**
+     * The text box that has the focus. A web page doesn't say which one in it that is: it may be
+     * the same as last time or what lies under the press, and if not and with `all`, one somewhere
+     * in the page.
+     */
+    private AccessibilityNodeInfo focused(float[] press, boolean all) {
         AccessibilityNodeInfo focus = ui.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-        return focus == null ? null : writable(focus, new HashSet<>());
+        if (focus != null
+                && (WEB_PAGE.equals(String.valueOf(focus.getClassName())) || !stillHas(focus))) {
+            // That is what was heard last, and a web page says nothing more once nobody has asked
+            // it anything for a few seconds.
+            ui.clearCache();
+            focus = ui.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+        }
+        if (focus == null || focus.isEditable()) {
+            return last = focus;
+        }
+        boolean here = last != null && last.getWindowId() == focus.getWindowId();
+        if (here && stillHas(last)) {
+            return last;
+        }
+        AccessibilityNodeInfo found =
+                press == null ? null : writable(focus, press, Long.MAX_VALUE, new HashSet<>());
+        long until = SystemClock.uptimeMillis() + SEARCH;
+        Set<Object> seen = new HashSet<>();
+        // The next one in a form is not far away.
+        AccessibilityNodeInfo near = all && here && last.refresh() ? last : null;
+        while (found == null && near != null && !near.equals(focus)) {
+            found = writable(near, null, until, seen);
+            near = near.getParent();
+        }
+        if (found == null && all) {
+            found = writable(focus, null, until, seen);
+        }
+        if (found != null) {
+            last = found;
+        }
+        return found;
     }
 
-    /** That, or what in it has the focus: a web page is one thing for Android. */
-    private static AccessibilityNodeInfo writable(AccessibilityNodeInfo node, Set<Object> seen) {
-        if (seen.size() >= MOST || !seen.add(node) || !node.isVisibleToUser()) {
+    /** Ask the app itself whether that has the focus. */
+    private static boolean stillHas(AccessibilityNodeInfo node) {
+        return node.refresh() && node.isFocused() && node.isVisibleToUser();
+    }
+
+    /** That, or what in it has the focus (and lies there). */
+    private static AccessibilityNodeInfo writable(
+            AccessibilityNodeInfo node, float[] there, long until, Set<Object> seen) {
+        if (SystemClock.uptimeMillis() > until || !node.isVisibleToUser()) {
+            return null;
+        }
+        if (there != null) {
+            Rect at = new Rect();
+            node.getBoundsInScreen(at);
+            if (!contains(at, there)) {
+                return null;
+            }
+        }
+        if (!seen.add(node)) {
             return null;
         }
         if (node.isFocused() && node.isEditable()) {
@@ -530,7 +644,8 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
         }
         for (int i = 0; i < node.getChildCount(); i++) {
             AccessibilityNodeInfo child = node.getChild(i);
-            AccessibilityNodeInfo found = child == null ? null : writable(child, seen);
+            AccessibilityNodeInfo found =
+                    child == null ? null : writable(child, there, until, seen);
             if (found != null) {
                 return found;
             }
@@ -567,7 +682,7 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
             return;
         }
         String kind = String.valueOf(node.getClassName());
-        boolean finger = kind.equals("android.webkit.WebView") || kind.equals("android.widget.SeekBar");
+        boolean finger = kind.equals(WEB_PAGE) || kind.equals("android.widget.SeekBar");
         boolean takes = node.isClickable() || node.isFocusable() && !node.isScrollable();
         if (finger || takes && node.isEnabled() && area(at) < PAGE * area(screen)) {
             if (outer == null || finger || area(at) < SAME * area(outer.at)) {
@@ -604,17 +719,27 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
                                 && packages.getLaunchIntentForPackage(p) != null);
     }
 
+    /** A film, and nothing else on the screen. */
+    private static boolean isFilm(Window window) {
+        return window != null && !window.finger && window.spots.isEmpty();
+    }
+
     /** Give the focus to what is under the hand, and say how it is pressed. */
     private String aim(int n) {
         aims.remove(n);
         aimed.remove(n);
         gather();
+        if (isFilm(window(hands.get(n)))) {
+            // That may be what was heard last of an app which has just opened.
+            ui.clearCache();
+            gather();
+        }
         Window window = window(hands.get(n));
-        Spot spot = under(window, hands.get(n));
-        if (spot == null && window != null && !window.finger && window.spots.isEmpty()) {
-            // A film, and nothing else on the screen: a remote has OK for that.
+        if (isFilm(window)) {
+            // A remote has OK for that.
             return "ok";
         }
+        Spot spot = under(window, hands.get(n));
         if (spot == null || spot.finger) {
             return "touch";
         }

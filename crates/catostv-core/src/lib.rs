@@ -302,12 +302,16 @@ mod repo_consistency {
         }
         assert!(program.trim_end().ends_with("\"$TMP/catostv-hand.sh\""));
         assert!(repo_file("android/hand/Hand.java").contains("package catostv;"));
-        let java = "CLASSPATH=$TMP/catostv-hand.jar app_process /system/bin catostv.Hand\n";
-        assert!(inside.contains(java));
+        // Android switches its keyboard on again at the end of any app, so the
+        // helper keeps it off with the same command as the script.
+        let java =
+            "CLASSPATH=$TMP/catostv-hand.jar app_process /system/bin catostv.Hand \"$OFF\"\n";
+        assert!(inside.contains("\neval \"$OFF\"\n") && inside.contains(java));
         // Its output is the line to catostv-inputd: the helper alone speaks.
         for line in inside.lines().filter(|l| !l.starts_with('#')) {
             let speaks = ["ime disable", "ime enable", "ime set"];
             if speaks.iter().any(|s| line.contains(s)) {
+                let line = line.trim_end_matches('\'');
                 assert!(line.ends_with(">/dev/null"), "{line}");
             }
         }

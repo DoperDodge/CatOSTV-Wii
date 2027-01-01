@@ -43,6 +43,8 @@ pub struct DesktopEntry {
     pub categories: Vec<String>,
     /// `X-Flatpak`, the Flatpak app id, set by Flatpak on exported files.
     pub flatpak_id: Option<String>,
+    /// `StartupWMClass`, what its windows are called.
+    pub wm_class: Option<String>,
 }
 
 impl DesktopEntry {
@@ -135,10 +137,28 @@ pub fn parse_desktop_entry(text: &str) -> Option<DesktopEntry> {
                 let id = value.trim();
                 entry.flatpak_id = (!id.is_empty()).then(|| id.to_string());
             }
+            "StartupWMClass" => {
+                let name = value.trim();
+                entry.wm_class = (!name.is_empty()).then(|| name.to_string());
+            }
             _ => {}
         }
     }
     seen_main.then_some(entry)
+}
+
+/// The desktop file of an installed Flatpak (the user's, then the system's).
+pub fn of_flatpak(app_id: &str) -> Option<String> {
+    if app_id.contains('/') || app_id.starts_with('.') {
+        return None;
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    [
+        home.join(".local/share/flatpak/exports/share/applications"),
+        PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+    ]
+    .iter()
+    .find_map(|dir| std::fs::read_to_string(dir.join(format!("{app_id}.desktop"))).ok())
 }
 
 /// Split an `Exec` value into arguments following the desktop-entry quoting

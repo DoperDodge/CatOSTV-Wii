@@ -13,6 +13,10 @@ use crate::process::Cmd;
 use std::time::Duration;
 
 pub const BINARY: &str = "cattube";
+
+/// What its window is called. (Its videos play in another one:
+/// [`crate::playback::Source::CatTube`].)
+pub const WINDOW: &str = "io.github.coderastic.CatTube";
 /// The row's title on Home.
 pub const ROW: &str = "From your subscriptions";
 /// `kind_raw` of a CatTube video and of the button on Home.

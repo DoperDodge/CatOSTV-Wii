@@ -145,23 +145,11 @@ pub fn starts_on(app: &crate::apps::AppEntry) -> bool {
     !desktop_categories(app_id).iter().any(|c| c == "Game")
 }
 
-/// The `Categories` of an installed Flatpak's desktop file (user, then
-/// system installation).
+/// The `Categories` of an installed Flatpak's desktop file.
 fn desktop_categories(app_id: &str) -> Vec<String> {
-    if app_id.contains('/') || app_id.starts_with('.') {
-        return Vec::new();
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    [
-        home.join(".local/share/flatpak/exports/share/applications"),
-        PathBuf::from("/var/lib/flatpak/exports/share/applications"),
-    ]
-    .iter()
-    .find_map(|dir| std::fs::read_to_string(dir.join(format!("{app_id}.desktop"))).ok())
-    .map(|text| categories_of(&text))
-    .unwrap_or_default()
+    crate::desktop::of_flatpak(app_id)
+        .map(|text| categories_of(&text))
+        .unwrap_or_default()
 }
 
 /// `Categories=AudioVideo;Game;` in the main section → ["AudioVideo", "Game"].

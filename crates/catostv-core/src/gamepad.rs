@@ -38,7 +38,7 @@ pub const REMOTE_APPS: [&str; 3] = ["cattube", "catfyn-player", "catostv-files-p
 /// wheel moves it, and a click counts wherever the button is let go of. A
 /// finger that drags would open what it ends on. (CatTube's videos play in a
 /// window of their own.)
-pub const FOLLOWING: [&str; 1] = ["io.github.coderastic.CatTube"];
+pub const FOLLOWING: [&str; 1] = [crate::cattube::WINDOW];
 
 /// `$XDG_RUNTIME_DIR/catostv-pad-keys`: `on` while one of [`REMOTE_APPS`]
 /// is in front (written by the shell, read by `catostv-inputd`).

@@ -201,17 +201,22 @@ impl VirtualPointer {
         let Some(o) = self.layout().choose(display) else {
             return Ok(());
         };
-        let (x, y) = (
-            -dx * f64::from(o.w) / PAGE_STEP,
-            -dy * f64::from(o.h) / PAGE_STEP,
-        );
+        let by = |share: f64, all: i32| fixed(-share * f64::from(all) / PAGE_STEP);
         let t = now();
-        self.requests(&[
-            (3, &[Arg::U(t), Arg::U(0), Arg::I(fixed(y))]),
-            (5, &[Arg::U(1)]), // from fingers
-            (3, &[Arg::U(t), Arg::U(1), Arg::I(fixed(x))]),
-            (5, &[Arg::U(1)]),
-        ])
+        // An axis that rests is left out: 0 means that the fingers were lifted.
+        let moves: Vec<_> = [(0, by(dy, o.h)), (1, by(dx, o.w))]
+            .into_iter()
+            .filter(|(_, by)| *by != 0)
+            .map(|(axis, by)| [Arg::U(t), Arg::U(axis), Arg::I(by)])
+            .collect();
+        if moves.is_empty() {
+            return Ok(());
+        }
+        let fingers = [Arg::U(1)];
+        let all: Vec<(u16, &[Arg])> = (moves.iter())
+            .flat_map(|m| [(3, &m[..]), (5, &fingers[..])])
+            .collect();
+        self.requests(&all)
     }
 
     /// The hand lets go of the page: programs let it roll on from here.
@@ -389,6 +394,16 @@ mod tests {
         assert_eq!(a[2], fixed(-19.2 / PAGE_STEP));
         assert_eq!(fake.request(p), (5, vec![1]));
         fake.request(p);
+        // Straight down, or to the side: 0 on the other axis would mean that
+        // the fingers were lifted, and a page would begin anew.
+        v.drag("HDMI-A-1", 0.0, 0.0).unwrap();
+        for (dx, dy, axis) in [(0.0, 0.1, 0), (0.01, 0.0, 1), (0.01, 1e-7, 1)] {
+            v.drag("HDMI-A-1", dx, dy).unwrap();
+            let (op, a) = fake.request(p);
+            assert_eq!((op, a[1]), (3, axis));
+            assert_eq!(fake.request(p), (5, vec![1]));
+            assert_eq!(fake.request(p), (4, vec![]));
+        }
         v.drag_end().unwrap();
         for axis in [0, 1] {
             let (op, a) = fake.request(p);

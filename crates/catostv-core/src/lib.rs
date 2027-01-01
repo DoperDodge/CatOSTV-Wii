@@ -104,6 +104,7 @@ pub mod wayland;
 pub mod wiimote;
 pub mod wlfilter;
 pub mod wlpointer;
+pub mod x11;
 
 pub mod hands;
 pub mod ipc;

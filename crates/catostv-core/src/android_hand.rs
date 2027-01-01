@@ -26,8 +26,8 @@ pub const SOCKET: &str = "/run/catostv-android-hand.sock";
 
 /// The helper hears of a hand that moves this often (seconds).
 const EVERY: f64 = 0.03;
-/// Held still this long, a press is a long one. (Android adds the time it
-/// takes a held OK to be one.)
+/// Held still this long, a press is a long one, where there are long ones.
+/// (Android adds the time it takes a held OK to be one.)
 const LONG: f64 = 0.4;
 /// Without an answer for this long the finger does it: an app that hangs.
 const PATIENCE: f64 = 1.0;
@@ -74,6 +74,9 @@ enum Press {
         asked: f64,
         up: bool,
     },
+    /// It has the focus and knows no long press: it is pressed once A is let
+    /// go of, unless the hand moves on first.
+    Rests { from: (f64, f64) },
     /// The helper presses it once A is let go of.
     Clicks,
     /// OK is held down.
@@ -167,6 +170,7 @@ impl Reach {
                         up: true,
                     });
                 }
+                Some(Press::Rests { .. }) => out.extend([Do::Ok(n, true), Do::Ok(n, false)]),
                 Some(Press::Clicks) => out.push(Do::Say(format!("click {n}"))),
                 Some(Press::Tap { .. }) => h.press = was,
                 None => {}
@@ -177,7 +181,13 @@ impl Reach {
         h.at = at;
         match h.press {
             Some(Press::Finger) => out.push(Do::Finger(n, Some(at))),
-            Some(Press::Open { from, .. }) if at != from => {
+            Some(
+                Press::Open { from, .. }
+                | Press::Rests { from }
+                | Press::Aims {
+                    from, up: false, ..
+                },
+            ) if at != from => {
                 out.push(Do::Say(format!(
                     "hold {n} {:.4} {:.4} {:.4} {:.4}",
                     from.0, from.1, at.0, at.1
@@ -208,11 +218,8 @@ impl Reach {
         let Some(h) = self.hands.get_mut(&n).filter(|_| self.ready) else {
             return;
         };
-        let word = match h.press {
-            None => "at",
-            Some(Press::List) => "drag",
-            // It knows where that began, and nothing else counts.
-            Some(_) => return,
+        let Some(word) = h.word() else {
+            return;
         };
         if h.told == Some(h.at) || now - h.told_at < EVERY {
             return;
@@ -262,7 +269,8 @@ impl Reach {
                     return out;
                 };
                 h.press = match (*how, up) {
-                    ("ok", true) => {
+                    ("short", false) => Some(Press::Rests { from }),
+                    ("ok" | "short", true) => {
                         out.extend([Do::Ok(n, true), Do::Ok(n, false)]);
                         None
                     }
@@ -306,7 +314,9 @@ impl Reach {
                 out.push(Do::Frame(n, None));
             }
             h.press = match h.press {
-                Some(Press::Open { from, .. }) => touch(n, from, false, now, &mut out),
+                Some(Press::Open { from, .. } | Press::Rests { from }) => {
+                    touch(n, from, false, now, &mut out)
+                }
                 Some(Press::Aims { from, up, .. }) => touch(n, from, up, now, &mut out),
                 Some(Press::Takes { from, at, .. }) => {
                     out.extend([Do::Finger(n, Some(from)), Do::Finger(n, Some(at))]);
@@ -368,10 +378,21 @@ impl Reach {
             .values()
             .filter_map(|h| h.press.and_then(Press::due));
         let moves = (self.hands.values())
-            .filter(|h| self.ready && h.told != Some(h.at))
-            .filter(|h| matches!(h.press, None | Some(Press::List)))
+            .filter(|h| self.ready && h.told != Some(h.at) && h.word().is_some())
             .map(|h| h.told_at + EVERY);
         presses.chain(moves).min_by(f64::total_cmp)
+    }
+}
+
+impl Hand {
+    /// How the helper is told where it is now, if that is of any use.
+    fn word(&self) -> Option<&'static str> {
+        match self.press {
+            None | Some(Press::Finger | Press::Tap { .. } | Press::Ok) => Some("at"),
+            Some(Press::List) => Some("drag"),
+            // It knows where that began, and nothing else counts.
+            Some(_) => None,
+        }
     }
 }
 
@@ -382,7 +403,7 @@ impl Press {
             Self::Open { since, .. } => Some(since + LONG),
             Self::Aims { asked, .. } | Self::Takes { asked, .. } => Some(asked + PATIENCE),
             Self::Tap { until } => Some(until),
-            Self::Finger | Self::Clicks | Self::Ok | Self::List => None,
+            Self::Finger | Self::Rests { .. } | Self::Clicks | Self::Ok | Self::List => None,
         }
     }
 }
@@ -421,7 +442,8 @@ fn end(n: Id, press: Option<Press>, out: &mut Vec<Do>) {
         Some(Press::Finger | Press::Tap { .. }) => out.push(Do::Finger(n, None)),
         Some(Press::Ok) => out.push(Do::Ok(n, false)),
         Some(Press::List | Press::Takes { .. }) => out.push(Do::Say(format!("drop {n}"))),
-        Some(Press::Open { .. } | Press::Aims { .. } | Press::Clicks) | None => {}
+        Some(Press::Open { .. } | Press::Aims { .. } | Press::Rests { .. } | Press::Clicks)
+        | None => {}
     }
 }
 
@@ -595,6 +617,48 @@ mod tests {
     }
 
     #[test]
+    fn what_knows_no_long_press_waits_for_the_hand() {
+        let mut r = on_a_card();
+        r.finger(1, Some(AT), 1.0);
+        assert_eq!(r.tick(1.4), [say("aim 1 0.3450 0.3300")]);
+        assert_eq!(r.heard("aimed 1 short", 1.45), []);
+        assert_eq!(r.next(), None);
+        assert_eq!(r.finger(1, None, 3.0), [Do::Ok(1, true), Do::Ok(1, false)]);
+        // The hand moves on after all: that is no press any more.
+        let hold = [say("hold 1 0.3450 0.3300 0.3200 0.3300")];
+        r.finger(1, Some(AT), 4.0);
+        r.tick(4.4);
+        r.heard("aimed 1 short", 4.45);
+        assert_eq!(r.finger(1, Some((0.32, 0.33)), 5.0), hold);
+        r.heard("held 1 list", 5.1);
+        assert_eq!(r.finger(1, None, 5.5), [say("drop 1")]);
+        // Before there is an answer.
+        r.finger(1, Some(AT), 6.0);
+        r.tick(6.4);
+        assert_eq!(r.finger(1, Some((0.32, 0.33)), 6.5), hold);
+        assert_eq!(r.heard("aimed 1 ok", 6.6), []);
+        r.heard("held 1 list", 6.7);
+        assert_eq!(r.finger(1, None, 7.0), [say("drop 1")]);
+        // A short press is a short press.
+        r.finger(1, Some(AT), 8.0);
+        r.finger(1, None, 8.1);
+        let outs = r.heard("aimed 1 short", 8.2);
+        assert_eq!(outs[..2], [Do::Ok(1, true), Do::Ok(1, false)]);
+    }
+
+    #[test]
+    fn a_hand_that_holds_ok_down_still_points() {
+        let mut r = on_a_card();
+        r.finger(1, Some(AT), 1.0);
+        r.tick(1.4);
+        r.heard("aimed 1 ok", 1.5);
+        let to = (0.5, 0.5);
+        assert_eq!(r.hand(1, Some(to), 1.6), [say("at 1 0.5000 0.5000")]);
+        assert_eq!(r.heard("spot 1", 1.7), [Do::Frame(1, None)]);
+        assert_eq!(r.finger(1, None, 2.0), [Do::Ok(1, false)]);
+    }
+
+    #[test]
     fn a_list_moves_with_the_hand_that_holds_it() {
         let mut r = on_a_card();
         r.finger(1, Some(AT), 1.0);
@@ -634,6 +698,9 @@ mod tests {
             r.finger(1, Some((0.2, 0.3)), 1.2),
             [Do::Finger(1, Some((0.2, 0.3)))]
         );
+        // What it is on meanwhile.
+        assert_eq!(r.tick(1.25), [say("at 1 0.2000 0.3000")]);
+        assert_eq!(r.heard("spot 1", 1.27), [Do::Frame(1, None)]);
         assert_eq!(r.finger(1, None, 1.3), [Do::Finger(1, None)]);
     }
 
@@ -736,6 +803,7 @@ mod tests {
             "spot 1 finger",
             "aimed 1 ok",
             "aimed 1 click",
+            "aimed 1 short",
             "aimed 1 touch",
             "held 1 list",
             "held 1 finger",

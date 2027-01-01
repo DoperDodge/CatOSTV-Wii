@@ -23,6 +23,8 @@ public class AccessibilityNodeInfo {
 
     public native boolean isClickable();
 
+    public native boolean isLongClickable();
+
     public native boolean isFocusable();
 
     public native boolean isFocused();
@@ -36,6 +38,26 @@ public class AccessibilityNodeInfo {
     public native boolean refresh();
 
     public native java.util.List<AccessibilityAction> getActionList();
+
+    public native CollectionInfo getCollectionInfo();
+
+    public native CollectionItemInfo getCollectionItemInfo();
+
+    public static final class CollectionInfo {
+        private CollectionInfo() {}
+
+        public native int getRowCount();
+
+        public native int getColumnCount();
+    }
+
+    public static final class CollectionItemInfo {
+        private CollectionItemInfo() {}
+
+        public native int getRowIndex();
+
+        public native int getColumnIndex();
+    }
 
     public static final class AccessibilityAction {
         public static final AccessibilityAction ACTION_SCROLL_UP = new AccessibilityAction();

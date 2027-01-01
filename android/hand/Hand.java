@@ -58,6 +58,7 @@ import java.util.Set;
  *   spot N          nothing to press
  *   spot N finger   nothing that this has to help with: use a finger
  *   aimed N ok      it has the focus: press OK
+ *   aimed N short   the same, and it knows no long press
  *   aimed N click   it takes no focus: say "click"
  *   aimed N touch   nothing: use a finger
  *   held N list     the list moves with the hand
@@ -80,10 +81,8 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
     /** A list goes on to the next thing once the hand has moved by this much of one. */
     private static final double FOLLOWS = 0.6;
 
-    /** A list that hasn't moved so long after it was asked to (milliseconds) won't, and how often. */
-    private static final long PATIENCE = 120;
-
-    private static final int TRIES = 12;
+    /** A list that stands still for so long (milliseconds) has come to rest. */
+    private static final long RESTS = 200;
 
     /** What a list of Android TV's toolkit says it is. */
     private static final String LIST = "android.widget.GridView";
@@ -120,26 +119,90 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
         boolean finger;
     }
 
-    /** A list that a hand has hold of. It moves from one thing in it to the next. */
+    /** One of the things in a list. */
+    private static final class Thing {
+        final AccessibilityNodeInfo node;
+        final Rect at = new Rect();
+
+        /** Its number in the list, and where its middle is (pixels). */
+        final int number;
+        final float middle;
+
+        Thing(AccessibilityNodeInfo node, boolean across) {
+            this.node = node;
+            node.getBoundsInScreen(at);
+            AccessibilityNodeInfo.CollectionItemInfo item = node.getCollectionItemInfo();
+            number = item == null ? -1 : across ? item.getColumnIndex() : item.getRowIndex();
+            middle = across ? at.exactCenterX() : at.exactCenterY();
+        }
+    }
+
+    /**
+     * A list that a hand has hold of. Such a list brings what has the focus to one and the same place
+     * as far as it can, so it is the focus that moves it along.
+     */
     private static final class Grip {
         final AccessibilityNodeInfo list;
         final boolean across;
 
-        /** Where the hand was, as far as the list has come along (pixels). */
-        float at;
+        /** What the hand took hold of: its number, and where its middle is, seen from the hand. */
+        int thing;
+        float middle;
 
-        /** From one thing to the next. */
-        final int step;
+        /** From the middle of one thing to that of the next (pixels). */
+        float step;
 
-        /** It was asked to move and has not yet, or it has before. */
-        boolean waits;
-        boolean moves;
+        /** Where the middle of what has the focus comes to rest. */
+        float keeps;
 
-        Grip(AccessibilityNodeInfo list, boolean across, float at, int step) {
+        /** What was given the focus last. */
+        int focus = -1;
+
+        /** Where the list is, since when, and whether somebody will look again. */
+        float seen = Float.NaN;
+        long since;
+        boolean watched;
+
+        /** The hand has moved on since. */
+        boolean behind;
+
+        Grip(AccessibilityNodeInfo list, boolean across) {
             this.list = list;
             this.across = across;
-            this.at = at;
-            this.step = step;
+        }
+
+        /** What of it is there now. */
+        List<Thing> things() {
+            List<Thing> things = new ArrayList<>();
+            int count = list.refresh() ? list.getChildCount() : 0;
+            for (int i = 0; i < count; i++) {
+                AccessibilityNodeInfo child = list.getChild(i);
+                if (child != null && child.refresh()) {
+                    Thing thing = new Thing(child, across);
+                    if (thing.number >= 0) {
+                        things.add(thing);
+                    }
+                }
+            }
+            things.sort((a, b) -> Integer.compare(a.number, b.number));
+            return things;
+        }
+
+        /** It can go on, or back. */
+        boolean moves(boolean on, List<Thing> things) {
+            if (!list.getActionList().contains(on ? on(across) : back(across))) {
+                return false;
+            }
+            Rect at = new Rect();
+            list.getBoundsInScreen(at);
+            AccessibilityNodeInfo.CollectionInfo all = list.getCollectionInfo();
+            int count = all == null ? -1 : across ? all.getColumnCount() : all.getRowCount();
+            Thing end = things.get(on ? things.size() - 1 : 0);
+            // The focus could still go on, but the list is at its end.
+            return on
+                    ? end.number != count - 1
+                            || (across ? end.at.right > at.right : end.at.bottom > at.bottom)
+                    : end.number != 0 || (across ? end.at.left < at.left : end.at.top < at.top);
         }
     }
 
@@ -160,6 +223,10 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
     private final Map<Integer, float[]> hands = new HashMap<>();
     private final Map<Integer, String> told = new HashMap<>();
     private final Map<Integer, AccessibilityNodeInfo> aims = new HashMap<>();
+
+    /** Where what was given the focus was before; that can move a list. */
+    private final Map<Integer, Rect> aimed = new HashMap<>();
+
     private final Map<Integer, Grip> grips = new HashMap<>();
 
     /** Packages, and whether they are made for a finger. */
@@ -243,6 +310,7 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
                     hands.remove(n);
                     told.remove(n);
                     aims.remove(n);
+                    aimed.remove(n);
                     grips.remove(n);
                     break;
                 case "aim":
@@ -261,7 +329,7 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
                     break;
                 case "drag":
                     hands.put(n, place(words));
-                    drag(n);
+                    follow(n);
                     break;
                 case "drop":
                     grips.remove(n);
@@ -416,6 +484,7 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
     /** Give the focus to what is under the hand, and say how it is pressed. */
     private String aim(int n) {
         aims.remove(n);
+        aimed.remove(n);
         gather();
         Window window = window(hands.get(n));
         Spot spot = under(window, hands.get(n));
@@ -432,7 +501,8 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
                         && node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                         && node.refresh()
                         && hasFocus(node)) {
-            return "ok";
+            aimed.put(n, spot.at);
+            return takesLong(node) ? "ok" : "short";
         }
         if (!node.isClickable()) {
             return "touch";
@@ -445,16 +515,51 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
     private boolean hold(int n, float[] to) {
         float[] from = hands.get(n);
         boolean across = Math.abs(to[0] - from[0]) >= Math.abs(to[1] - from[1]);
-        Window window = window(from);
-        AccessibilityNodeInfo list =
-                window == null || window.finger ? null : list(window.root, from, across);
+        AccessibilityNodeInfo list = list(window(from), from, across);
+        if (list == null) {
+            // A page that has just come knows its lists only now.
+            gather();
+            list = list(window(from), from, across);
+        }
         if (list == null) {
             return false;
         }
-        grips.put(n, new Grip(list, across, from[across ? 0 : 1], step(list, from, across)));
+        Grip grip = new Grip(list, across);
+        List<Thing> things = grip.things();
+        Thing held = near(things, from, across);
+        if (held == null) {
+            return false;
+        }
+        Rect at = new Rect();
+        list.getBoundsInScreen(at);
+        grip.keeps = across ? at.exactCenterX() : at.exactCenterY();
+        float middle = held.middle;
+        Rect was = aimed.get(n);
+        for (Thing thing : things) {
+            if (was != null && hasFocus(thing.node)) {
+                held = thing;
+                middle = across ? was.exactCenterX() : was.exactCenterY();
+            }
+        }
+        Thing first = things.get(0);
+        Thing last = things.get(things.size() - 1);
+        grip.thing = held.number;
+        grip.middle = middle - from[across ? 0 : 1];
+        grip.step =
+                last.number > first.number
+                        ? (last.middle - first.middle) / (last.number - first.number)
+                        : across ? held.at.width() : held.at.height();
+        if (grip.step < 1) {
+            return false;
+        }
+        grips.put(n, grip);
         hands.put(n, to);
         drag(n);
         return true;
+    }
+
+    private static AccessibilityNodeInfo list(Window window, float[] hand, boolean across) {
+        return window == null || window.finger ? null : list(window.root, hand, across);
     }
 
     /** The innermost list there. */
@@ -473,7 +578,7 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
             }
         }
         // The lists of Android TV's own toolkit. Others follow a finger.
-        if (!LIST.contentEquals(String.valueOf(node.getClassName()))) {
+        if (!LIST.contentEquals(String.valueOf(node.getClassName())) || !node.refresh()) {
             return null;
         }
         List<AccessibilityNodeInfo.AccessibilityAction> can = node.getActionList();
@@ -493,101 +598,129 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
                 : AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN;
     }
 
-    /** How far it is there from one thing in the list to the next. */
-    private int step(AccessibilityNodeInfo list, float[] hand, boolean across) {
-        AccessibilityNodeInfo child = child(list, hand);
-        Rect at = new Rect();
-        if (child != null) {
-            child.getBoundsInScreen(at);
+    /** The thing in a list that is nearest to a hand. */
+    private static Thing near(List<Thing> things, float[] hand, boolean across) {
+        Thing near = null;
+        double least = Double.MAX_VALUE;
+        for (Thing thing : things) {
+            double along = Math.abs(thing.middle - hand[across ? 0 : 1]);
+            double beside = across ? hand[1] - thing.at.centerY() : hand[0] - thing.at.centerX();
+            // (A list may have several things side by side.)
+            double far = along + Math.abs(beside) / 100;
+            if (far < least) {
+                least = far;
+                near = thing;
+            }
         }
-        int size = across ? at.width() : at.height();
-        return size > 20 ? size : (across ? screen.width() : screen.height()) / 6;
+        return near;
+    }
+
+    /** The hand is somewhere else now. Only where it is in the end counts. */
+    private void follow(int n) {
+        Grip grip = grips.get(n);
+        if (grip != null && !grip.behind) {
+            grip.behind = true;
+            handler.post(
+                    () -> {
+                        grip.behind = false;
+                        if (grips.get(n) == grip) {
+                            drag(n);
+                        }
+                    });
+        }
     }
 
     /** The list comes along, one thing at a time. */
     private void drag(int n) {
         Grip grip = grips.get(n);
-        while (grip != null && !grip.waits) {
-            float left = hands.get(n)[grip.across ? 0 : 1] - grip.at;
-            if (Math.abs(left) <= FOLLOWS * grip.step) {
-                return;
+        if (grip == null) {
+            return;
+        }
+        float[] hand = hands.get(n);
+        List<Thing> things = grip.things();
+        Thing near = near(things, hand, grip.across);
+        if (near == null) {
+            return;
+        }
+        // Where what the hand took hold of should be, where it is (it may be out of sight), and
+        // what has to have the focus for it to get there.
+        float should = hand[grip.across ? 0 : 1] + grip.middle;
+        float is = near.middle + (grip.thing - near.number) * grip.step;
+        float off = (is - should) / grip.step;
+        long now = SystemClock.uptimeMillis();
+        if (!(Math.abs(is - grip.seen) < 1)) {
+            grip.seen = is;
+            grip.since = now;
+        }
+        boolean rests = now - grip.since >= RESTS;
+        if (Math.abs(off) > FOLLOWS && grip.moves(off > 0, things)) {
+            float focus = grip.thing + (grip.keeps - should) / grip.step;
+            if (rests && Math.round(focus) == grip.focus) {
+                // That one has it. So this list brings it somewhere else.
+                grip.keeps += off * grip.step;
+                focus += off;
             }
-            AccessibilityNodeInfo.AccessibilityAction way =
-                    left > 0 ? back(grip.across) : on(grip.across);
-            int step = left > 0 ? grip.step : -grip.step;
-            AccessibilityNodeInfo mark = child(grip.list, hands.get(n));
-            if (mark == null || !grip.list.refresh() || !grip.list.getActionList().contains(way)) {
-                // That was the end of it.
-                grip.at += step;
-                continue;
+            int first = things.get(0).number;
+            int last = things.get(things.size() - 1).number;
+            int next = Math.max(first, Math.min(last, Math.round(focus)));
+            if (next != grip.focus) {
+                things.removeIf(thing -> thing.number != next);
+                if (!things.isEmpty()) {
+                    Thing thing = near(things, hand, grip.across);
+                    focus(thing.node, grip.across ? thing.middle : hand[0], thing.at.centerY());
+                }
+                grip.focus = next;
+                grip.since = now;
+                rests = false;
             }
-            Rect was = new Rect();
-            mark.getBoundsInScreen(was);
-            grip.list.performAction(way.getId());
-            if (grip.moves) {
-                grip.at += step;
-            } else {
-                grip.waits = true;
-                await(n, grip, way, step, mark, was, 1, SystemClock.uptimeMillis() + PATIENCE);
-            }
+        }
+        // It takes a while to come along, and more of it is there then.
+        if (!rests && !grip.watched) {
+            grip.watched = true;
+            handler.postDelayed(
+                    () -> {
+                        grip.watched = false;
+                        if (grips.get(n) == grip) {
+                            drag(n);
+                        }
+                    },
+                    RESTS / 4);
         }
     }
 
-    /**
-     * What moves first is only what the list has selected, and nobody sees that. It is asked again
-     * until the rest moves as well; then every step is one that can be seen.
-     */
-    private void await(
-            int n,
-            Grip grip,
-            AccessibilityNodeInfo.AccessibilityAction way,
-            int step,
-            AccessibilityNodeInfo mark,
-            Rect was,
-            int tries,
-            long until) {
-        handler.postDelayed(
-                () -> {
-                    if (grips.get(n) != grip) {
-                        return;
-                    }
-                    Rect is = new Rect();
-                    if (mark.refresh()) {
-                        mark.getBoundsInScreen(is);
-                    }
-                    grip.moves = !is.equals(was);
-                    boolean again = SystemClock.uptimeMillis() >= until;
-                    if (grip.moves || again && tries >= TRIES) {
-                        grip.at += step;
-                        grip.waits = false;
-                        drag(n);
-                    } else if (again) {
-                        grip.list.performAction(way.getId());
-                        long next = SystemClock.uptimeMillis() + PATIENCE;
-                        await(n, grip, way, step, mark, was, tries + 1, next);
-                    } else {
-                        await(n, grip, way, step, mark, was, tries, until);
-                    }
-                },
-                20);
+    /** Give the focus to this, or to something in it (the nearest to this place first). */
+    private static boolean focus(AccessibilityNodeInfo node, float x, float y) {
+        if (hasFocus(node)
+                || node.isFocusable() && node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) {
+            return true;
+        }
+        List<AccessibilityNodeInfo> children = new ArrayList<>();
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child != null && child.isVisibleToUser()) {
+                children.add(child);
+            }
+        }
+        children.sort((a, b) -> Double.compare(distance(a, x, y), distance(b, x, y)));
+        for (AccessibilityNodeInfo child : children) {
+            if (focus(child, x, y)) {
+                return true;
+            }
+        }
+        return false;
     }
 
-    /** What is in the list where the hand is, or else the first thing in it. */
-    private static AccessibilityNodeInfo child(AccessibilityNodeInfo list, float[] hand) {
-        AccessibilityNodeInfo first = null;
-        for (int i = 0; i < list.getChildCount(); i++) {
-            AccessibilityNodeInfo child = list.getChild(i);
-            if (child == null) {
-                continue;
-            }
-            Rect at = new Rect();
-            child.getBoundsInScreen(at);
-            if (contains(at, hand)) {
-                return child;
-            }
-            first = first == null ? child : first;
-        }
-        return first;
+    private static double distance(AccessibilityNodeInfo node, float x, float y) {
+        Rect at = new Rect();
+        node.getBoundsInScreen(at);
+        float across = x - Math.max(at.left, Math.min(at.right, x));
+        return Math.hypot(across, y - Math.max(at.top, Math.min(at.bottom, y)));
+    }
+
+    /** Does it do something else when OK is held down? */
+    private static boolean takesLong(AccessibilityNodeInfo node) {
+        AccessibilityNodeInfo focus = node.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+        return node.isLongClickable() || focus != null && focus.isLongClickable();
     }
 
     private static boolean hasFocus(AccessibilityNodeInfo node) {

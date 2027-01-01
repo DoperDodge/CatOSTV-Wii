@@ -9,7 +9,9 @@ import android.content.pm.PackageManager;
 import android.graphics.Rect;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.IBinder;
 import android.os.Looper;
+import android.os.ServiceManager;
 import android.os.SystemClock;
 import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
@@ -42,8 +44,9 @@ import java.util.Set;
  * <p>Its argument is the command that switches Android's own keyboards off.
  *
  * <p>It is started by CatosTV while a hand is used in Android
- * (/usr/local/lib/catostv/android-hand), as the user "shell", and ends with its input. It knows
- * places and nothing else: no text of an app is read, kept or passed on.
+ * (/usr/local/lib/catostv/android-hand), as the user "shell", and ends with its input, or when
+ * Android's own system does. It knows places and nothing else: no text of an app is read, kept or
+ * passed on.
  *
  * <p>In, a line each; places are shares of the screen (0 to 1), N is the number of the hand:
  *
@@ -249,6 +252,9 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
         }
     }
 
+    /** Android's own system, as it runs now. */
+    private static IBinder system;
+
     private final UiAutomation ui;
     private final PackageManager packages;
     private final InputMethodManager keyboards;
@@ -297,6 +303,10 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
 
     public static void main(String[] args) throws Exception {
         Looper.prepareMainLooper();
+        // Android can start that anew while everything else goes on. Nothing here works with the
+        // new one, but the next of these does.
+        system = ServiceManager.getService("accessibility");
+        system.linkToDeath(() -> System.exit(1), 0);
         // (Its own class is not public.)
         Context context = ActivityThread.systemMain().getSystemContext();
         PackageManager packages = context.getPackageManager();

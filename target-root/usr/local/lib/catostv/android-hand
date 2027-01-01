@@ -15,10 +15,13 @@ TMP=/data/local/tmp
 ANDROID=(-P /var/lib/waydroid/lxc -n waydroid)
 PATHS=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin
 
-INIT="$(lxc-info "${ANDROID[@]}" -pH)"
-[[ "$INIT" =~ ^[0-9]+$ ]] || { echo "Android is not running" >&2; exit 1; }
-install -m 644 "$SHARE/android-hand.jar" "/proc/$INIT/root$TMP/catostv-hand.jar"
-install -m 644 "$SHARE/android-hand.sh" "/proc/$INIT/root$TMP/catostv-hand.sh"
+[[ "$(lxc-info "${ANDROID[@]}" -sH)" == RUNNING ]] || { echo "Android is not running" >&2; exit 1; }
+# Unpacked inside and as that user, so that a link laid there leads nowhere
+# else. (Through a pipe: lxc-attach gives what it reads from to the user.)
+tar -C "$SHARE" --transform 's/^android-/catostv-/' -cf - android-hand.jar android-hand.sh \
+  | lxc-attach "${ANDROID[@]}" --uid 2000 --gid 2000 --clear-env -v PATH="$PATHS" -- \
+    /system/bin/tar -C "$TMP" -xf - \
+  | cat >&2
 
 # Java programs need what Android's init says about it (BOOTCLASSPATH and the
 # like). Zygote, which starts all the apps, has it; without one Android has

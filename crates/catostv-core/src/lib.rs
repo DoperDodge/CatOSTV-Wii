@@ -294,11 +294,11 @@ mod repo_consistency {
         let program = repo_file("target-root/usr/local/lib/catostv/android-hand");
         let inside = repo_file(&format!("target-root{share}/android-hand.sh"));
         assert!(program.contains(&format!("\nSHARE={share}\n")));
-        for kind in ["jar", "sh"] {
-            assert!(program.contains(&format!(
-                "\"$SHARE/android-hand.{kind}\" \"/proc/$INIT/root$TMP/catostv-hand.{kind}\"\n"
-            )));
-        }
+        // Root doesn't write into Android's files from outside: a link laid
+        // there could lead it anywhere.
+        let names = "'s/^android-/catostv-/' -cf - android-hand.jar android-hand.sh";
+        assert!(program.contains(&format!("tar -C \"$SHARE\" --transform {names} ")));
+        assert!(!program.contains("/root$TMP"));
         for script in [&program, &inside] {
             assert!(script.contains("\nTMP=/data/local/tmp\n"));
         }

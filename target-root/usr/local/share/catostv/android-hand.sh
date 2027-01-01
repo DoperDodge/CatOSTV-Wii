@@ -9,6 +9,10 @@
 TMP=/data/local/tmp
 KEYBOARDS=$TMP/catostv-keyboards
 
+# Is Android's own system there to be asked?
+answers() { ime list -s >/dev/null 2>&1; }
+answers || { echo "Android is still starting" >&2; exit 1; }
+
 # One at a time: the one before may still be switching it on again. (Android's
 # shell keeps such a file to itself unless a command is given it.)
 exec 9>$TMP/catostv-hand.lock
@@ -31,4 +35,5 @@ while read -r keyboard; do
   [ "$keyboard" = null ] || ime enable "$keyboard" >/dev/null
 done <$KEYBOARDS
 [ "$used" = null ] || ime set "$used" >/dev/null
-rm -f $KEYBOARDS
+# (Not if that ended, and this with it: then the next time does it.)
+if answers; then rm -f $KEYBOARDS; fi

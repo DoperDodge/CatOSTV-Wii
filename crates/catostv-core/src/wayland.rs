@@ -387,6 +387,11 @@ pub(crate) mod fake {
 
     impl Fake {
         pub(crate) fn read(&mut self) -> Message {
+            self.next().expect("client hung up")
+        }
+
+        /// The next request, or `None` when the client has hung up.
+        pub(crate) fn next(&mut self) -> Option<Message> {
             loop {
                 if self.buf.len() >= 8 {
                     let size = (rd_u32(&self.buf, 4).unwrap() >> 16) as usize;
@@ -395,12 +400,14 @@ pub(crate) mod fake {
                         let op = (rd_u32(&self.buf, 4).unwrap() & 0xffff) as u16;
                         let args = self.buf[8..size].to_vec();
                         self.buf.drain(..size);
-                        return (obj, op, args);
+                        return Some((obj, op, args));
                     }
                 }
                 let mut c = [0u8; 1024];
-                let n = self.s.read(&mut c).unwrap();
-                assert!(n > 0, "client hung up");
+                let n = self.s.read(&mut c).unwrap_or(0);
+                if n == 0 {
+                    return None;
+                }
                 self.buf.extend_from_slice(&c[..n]);
             }
         }

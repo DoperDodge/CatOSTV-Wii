@@ -640,6 +640,8 @@ pub struct Screen {
     last_id: u64,
     /// The plain window went wrong: small ones do without it.
     no_plain: bool,
+    /// The window put in front last, if it seemed to fill the TV.
+    alone: Option<u64>,
     pub desk: Desk,
 }
 
@@ -679,7 +681,9 @@ impl Screen {
     /// `false`: it is gone.
     pub fn show(&mut self, id: u64) -> bool {
         self.desk.goes_to(id);
-        match self.desk.under(id) {
+        let under = self.desk.under(id);
+        self.alone = under.is_none().then_some(id);
+        match under {
             Some(Under::Window(large)) => {
                 self.act(large, Act::Show);
             }
@@ -701,6 +705,11 @@ impl Screen {
         let fill = fit == Fit::Fill;
         self.desk.is_now(id, fill);
         self.act(id, Act::Maximize(fill));
+        // The X server may say so when the window is in front already.
+        let front = self.desk.get(id).is_some_and(|o| o.window.activated);
+        if !fill && front && self.alone == Some(id) {
+            self.show(id);
+        }
     }
 
     /// Do that to a window. `false`: it is gone.
@@ -828,7 +837,11 @@ pub fn cards(open: &[Open], used: &[Place], apps: &[App], home: &[AppView]) -> V
 mod tests {
     use super::*;
     use crate::apps::AppEntry;
+    use crate::toplevel::MANAGER_INTERFACE;
+    use crate::wayland::fake::pair;
+    use crate::wayland::{Arg, DISPLAY, REGISTRY, rd_u32};
     use crate::x11::{Area, Kind};
+    use std::thread;
 
     /// It fills the TV, as a program's own window does.
     fn window(id: u64, app_id: &str) -> Window {
@@ -1648,6 +1661,100 @@ mod tests {
         };
         tv.look(&[third, updater]);
         assert_eq!(tv.desk.open()[0].app, "window:notes");
+    }
+
+    /// What a compositor is asked for (window, request) while this is done. It
+    /// has these windows, all of them large.
+    fn asked_for(windows: &'static [&str], done: impl FnOnce(&mut Screen)) -> Vec<(u64, u16)> {
+        const MANAGER: u32 = 5;
+        const FIRST: u32 = 0xff00_0000;
+        let (ours, mut fake) = pair();
+        let compositor = thread::spawn(move || {
+            let (mut asked, mut echoes) = (Vec::new(), 0);
+            let (mut small, mut front) = (None, None);
+            while let Some((obj, op, args)) = fake.next() {
+                if obj >= FIRST {
+                    asked.push((u64::from(obj - FIRST) + 1, op));
+                    match op {
+                        1 => small = Some(obj),
+                        4 => front = Some(obj),
+                        _ => {}
+                    }
+                }
+                if (obj, op) != (DISPLAY, 0) {
+                    continue;
+                }
+                echoes += 1;
+                let about = [("wl_seat", 7), (MANAGER_INTERFACE, 9)];
+                for (interface, global) in about.into_iter().filter(|_| echoes == 1) {
+                    fake.send(REGISTRY, 0, &[Arg::U(global), Arg::S(interface), Arg::U(3)]);
+                }
+                for (handle, app) in (FIRST..).zip(windows).filter(|_| echoes > 1) {
+                    if echoes == 2 {
+                        fake.send(MANAGER, 0, &[Arg::U(handle)]);
+                        fake.send(handle, 1, &[Arg::S(app)]);
+                    }
+                    let states = [(small != Some(handle), 0), (front == Some(handle), 2)];
+                    let states = states.iter().filter(|s| s.0).map(|s| s.1);
+                    fake.send_array(handle, 4, &states.collect::<Vec<_>>());
+                    fake.send(handle, 5, &[]);
+                }
+                fake.send(rd_u32(&args, 0).unwrap(), 0, &[Arg::U(1)]);
+            }
+            asked
+        });
+        let mut tv = Screen {
+            windows: Some(Windows::on(ours, 0).unwrap()),
+            ..Screen::default()
+        };
+        done(&mut tv);
+        drop(tv);
+        compositor.join().unwrap()
+    }
+
+    #[test]
+    fn one_that_says_late_that_it_is_small_gets_what_belongs_behind_it() {
+        const SMALL: u16 = 1;
+        const SHOW: u16 = 4;
+        let look = |tv: &mut Screen, behind| {
+            let all = tv.windows().unwrap();
+            let now = Now {
+                behind,
+                apps: &apps(),
+                front: None,
+                starting: None,
+            };
+            tv.desk.look(&all, &now);
+        };
+        let windows = &["org.mozilla.firefox", "steam", "steam", SHELL];
+        // CatosTV goes to it before the X server has said anything.
+        let asked = asked_for(windows, |tv| {
+            look(tv, false);
+            tv.show(3);
+            look(tv, true);
+            tv.resize(3, Fit::Own(None));
+            look(tv, true);
+            tv.resize(3, Fit::Own(None));
+        });
+        let its = [(3, SHOW), (3, SMALL), (2, SHOW), (3, SHOW), (3, SMALL)];
+        assert_eq!(asked, its);
+        // By then CatosTV is in front again, and stays there.
+        let asked = asked_for(windows, |tv| {
+            look(tv, false);
+            tv.show(3);
+            tv.act(4, Act::Show);
+            look(tv, false);
+            tv.resize(3, Fit::Own(None));
+        });
+        assert_eq!(asked, [(3, SHOW), (4, SHOW), (3, SMALL)]);
+        // It came by itself: what was in front before is behind it.
+        let asked = asked_for(windows, |tv| {
+            look(tv, true);
+            tv.act(3, Act::Show);
+            look(tv, true);
+            tv.resize(3, Fit::Own(None));
+        });
+        assert_eq!(asked, [(3, SHOW), (3, SMALL)]);
     }
 
     #[test]

@@ -56,6 +56,11 @@ pub mod trial {
     }
 }
 
+/// The language has letters that the usual fonts lack.
+pub fn needs_cjk() -> bool {
+    rust_i18n::locale().starts_with("zh")
+}
+
 /// Apply the interface preference. Auto follows the system's message locale.
 pub fn apply(pref: &str) {
     rust_i18n::set_locale(resolve_locale(pref, |key| std::env::var(key).ok()));

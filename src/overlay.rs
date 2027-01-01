@@ -1,11 +1,13 @@
 //! What lies over every app and over Home (`catostv-overlay`): the Wii
-//! Remotes' hands.
+//! Remotes' hands, and under them the keyboard of the apps ([`keyboard`]).
 //!
 //! `catostv-inputd` tells where each hand is ([`catostv_core::hands`]). How
 //! it moves, turns, presses and fades is decided here, and it is drawn with
 //! the same pictures everywhere ([`crate::hand`]), in the same size. Each
 //! hand is a small picture the compositor moves about; it is drawn again
 //! only when it looks different.
+
+mod keyboard;
 
 use crate::canvas::{Canvas, DESIGN_H, ease_out};
 use crate::hand::{self, Look, Pose, SIZE};
@@ -14,8 +16,11 @@ use catostv_core::Result;
 use catostv_core::hands::{self, FORGOTTEN, News};
 use catostv_core::outputs::Output;
 use catostv_core::overlay::{Board, Event, LEFT, Overlay, Picture, Spec, Sprite, TOP};
+use catostv_core::typing::Typing;
 use catostv_core::wiimote::seat::Id;
+use eframe::egui::epaint::ClippedPrimitive;
 use eframe::egui::{self, Pos2, Rect, pos2, vec2};
+use keyboard::Panel;
 use std::collections::BTreeMap;
 use std::f32::consts::{PI, TAU};
 use std::os::fd::BorrowedFd;
@@ -46,6 +51,9 @@ const REACH: f32 = 1.12;
 /// A compositor that owes a frame for this long shows nothing (the TV is
 /// off): go on without.
 const OVERDUE: f64 = 0.25;
+/// Seconds to look for the pointer after a click: what is said of it lags
+/// behind by a picture.
+const SEEKS: f64 = 0.05;
 
 /// A hand, from when it comes until it has faded.
 struct Hand {
@@ -177,8 +185,35 @@ impl Painter {
         area: Area,
         unit: f32,
         now: f64,
-        mut draw: impl FnMut(&Canvas<()>),
+        draw: impl FnMut(&Canvas<()>),
     ) -> Area {
+        let shapes = self.shapes(on, unit, now, draw);
+        self.raster.paint(on, area, &shapes, 1.0)
+    }
+
+    /// Paint these areas anew; the rest stays as it is.
+    fn repaint(
+        &mut self,
+        on: &mut Painting,
+        areas: &[Area],
+        unit: f32,
+        now: f64,
+        draw: impl FnMut(&Canvas<()>),
+    ) {
+        let shapes = self.shapes(on, unit, now, draw);
+        for area in areas {
+            on.clear(*area);
+            self.raster.paint(on, *area, &shapes, 1.0);
+        }
+    }
+
+    fn shapes(
+        &mut self,
+        on: &Painting,
+        unit: f32,
+        now: f64,
+        mut draw: impl FnMut(&Canvas<()>),
+    ) -> Vec<ClippedPrimitive> {
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
@@ -193,8 +228,7 @@ impl Painter {
             draw(&c);
         });
         self.raster.take(std::mem::take(&mut out.textures_delta));
-        let shapes = self.ctx.tessellate(out.shapes, 1.0);
-        self.raster.paint(on, area, &shapes, 1.0)
+        self.ctx.tessellate(out.shapes, 1.0)
     }
 }
 
@@ -215,7 +249,7 @@ impl Shown {
         let size = (Self::whole(size.0), Self::whole(size.1));
         let px = |side: i32| (f64::from(side) * scale).round() as u32;
         Ok(Self {
-            sprite: overlay.sprite(board)?,
+            sprite: overlay.sprite(board, false)?,
             painting: Painting::new(px(size.0), px(size.1)),
             used: Area::NOTHING,
             looks: None,
@@ -259,12 +293,7 @@ impl Shown {
                 h: self.painting.h,
                 pixels: &self.painting.pixels,
                 size: self.size,
-                changed: (
-                    changed.x0 as u32,
-                    changed.y0 as u32,
-                    (changed.x1 - changed.x0) as u32,
-                    (changed.y1 - changed.y0) as u32,
-                ),
+                changed: changed.corner_and_size(),
             },
         )?;
         Ok(true)
@@ -300,40 +329,57 @@ pub struct Stage {
     overlay: Overlay,
     painter: Painter,
     hands: BTreeMap<Id, Hand>,
+    panel: Panel,
     tables: Vec<Table>,
     /// There is something to press under the hand that opens.
     on: bool,
     /// Something is to be shown that is not on the screen yet.
     due: bool,
-    /// When something changes by itself.
+    /// When something about the hands changes by itself.
     next: Option<f64>,
+    /// It looks for the pointer until then.
+    seeks: Option<f64>,
 }
 
 impl Stage {
-    pub fn new(overlay: Overlay) -> Self {
+    /// Without `typing` there is no keyboard.
+    pub fn new(overlay: Overlay, typing: Option<Typing>) -> Self {
         Self {
             overlay,
             painter: Painter::default(),
             hands: BTreeMap::new(),
+            panel: Panel::new(typing),
             tables: Vec::new(),
             on: true,
             due: false,
             next: None,
+            seeks: None,
         }
     }
 
-    pub fn as_fd(&self) -> BorrowedFd<'_> {
-        self.overlay.as_fd()
+    /// What to wait for: the compositor says something about our pictures
+    /// ([`Self::follow`]), or about text boxes and keys ([`Self::hear`]).
+    pub fn fds(&self) -> [Option<BorrowedFd<'_>>; 2] {
+        [Some(self.overlay.as_fd()), self.panel.as_fd()]
     }
 
-    /// News from `catostv-inputd`.
-    pub fn tell(&mut self, news: News, now: f64) {
+    /// News from `catostv-inputd` and from the shell.
+    pub fn tell(&mut self, news: News, now: f64) -> Result<()> {
+        if self.panel.told(&news, now) {
+            self.overlay.seek_pointer()?;
+            self.seeks = Some(now + SEEKS);
+        }
         match news {
-            News::Hand(told) => match self.hands.get_mut(&told.id) {
-                Some(hand) => hand.tell(told, now),
-                None => _ = self.hands.insert(told.id, Hand::new(told, now)),
-            },
+            News::Hand(told) => {
+                let before = self.hands.get(&told.id).is_some_and(|h| h.told.pressed);
+                self.panel.hand(&told, before, self.overlay.layout(), now);
+                match self.hands.get_mut(&told.id) {
+                    Some(hand) => hand.tell(told, now),
+                    None => _ = self.hands.insert(told.id, Hand::new(told, now)),
+                }
+            }
             News::Gone(id) => {
+                self.panel.hand_gone(id, now);
                 if let Some(hand) = self.hands.get_mut(&id) {
                     hand.here = false;
                 }
@@ -342,10 +388,17 @@ impl Stage {
             News::Click | News::Text(_) | News::Keyboard(_) => {}
         }
         self.due = true;
+        Ok(())
+    }
+
+    /// News of the programs' text boxes and of other keyboards.
+    pub fn hear(&mut self, now: f64) -> Result<()> {
+        self.due = true;
+        self.panel.hear(now)
     }
 
     /// News from the compositor.
-    pub fn follow(&mut self) -> Result<()> {
+    pub fn follow(&mut self, now: f64) -> Result<()> {
         for event in self.overlay.events()? {
             match event {
                 Event::Ready(board) => {
@@ -373,44 +426,63 @@ impl Stage {
                 Event::Closed(board) => {
                     self.overlay.remove_board(board)?;
                     self.tables.retain(|t| t.board != board);
+                    self.panel.lost(board);
                     self.due = true;
                 }
+                // (Only the keyboard takes them.)
+                Event::At(who, _, x, y) => self.panel.at(who, x, y),
+                Event::Down(who) => self.panel.down(who, now),
+                Event::Up(who) => self.panel.up(who),
+                Event::Away(who) => self.panel.away(who),
             }
+            if let Event::At(..) | Event::Down(_) | Event::Up(_) | Event::Away(_) = event {
+                self.due = true;
+            }
+        }
+        if let Some((display, y)) = self.overlay.pointer_at() {
+            self.panel.clicked_at(&display, y);
         }
         Ok(())
     }
 
     /// How long nothing has to be done without news (seconds).
     pub fn rest(&self, now: f64) -> Option<f64> {
-        let mut next = self.next;
-        if self.due {
+        let hands = if self.due {
             // Waiting for a frame, or for the compositor to be ready.
-            let overdue = self
-                .tables
-                .iter()
-                .filter_map(|t| t.beat)
-                .map(|t| t + OVERDUE);
-            next = overdue.chain(next).reduce(f64::min);
-        }
-        next.map(|t| (t - now).max(0.0))
+            let asked = self.tables.iter().filter_map(|t| t.beat);
+            asked.map(|t| t + OVERDUE).reduce(f64::min)
+        } else {
+            self.next
+        };
+        let next = [hands, self.panel.next(), self.seeks].into_iter().flatten();
+        next.reduce(f64::min).map(|t| (t - now).max(0.0))
     }
 
     /// Show what there is to show, unless the last picture is still on its
     /// way.
     pub fn update(&mut self, now: f64) -> Result<()> {
-        if self.next.is_some_and(|t| now >= t) {
+        if self.panel.next().is_some_and(|t| now >= t) || self.next.is_some_and(|t| now >= t) {
             self.due = true;
         }
+        if self.seeks.take_if(|t| now >= *t).is_some() {
+            self.overlay.stop_seeking()?;
+        }
+        self.panel.work(self.overlay.layout(), now)?;
         let waits = |t: &Table| t.beat.is_some_and(|b| now - b < OVERDUE);
         if !self.due || self.tables.iter().any(waits) {
             return Ok(());
         }
         self.due = false;
         let mut moving = false;
-        for hand in self.hands.values_mut() {
+        for (id, hand) in &mut self.hands {
             let target = !hand.told.opens || self.on;
+            let here = hand.here;
             moving |= hand.step(target, now);
+            if here && !hand.here {
+                self.panel.hand_gone(*id, now);
+            }
         }
+        moving |= self.panel.step(now);
         let went: Vec<Id> = self
             .hands
             .iter()
@@ -440,11 +512,13 @@ impl Stage {
         self.overlay.layout().choose(display).cloned()
     }
 
-    /// A surface on every display a hand is on, and on no other.
+    /// A surface on every display a hand or the keyboard is on, and on no
+    /// other.
     fn set_tables(&mut self) -> Result<()> {
         let mut wanted: Vec<Output> = Vec::new();
-        for h in self.hands.values() {
-            if let Some(o) = self.output(&h.told.display)
+        let hands = self.hands.values().map(|h| h.told.display.as_str());
+        for display in hands.chain(self.panel.display()) {
+            if let Some(o) = self.output(display)
                 && !wanted.contains(&o)
             {
                 wanted.push(o);
@@ -456,6 +530,7 @@ impl Stage {
         self.tables = stay;
         for t in go {
             self.overlay.remove_board(t.board)?;
+            self.panel.lost(t.board);
         }
         for output in wanted {
             if self.tables.iter().any(|t| t.output == output) {
@@ -498,7 +573,11 @@ impl Stage {
                 y * f64::from((o.h - 1).max(0)),
             )
         };
-        let mut changed = false;
+        let mut changed = match self.panel.display() {
+            Some(display) if here(display) => self.panel.show(overlay, t.board, o, now)?,
+            _ if self.panel.is_on(t.board) => self.panel.hide(overlay)?,
+            _ => false,
+        };
         for (&id, h) in &self.hands {
             let ring = h.ripple.as_ref().filter(|r| here(&r.1));
             if let Some((since, _, x, y)) = ring {
@@ -619,7 +698,9 @@ impl Stage {
 
 /// Over the apps of this session.
 pub fn connect() -> Result<Stage> {
-    Ok(Stage::new(Overlay::connect()?))
+    let overlay = Overlay::connect()?;
+    let typing = Typing::connect().inspect_err(|e| eprintln!("catostv-overlay: no keyboard: {e}"));
+    Ok(Stage::new(overlay, typing.ok()))
 }
 
 #[cfg(test)]

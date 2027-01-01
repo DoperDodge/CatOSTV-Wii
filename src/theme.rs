@@ -9,8 +9,9 @@
 //! stores colours premultiplied, so those channels are already darkened.
 
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily};
-use std::sync::Arc;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub type Rgb = (u8, u8, u8);
 
@@ -307,25 +308,34 @@ const CJK_TTC: &[&str] = &[
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
 ];
 
+/// A font file, kept for as long as the program runs: all the weights of a
+/// collection use the same copy.
+fn font_file(path: &'static str) -> Option<&'static [u8]> {
+    static FILES: Mutex<BTreeMap<&str, Option<&[u8]>>> = Mutex::new(BTreeMap::new());
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let read = || std::fs::read(path).ok().map(|b| &*Box::leak(b.into()));
+    *files.entry(path).or_insert_with(read)
+}
+
 fn load_cjk() -> Option<FontData> {
     for path in CJK_TTC {
-        let Ok(bytes) = std::fs::read(path) else {
+        let Some(bytes) = font_file(path) else {
             continue;
         };
         // Prefer the Simplified Chinese face; any CJK face in the
         // collection still covers the common Han blocks.
-        let Some(index) = catostv_core::fonts::find_face(&bytes, "Noto Sans CJK SC", "Regular")
-            .or_else(|| catostv_core::fonts::find_face(&bytes, "Noto Sans CJK JP", "Regular"))
+        let Some(index) = catostv_core::fonts::find_face(bytes, "Noto Sans CJK SC", "Regular")
+            .or_else(|| catostv_core::fonts::find_face(bytes, "Noto Sans CJK JP", "Regular"))
             // Worst case: unknown naming, take the first face of the file.
             .or_else(|| {
-                catostv_core::fonts::face_offsets(&bytes)
+                catostv_core::fonts::face_offsets(bytes)
                     .first()
                     .map(|_| 0u32)
             })
         else {
             continue;
         };
-        let mut fd = FontData::from_owned(bytes);
+        let mut fd = FontData::from_static(bytes);
         fd.index = index;
         return Some(fd);
     }
@@ -333,14 +343,14 @@ fn load_cjk() -> Option<FontData> {
 }
 
 fn load_face(w: Weight) -> Option<FontData> {
-    if let Ok(bytes) = std::fs::read(INTER_TTC) {
+    if let Some(bytes) = font_file(INTER_TTC) {
         let style = match w {
             Weight::Regular => "Regular",
             Weight::Medium => "Medium",
             Weight::Semibold => "SemiBold",
         };
-        if let Some(index) = catostv_core::fonts::find_face(&bytes, "Inter", style) {
-            let mut fd = FontData::from_owned(bytes);
+        if let Some(index) = catostv_core::fonts::find_face(bytes, "Inter", style) {
+            let mut fd = FontData::from_static(bytes);
             fd.index = index;
             return Some(fd);
         }
@@ -348,12 +358,22 @@ fn load_face(w: Weight) -> Option<FontData> {
     SINGLE
         .iter()
         .filter(|(_, sw)| *sw == w)
-        .find_map(|(p, _)| std::fs::read(p).ok())
-        .map(FontData::from_owned)
+        .find_map(|(p, _)| font_file(p))
+        .map(FontData::from_static)
 }
 
 /// Install fonts and base visuals. Call once from the app constructor.
 pub fn setup(ctx: &egui::Context) {
+    set_fonts(ctx, true);
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = rgb(BG_BOTTOM);
+    visuals.window_fill = rgb(BG_TOP);
+    visuals.override_text_color = Some(text());
+    ctx.set_visuals(visuals);
+}
+
+/// The fonts alone; `cjk`: with Chinese, Japanese and Korean (20 MB more).
+pub fn set_fonts(ctx: &egui::Context, cjk: bool) {
     let mut fonts = FontDefinitions::default();
     let base = fonts
         .families
@@ -388,7 +408,7 @@ pub fn setup(ctx: &egui::Context) {
         .insert(FontFamily::Name(SEMIBOLD.into()), semibold);
     // CJK last in every chain: consulted only for glyphs the Latin
     // faces above don't carry (Han, kana, hangul).
-    if let Some(fd) = load_cjk() {
+    if let Some(fd) = cjk.then(load_cjk).flatten() {
         fonts
             .font_data
             .insert("catostv-cjk".to_string(), Arc::new(fd));
@@ -404,12 +424,6 @@ pub fn setup(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
-
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = rgb(BG_BOTTOM);
-    visuals.window_fill = rgb(BG_TOP);
-    visuals.override_text_color = Some(text());
-    ctx.set_visuals(visuals);
 }
 
 /// Greeting for the current hour.

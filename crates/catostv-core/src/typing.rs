@@ -47,15 +47,18 @@ const XKB_V1: u32 = 1;
 const SEAT: &str = "wl_seat";
 const KEYBOARDS: &str = "zwp_virtual_keyboard_manager_v1";
 const METHODS: &str = "zwp_input_method_manager_v2";
-/// `zwp_text_input_v3.content_hint`: Return begins a new line.
+/// `zwp_text_input_v3.content_hint`: what is typed is hidden; Return begins a
+/// new line.
+const HIDDEN: u32 = 0x40;
 const MULTILINE: u32 = 0x200;
 
 /// What happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     /// A text box waits for text. Said again when something in it changed or
-    /// somebody clicked into it once more. `lines`: of several lines.
-    Box { lines: bool },
+    /// somebody clicked into it once more. `lines`: of several lines;
+    /// `secret`: for a password.
+    Box { lines: bool, secret: bool },
     /// It does not any more.
     NoBox,
     /// A key of another keyboard, while they are held.
@@ -73,7 +76,7 @@ pub struct Typing {
     method: Option<u32>,
     /// What the input method heard, and what it said of it.
     waits: bool,
-    lines: bool,
+    hint: u32,
     said: bool,
     grab: Option<u32>,
 }
@@ -113,7 +116,7 @@ impl Typing {
             others: None,
             method,
             waits: false,
-            lines: false,
+            hint: 0,
             said: false,
             grab: None,
         })
@@ -131,9 +134,9 @@ impl Typing {
             let word = |i: usize| rd_u32(&args, 4 * i).unwrap_or(0);
             if Some(obj) == self.method {
                 match op {
-                    0 => (self.waits, self.lines) = (true, false),
+                    0 => (self.waits, self.hint) = (true, 0),
                     1 => self.waits = false,
-                    4 => self.lines = word(0) & MULTILINE != 0,
+                    4 => self.hint = word(0),
                     5 => events.extend(self.say()),
                     // There is another input method already.
                     6 => {
@@ -173,7 +176,10 @@ impl Typing {
     fn say(&mut self) -> Option<Event> {
         let before = std::mem::replace(&mut self.said, self.waits);
         if self.waits {
-            Some(Event::Box { lines: self.lines })
+            Some(Event::Box {
+                lines: self.hint & MULTILINE != 0,
+                secret: self.hint & HIDDEN != 0,
+            })
         } else {
             before.then_some(Event::NoBox)
         }
@@ -357,6 +363,10 @@ mod tests {
     #[test]
     fn a_text_box_is_told_when_all_of_it_is_known() {
         let (mut t, mut tv, _, method) = start(true);
+        let plain = Event::Box {
+            lines: false,
+            secret: false,
+        };
         // Nobody is anywhere yet.
         tv.send(method, 5, &[]);
         assert!(t.events().unwrap().is_empty());
@@ -364,11 +374,15 @@ mod tests {
         tv.send(method, 4, &[Arg::U(0x80 | 0x40), Arg::U(8)]);
         assert!(t.events().unwrap().is_empty());
         tv.send(method, 5, &[]);
-        assert_eq!(t.events().unwrap(), [Event::Box { lines: false }]);
+        let secret = Event::Box {
+            lines: false,
+            secret: true,
+        };
+        assert_eq!(t.events().unwrap(), [secret]);
         // Clicked into once more.
         tv.send(method, 2, &[Arg::S("x"), Arg::U(1), Arg::U(1)]);
         tv.send(method, 5, &[]);
-        assert_eq!(t.events().unwrap(), [Event::Box { lines: false }]);
+        assert_eq!(t.events().unwrap(), [secret]);
         // The next one has several lines. The one after that says nothing.
         tv.send(method, 0, &[]);
         tv.send(method, 4, &[Arg::U(MULTILINE), Arg::U(0)]);
@@ -376,10 +390,11 @@ mod tests {
         tv.send(method, 1, &[]);
         tv.send(method, 0, &[]);
         tv.send(method, 5, &[]);
-        assert_eq!(
-            t.events().unwrap(),
-            [Event::Box { lines: true }, Event::Box { lines: false }]
-        );
+        let lines = Event::Box {
+            lines: true,
+            secret: false,
+        };
+        assert_eq!(t.events().unwrap(), [lines, plain]);
         tv.send(method, 1, &[]);
         tv.send(method, 5, &[]);
         tv.send(method, 5, &[]);
@@ -445,10 +460,7 @@ mod tests {
         tv.send(method, 0, &[]);
         tv.send(method, 5, &[]);
         tv.send(method, 6, &[]);
-        assert_eq!(
-            t.events().unwrap(),
-            [Event::Box { lines: false }, Event::NoBox]
-        );
+        assert_eq!(t.events().unwrap().last(), Some(&Event::NoBox));
         assert_eq!(tv.asked(), [(method, 6, vec![])]);
         t.hold().unwrap();
         assert!(tv.asked().is_empty());

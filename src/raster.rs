@@ -32,6 +32,17 @@ impl Area {
         self.x0 >= self.x1 || self.y0 >= self.y1
     }
 
+    /// Left, top, width, height.
+    pub fn corner_and_size(self) -> (u32, u32, u32, u32) {
+        let side = |v: i32| u32::try_from(v).unwrap_or(0);
+        (
+            side(self.x0),
+            side(self.y0),
+            side(self.x1.saturating_sub(self.x0)),
+            side(self.y1.saturating_sub(self.y0)),
+        )
+    }
+
     /// What both have.
     pub fn within(self, o: Self) -> Self {
         Self {

@@ -4,16 +4,18 @@
 //! A [`Board`] is a surface of the compositor's topmost layer
 //! (`zwlr_layer_shell_v1`, "overlay") on one display. It shows a picture of
 //! its own and carries [`Sprite`]s, pictures that can be moved about without
-//! being drawn again: that is how a hand follows the remote. Pictures are
-//! drawn in ordinary memory, so this needs no graphics card of its own, and
-//! while nothing is shown there is no surface at all and a film keeps the
-//! display to itself.
+//! being drawn again: that is how a hand follows the remote. Fingers and the
+//! pointer go through them to the app, except for those that are solid: the
+//! keyboard. Pressing on that takes nothing away from the app, which keeps the
+//! keys. Pictures are drawn in ordinary memory, so this needs no graphics card
+//! of its own, and while nothing is shown there is no surface at all and a
+//! film keeps the display to itself.
 
 use crate::error::{Error, Result};
 use crate::fdpass::memory;
 use crate::outputs::{Layout, Outputs};
 use crate::wayland::{Arg, Conn, Message, REGISTRY, connect, rd_global, rd_u32};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::FileExt;
@@ -89,6 +91,13 @@ pub struct Picture<'a> {
     pub changed: (u32, u32, u32, u32),
 }
 
+/// What presses on a solid sprite. A hand is a finger on its touch screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Who {
+    Pointer,
+    Finger(i32),
+}
+
 /// What happened.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Event {
@@ -98,6 +107,12 @@ pub enum Event {
     Closed(Board),
     /// The time for the next picture, as asked for with [`Overlay::beat`].
     Beat(Board),
+    /// A finger or the pointer is on a solid sprite (logical pixels from its
+    /// left top corner), presses there, lets go, and is there no more.
+    At(Who, Sprite, f64, f64),
+    Down(Who),
+    Up(Who),
+    Away(Who),
 }
 
 const COMPOSITOR: &str = "wl_compositor";
@@ -105,6 +120,17 @@ const SUBCOMPOSITOR: &str = "wl_subcompositor";
 const SHM: &str = "wl_shm";
 const SHELL: &str = "zwlr_layer_shell_v1";
 const VIEWPORTER: &str = "wp_viewporter";
+const SEAT: &str = "wl_seat";
+const SHAPES: &str = "wp_cursor_shape_manager_v1";
+const SOURCES: &str = "ext_output_image_capture_source_manager_v1";
+const CAPTURE: &str = "ext_image_copy_capture_manager_v1";
+
+/// What a seat has (`wl_seat.capabilities`).
+const POINTER: u32 = 1;
+const TOUCH: u32 = 4;
+const BTN_LEFT: u32 = 0x110;
+/// The usual arrow (`wp_cursor_shape_device_v1.shape`).
+const ARROW: u32 = 1;
 
 /// The layer above full-screen windows.
 const OVERLAY: u32 = 3;
@@ -118,6 +144,9 @@ struct Buffer {
     id: u32,
     at: u64,
     busy: bool,
+    /// The rows that were drawn since it was used last: the first, and the one
+    /// after the last.
+    lacks: (u32, u32),
 }
 
 /// Memory shared with the compositor for the pictures of one place.
@@ -138,6 +167,26 @@ struct Surface {
     ready: bool,
 }
 
+/// What a seat has to press with.
+#[derive(Default)]
+struct Seat {
+    id: u32,
+    shapes: Option<u32>,
+    pointer: Option<u32>,
+    /// What gives the pointer its picture.
+    shape: Option<u32>,
+    touch: Option<u32>,
+    /// What they are on.
+    on: BTreeMap<Who, u32>,
+}
+
+/// Tells where the pointer is, as long as it is on this display.
+struct Seeker {
+    display: String,
+    source: u32,
+    session: u32,
+}
+
 pub struct Overlay {
     conn: Conn,
     compositor: u32,
@@ -149,6 +198,13 @@ pub struct Overlay {
     surfaces: HashMap<u32, Surface>,
     /// `wl_callback` → board.
     beats: HashMap<u32, u32>,
+    seat: Seat,
+    /// The managers of picture sources and of pictures, and who looks for the
+    /// pointer.
+    capture: Option<(u32, u32)>,
+    seekers: Vec<Seeker>,
+    /// Where it was found (the display, and how many of its pixels down).
+    found: Option<(String, i32)>,
 }
 
 impl Overlay {
@@ -172,6 +228,16 @@ impl Overlay {
         let shm = bind(SHM, 1)?;
         let shell = bind(SHELL, 3)?;
         let viewporter = bind(VIEWPORTER, 1)?;
+        // (Without these it is for the eyes only.)
+        let seat = Seat {
+            id: bind(SEAT, 4).unwrap_or(0),
+            shapes: bind(SHAPES, 1).ok(),
+            ..Seat::default()
+        };
+        let capture = match (bind(SOURCES, 1), bind(CAPTURE, 1)) {
+            (Ok(sources), Ok(pictures)) => Some((sources, pictures)),
+            _ => None,
+        };
         let mut outputs = Outputs::default();
         for (global, interface, version) in &globals {
             outputs.global(&mut conn, (*global, interface, *version))?;
@@ -189,6 +255,10 @@ impl Overlay {
             outputs,
             surfaces: HashMap::new(),
             beats: HashMap::new(),
+            seat,
+            capture,
+            seekers: Vec::new(),
+            found: None,
         };
         o.take_note(events)?;
         o.conn.set_timeout(Duration::from_secs(5));
@@ -222,6 +292,20 @@ impl Overlay {
                         .global(&mut self.conn, (global, &interface, version))?;
                 } else {
                     self.outputs.gone(rd_u32(&args, 0).unwrap_or(0));
+                }
+            } else if obj == self.seat.id && obj != 0 {
+                if op == 0 {
+                    self.seat_has(rd_u32(&args, 0).unwrap_or(0), &mut events)?;
+                }
+            } else if Some(obj) == self.seat.pointer {
+                self.pointer(op, &args, &mut events)?;
+            } else if Some(obj) == self.seat.touch {
+                self.touch(op, &args, &mut events);
+            } else if let Some(s) = self.seekers.iter().find(|s| s.session == obj) {
+                // position(x, y)
+                if op == 2 {
+                    let y = rd_u32(&args, 4).unwrap_or(0) as i32;
+                    self.found = Some((s.display.clone(), y));
                 }
             } else if let Some(board) = self.beats.remove(&obj) {
                 if self.surfaces.contains_key(&board) {
@@ -260,6 +344,153 @@ impl Overlay {
             self.outputs.settle(&mut self.conn)?;
         }
         Ok(events)
+    }
+
+    fn seat_has(&mut self, what: u32, events: &mut Vec<Event>) -> Result<()> {
+        let seat = self.seat.id;
+        match (what & POINTER != 0, self.seat.pointer) {
+            (true, None) => {
+                let id = self.conn.new_id();
+                self.conn.send(seat, 0, &[Arg::U(id)])?;
+                self.seat.pointer = Some(id);
+                if let Some(shapes) = self.seat.shapes {
+                    let shape = self.conn.new_id();
+                    self.conn.send(shapes, 1, &[Arg::U(shape), Arg::U(id)])?;
+                    self.seat.shape = Some(shape);
+                }
+            }
+            (false, Some(id)) => {
+                self.stop_seeking()?;
+                if let Some(shape) = self.seat.shape.take() {
+                    self.conn.send(shape, 0, &[])?;
+                }
+                self.conn.send(id, 1, &[])?;
+                self.seat.pointer = None;
+                self.leaves(|who| who == Who::Pointer, events);
+            }
+            _ => {}
+        }
+        match (what & TOUCH != 0, self.seat.touch) {
+            (true, None) => {
+                let id = self.conn.new_id();
+                self.conn.send(seat, 2, &[Arg::U(id)])?;
+                self.seat.touch = Some(id);
+            }
+            (false, Some(id)) => {
+                self.conn.send(id, 0, &[])?;
+                self.seat.touch = None;
+                self.leaves(|who| who != Who::Pointer, events);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// These are on nothing any more.
+    fn leaves(&mut self, which: impl Fn(Who) -> bool, events: &mut Vec<Event>) {
+        self.seat.on.retain(|&who, _| {
+            let go = which(who);
+            if go {
+                events.extend([Event::Up(who), Event::Away(who)]);
+            }
+            !go
+        });
+    }
+
+    fn comes(&mut self, who: Who, surface: u32, at: [f64; 2], events: &mut Vec<Event>) {
+        self.seat.on.insert(who, surface);
+        self.moves(who, at, events);
+    }
+
+    fn moves(&self, who: Who, [x, y]: [f64; 2], events: &mut Vec<Event>) {
+        if let Some(&surface) = self.seat.on.get(&who) {
+            events.push(Event::At(who, Sprite(surface), x, y));
+        }
+    }
+
+    fn pointer(&mut self, op: u16, args: &[u8], events: &mut Vec<Event>) -> Result<()> {
+        let word = |i: usize| rd_u32(args, 4 * i).unwrap_or(0);
+        let who = Who::Pointer;
+        match op {
+            0 => {
+                if let Some(shape) = self.seat.shape {
+                    self.conn
+                        .send(shape, 1, &[Arg::U(word(0)), Arg::U(ARROW)])?;
+                }
+                self.comes(who, word(1), [fixed(word(2)), fixed(word(3))], events);
+            }
+            1 => self.leaves(|w| w == who, events),
+            2 => self.moves(who, [fixed(word(1)), fixed(word(2))], events),
+            3 if word(2) == BTN_LEFT && self.seat.on.contains_key(&who) => {
+                events.push(if word(3) == 1 {
+                    Event::Down(who)
+                } else {
+                    Event::Up(who)
+                });
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn touch(&mut self, op: u16, args: &[u8], events: &mut Vec<Event>) {
+        let word = |i: usize| rd_u32(args, 4 * i).unwrap_or(0);
+        let finger = |i: usize| Who::Finger(word(i) as i32);
+        match op {
+            0 => {
+                let who = finger(3);
+                self.comes(who, word(2), [fixed(word(4)), fixed(word(5))], events);
+                events.push(Event::Down(who));
+            }
+            1 => self.leaves(|who| who == finger(2), events),
+            2 => self.moves(finger(1), [fixed(word(2)), fixed(word(3))], events),
+            4 => self.leaves(|who| who != Who::Pointer, events),
+            _ => {}
+        }
+    }
+
+    /// Find out where the pointer is, until [`Self::stop_seeking`]. What the
+    /// compositor says first may be one picture old.
+    pub fn seek_pointer(&mut self) -> Result<()> {
+        self.stop_seeking()?;
+        let (Some(pointer), Some((sources, pictures))) = (self.seat.pointer, self.capture) else {
+            return Ok(());
+        };
+        let all = self.layout().outputs.clone();
+        for o in all {
+            let Some(output) = self.outputs.object(&o.name) else {
+                continue;
+            };
+            let [source, session] = std::array::from_fn(|_| self.conn.new_id());
+            self.conn
+                .send(sources, 0, &[Arg::U(source), Arg::U(output)])?;
+            let args = [Arg::U(session), Arg::U(source), Arg::U(pointer)];
+            self.conn.send(pictures, 1, &args)?;
+            self.seekers.push(Seeker {
+                display: o.name,
+                source,
+                session,
+            });
+        }
+        Ok(())
+    }
+
+    /// What was found out since the last time: the display, and how far down on
+    /// it (a share).
+    pub fn pointer_at(&mut self) -> Option<(String, f64)> {
+        let (display, y) = self.found.take()?;
+        let o = self.layout().choose(&display)?;
+        let h = (f64::from(o.h) * o.scale()).max(1.0);
+        Some((display, (f64::from(y) / h).clamp(0.0, 1.0)))
+    }
+
+    pub fn stop_seeking(&mut self) -> Result<()> {
+        for s in std::mem::take(&mut self.seekers) {
+            self.conn.send(s.session, 0, &[])?;
+            self.conn.send(s.source, 0, &[])?;
+        }
+        self.found = None;
+        Ok(())
     }
 
     fn surface(&mut self) -> Result<u32> {
@@ -319,8 +550,9 @@ impl Overlay {
         Ok(Board(surface))
     }
 
-    /// A new picture on a board, above those that are there.
-    pub fn sprite(&mut self, on: Board) -> Result<Sprite> {
+    /// A new picture on a board, above those that are there. `solid`: fingers
+    /// and the pointer land on it.
+    pub fn sprite(&mut self, on: Board, solid: bool) -> Result<Sprite> {
         let surface = self.surface()?;
         let role = self.conn.new_id();
         self.conn.send(
@@ -328,7 +560,9 @@ impl Overlay {
             1,
             &[Arg::U(role), Arg::U(surface), Arg::U(on.0)],
         )?;
-        self.let_through(surface)?;
+        if !solid {
+            self.let_through(surface)?;
+        }
         self.surfaces.insert(
             surface,
             Surface {
@@ -378,6 +612,7 @@ impl Overlay {
                 id,
                 at: i * one,
                 busy: false,
+                lacks: (0, size.1),
             });
         }
         // The buffers keep what they need.
@@ -422,11 +657,21 @@ impl Overlay {
             .find(|&i| !memory.buffers[i].busy)
             .unwrap_or(memory.next);
         memory.next = (i + 1) % n;
+        let (top, bottom) = (changed.1, (changed.1 + changed.3).min(size.1));
+        for b in &mut memory.buffers {
+            b.lacks = match b.lacks {
+                (from, to) if from < to => (from.min(top), to.max(bottom)),
+                _ => (top, bottom),
+            };
+        }
         let b = &mut memory.buffers[i];
         b.busy = true;
+        let row = size.0 as usize * 4;
+        let (from, to) = std::mem::take(&mut b.lacks);
+        let (from, to) = (from as usize * row, to as usize * row);
         memory
             .file
-            .write_all_at(picture.pixels.as_flattened(), b.at)
+            .write_all_at(&picture.pixels.as_flattened()[from..to], b.at + from as u64)
             .map_err(|e| Error::msg(format!("memory for a picture: {e}")))?;
         let id = b.id;
         let viewport = match self.surfaces.get(&surface).and_then(|s| s.viewport) {
@@ -509,6 +754,18 @@ impl Overlay {
         }
     }
 
+    /// It lies under all other sprites of its board. Seen like that, too.
+    pub fn lowest(&mut self, sprite: Sprite) -> Result<()> {
+        match self.surfaces.get(&sprite.0) {
+            Some(Surface {
+                role,
+                parent: Some(board),
+                ..
+            }) => self.conn.send(*role, 2, &[Arg::U(*board)]),
+            _ => Ok(()),
+        }
+    }
+
     pub fn remove_sprite(&mut self, sprite: Sprite) -> Result<()> {
         self.remove(sprite.0)
     }
@@ -531,6 +788,7 @@ impl Overlay {
         let Some(s) = self.surfaces.remove(&surface) else {
             return Ok(());
         };
+        self.seat.on.retain(|_, on| *on != surface);
         if let Some(v) = s.viewport {
             self.conn.send(v, 0, &[])?;
         }
@@ -542,6 +800,11 @@ impl Overlay {
             None => Ok(()),
         }
     }
+}
+
+/// A number with 8 bits behind the point.
+fn fixed(v: u32) -> f64 {
+    f64::from(v as i32) / 256.0
 }
 
 #[cfg(test)]
@@ -568,6 +831,10 @@ mod tests {
                 (3, SHM, 2),
                 (4, SHELL, 5),
                 (5, VIEWPORTER, 1),
+                (8, SEAT, 9),
+                (9, SHAPES, 2),
+                (10, SOURCES, 1),
+                (11, CAPTURE, 1),
                 (6, "zxdg_output_manager_v1", 3),
                 (7, "wl_output", 4),
             ];
@@ -576,7 +843,7 @@ mod tests {
             }
             fake.send(rd_u32(&sync, 0).unwrap(), 0, &[Arg::U(1)]);
             let mut ids = HashMap::new();
-            for (n, name, _) in &all[..6] {
+            for (n, name, _) in &all[..10] {
                 ids.insert(*name, fake.bound(*n, name));
             }
             let output = fake.bound(7, "wl_output");
@@ -666,7 +933,7 @@ mod tests {
     fn pictures_are_drawn_moved_and_taken_away() {
         let (mut o, mut tv) = start();
         let b = o.board(&SPEC).unwrap();
-        let s = o.sprite(b).unwrap();
+        let s = o.sprite(b, false).unwrap();
         tv.asked();
         o.draw(s, &dot(&[[1, 2, 3, 4], [5, 6, 7, 8]])).unwrap();
         o.place(s, -40, 1000).unwrap();
@@ -745,6 +1012,176 @@ mod tests {
         o.clear(s).unwrap();
         o.beat(b).unwrap();
         assert!(tv.asked().is_empty());
+    }
+
+    #[test]
+    fn the_compositor_gets_all_that_changed() {
+        let (mut o, mut tv) = start();
+        let b = o.board(&SPEC).unwrap();
+        let s = o.sprite(b, false).unwrap();
+        tv.asked();
+        let (w, h) = (3, 8);
+        let mut pixels = vec![[9; 4]; (w * h) as usize];
+        // The rows that change: the first, and how many.
+        let steps = [
+            (0, 8),
+            (2, 1),
+            (5, 2),
+            (1, 1),
+            (7, 1),
+            (3, 0),
+            (0, 2),
+            (4, 3),
+        ];
+        let mut used: Vec<u32> = Vec::new();
+        for (n, (from, rows)) in steps.into_iter().enumerate() {
+            let changed = (from * w) as usize..((from + rows) * w) as usize;
+            pixels[changed].fill([n as u8; 4]);
+            let picture = Picture {
+                w,
+                h,
+                pixels: &pixels,
+                size: (3, 8),
+                changed: (0, from, w, rows),
+            };
+            o.draw(s, &picture).unwrap();
+            let asked = tv.asked();
+            let attach = asked.iter().find(|a| (a.0, a.1) == (s.0, 1)).unwrap();
+            let id = attach.2[0] as u32;
+            let memory = o.surfaces[&s.0].memory.as_ref().unwrap();
+            let at = memory.buffers.iter().find(|b| b.id == id).unwrap().at;
+            let mut there = vec![0; (w * h * 4) as usize];
+            memory.file.read_exact_at(&mut there, at).unwrap();
+            assert_eq!(there, pixels.as_flattened(), "picture {n}");
+            used.push(id);
+            // Sometimes it takes longer to let go of one.
+            if n % 3 != 1 {
+                for id in used.drain(..used.len() - 1) {
+                    tv.fake.send(id, 0, &[]);
+                }
+                o.events().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_solid_can_be_pressed() {
+        let (mut o, mut tv) = start();
+        let b = o.board(&SPEC).unwrap();
+        let clear = o.sprite(b, false).unwrap();
+        let keys = o.sprite(b, true).unwrap();
+        o.lowest(keys).unwrap();
+        let asked = tv.asked();
+        assert!(asked.iter().any(|a| (a.0, a.1) == (clear.0, 5)));
+        assert!(!asked.iter().any(|a| (a.0, a.1) == (keys.0, 5)));
+        let (_, _, lowest) = asked.last().unwrap();
+        assert_eq!(*lowest, [b.0 as i32], "right above its board");
+
+        // The first remote brings the touch screen.
+        let seat = tv.id(SEAT);
+        tv.fake.send(seat, 0, &[Arg::U(POINTER | 2)]);
+        o.events().unwrap();
+        let asked = tv.asked();
+        let pointer = asked[0].2[0] as u32;
+        assert_eq!((asked[0].0, asked[0].1), (seat, 0));
+        assert_eq!((asked[1].0, asked[1].1), (tv.id(SHAPES), 1));
+        let shape = asked[1].2[0] as u32;
+        tv.fake.send(seat, 0, &[Arg::U(POINTER | TOUCH)]);
+        o.events().unwrap();
+        let asked = tv.asked();
+        assert_eq!(asked.len(), 1, "the pointer is there already");
+        assert_eq!((asked[0].0, asked[0].1), (seat, 2));
+        let touch = asked[0].2[0] as u32;
+
+        let f = |v: f64| Arg::U((v * 256.0) as i32 as u32);
+        let (w, l) = (Who::Pointer, Who::Finger(3));
+        tv.fake
+            .send(pointer, 0, &[Arg::U(7), Arg::U(keys.0), f(10.5), f(2.0)]);
+        tv.fake.send(pointer, 2, &[Arg::U(1), f(11.0), f(-1.0)]);
+        let button = |code, down| [8, 1, code, down].map(Arg::U);
+        for (code, down) in [(BTN_LEFT, 1), (BTN_LEFT + 1, 1), (BTN_LEFT, 0)] {
+            tv.fake.send(pointer, 3, &button(code, down));
+        }
+        let there = [
+            Event::At(w, keys, 10.5, 2.0),
+            Event::At(w, keys, 11.0, -1.0),
+        ];
+        let all = [&there[..], &[Event::Down(w), Event::Up(w)]].concat();
+        assert_eq!(o.events().unwrap(), all);
+        assert_eq!(tv.asked(), [(shape, 1, vec![7, ARROW as i32])]);
+        tv.fake.send(pointer, 1, &[Arg::U(9), Arg::U(keys.0)]);
+        tv.fake.send(pointer, 3, &button(BTN_LEFT, 1));
+        assert_eq!(o.events().unwrap(), [Event::Up(w), Event::Away(w)]);
+
+        let down = |id| {
+            [
+                Arg::U(1),
+                Arg::U(1),
+                Arg::U(keys.0),
+                Arg::U(id),
+                f(4.0),
+                f(5.0),
+            ]
+        };
+        tv.fake.send(touch, 0, &down(3));
+        tv.fake.send(touch, 0, &down(0));
+        tv.fake
+            .send(touch, 2, &[Arg::U(2), Arg::U(3), f(6.0), f(5.0)]);
+        tv.fake.send(touch, 1, &[Arg::U(3), Arg::U(3), Arg::U(3)]);
+        let first = Who::Finger(0);
+        let all = [
+            Event::At(l, keys, 4.0, 5.0),
+            Event::Down(l),
+            Event::At(first, keys, 4.0, 5.0),
+            Event::Down(first),
+            Event::At(l, keys, 6.0, 5.0),
+            Event::Up(l),
+            Event::Away(l),
+        ];
+        assert_eq!(o.events().unwrap(), all);
+        // The compositor takes the other one back; then the screen goes.
+        tv.fake.send(touch, 4, &[]);
+        assert_eq!(o.events().unwrap(), [Event::Up(first), Event::Away(first)]);
+        tv.fake.send(touch, 0, &down(1));
+        o.events().unwrap();
+        tv.fake.send(seat, 0, &[Arg::U(0)]);
+        let second = Who::Finger(1);
+        assert_eq!(
+            o.events().unwrap(),
+            [Event::Up(second), Event::Away(second)]
+        );
+        let asked = tv.asked();
+        for gone in [(shape, 0, vec![]), (pointer, 1, vec![]), (touch, 0, vec![])] {
+            assert!(asked.contains(&gone));
+        }
+    }
+
+    #[test]
+    fn the_pointer_can_be_found() {
+        let (mut o, mut tv) = start();
+        o.seek_pointer().unwrap();
+        assert!(tv.asked().is_empty(), "there is none");
+        tv.fake.send(tv.id(SEAT), 0, &[Arg::U(POINTER)]);
+        o.events().unwrap();
+        tv.asked();
+        for _ in 0..2 {
+            o.seek_pointer().unwrap();
+            assert_eq!(o.pointer_at(), None);
+            let asked = tv.asked();
+            assert_eq!(asked[0].0, tv.id(SOURCES));
+            assert_eq!(asked[0].2[1], tv.output as i32);
+            assert_eq!((asked[1].0, asked[1].1), (tv.id(CAPTURE), 1));
+            let session = asked[1].2[0] as u32;
+            tv.fake.send(session, 0, &[]);
+            for (y, share) in [(540, 0.25), (1080, 0.5)] {
+                tv.fake.send(session, 2, &[Arg::I(5), Arg::I(y)]);
+                o.events().unwrap();
+                assert_eq!(o.pointer_at(), Some(("HDMI-A-1".to_string(), share)));
+                assert_eq!(o.pointer_at(), None, "nothing new");
+            }
+            o.stop_seeking().unwrap();
+            assert!(tv.asked().contains(&(session, 0, vec![])));
+        }
     }
 
     #[test]

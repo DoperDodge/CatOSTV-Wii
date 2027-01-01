@@ -1054,9 +1054,9 @@ impl<S: Sink> Service<S> {
                     let _ = self.jobs.send(Job::Lights(r.lights.clone(), id));
                 }
             }
-            Control::Hover => {
+            Control::Hover(who) => {
                 if self.seat.config().pointer.feedback
-                    && let Some(id) = owner
+                    && let Some(id) = who.or(owner)
                 {
                     self.rumble(id, HOVER_MS);
                 }

@@ -372,8 +372,9 @@ pub enum Control {
     Rumble(Id, u16),
     /// Run its lights up and down once.
     Lights(Id),
-    /// The hand is over something that can be pressed.
-    Hover,
+    /// The hand of this remote came onto something that can be pressed;
+    /// `None`: of the one that leads.
+    Hover(Option<Id>),
     /// Somebody moves the pointer with a mouse: it is not where a hand left
     /// it any more.
     Mouse,
@@ -392,7 +393,8 @@ impl Control {
             Self::Capture(c) => format!("capture {}", c.name()),
             Self::Rumble(id, ms) => format!("rumble {id} {ms}"),
             Self::Lights(id) => format!("lights {id}"),
-            Self::Hover => "hover".into(),
+            Self::Hover(None) => "hover".into(),
+            Self::Hover(Some(id)) => format!("hover {id}"),
             Self::Mouse => "mouse".into(),
             Self::Recenter => "recenter".into(),
             Self::Unpick => "unpick".into(),
@@ -417,7 +419,10 @@ impl Control {
                 (words.next()?.parse().ok()).filter(|ms| (1..=2000).contains(ms))?,
             ),
             "lights" => Self::Lights(id(words.next())?),
-            "hover" => Self::Hover,
+            "hover" => match words.next() {
+                None => Self::Hover(None),
+                who => Self::Hover(Some(id(who)?)),
+            },
             "mouse" => Self::Mouse,
             "recenter" => Self::Recenter,
             "unpick" => Self::Unpick,
@@ -509,7 +514,8 @@ mod tests {
             Control::Capture(Capture::Off),
             Control::Rumble(1, 250),
             Control::Lights(4),
-            Control::Hover,
+            Control::Hover(None),
+            Control::Hover(Some(3)),
             Control::Mouse,
             Control::Recenter,
             Control::Unpick,
@@ -528,6 +534,8 @@ mod tests {
             "capture on",
             "watch now",
             "lights",
+            "hover 9",
+            "hover 1 2",
         ] {
             assert_eq!(Control::parse(bad), None, "{bad:?}");
         }

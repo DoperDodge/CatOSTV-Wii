@@ -70,6 +70,7 @@ pub mod providers;
 
 pub mod android;
 pub mod android_hand;
+pub mod app_keyboard;
 pub mod catos_apps;
 pub mod cattube;
 pub mod debug;

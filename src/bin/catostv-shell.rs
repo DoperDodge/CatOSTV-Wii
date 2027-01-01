@@ -5894,7 +5894,7 @@ impl eframe::App for ShellApp {
                     // The remote ticks when the hand comes onto a button
                     // (the service knows whether it should).
                     if self.hand.is_here() && self.is_button(t) {
-                        let _ = Control::Hover.send();
+                        let _ = Control::Hover(None).send();
                     }
                 }
             }

@@ -3071,6 +3071,7 @@ fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
                 let app = s.quick_app.clone().unwrap_or(QuickApp {
                     name: tr("App"),
                     mouse: None,
+                    keyboard: false,
                 });
                 c.text(
                     870.0,
@@ -3082,10 +3083,13 @@ fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
                     Weight::Semibold,
                 );
                 let items = s.quick_app_items();
-                let (step, w) = (184.0, 172.0);
+                // As wide as the two columns below.
+                let step = 368.0 / items.len().max(2) as f32;
+                let w = step - 12.0;
                 for (k, item) in items.iter().enumerate() {
                     let (icon, label_, on) = match item {
                         QuickAppItem::Mouse => ("pointer", "Mouse", app.mouse == Some(true)),
+                        QuickAppItem::Keyboard => ("keyboard", "Keyboard", false),
                         QuickAppItem::Close => ("close", "Close", false),
                     };
                     let label = tr(label_);

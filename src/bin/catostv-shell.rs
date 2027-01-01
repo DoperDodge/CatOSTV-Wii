@@ -212,6 +212,8 @@ struct Watch {
     /// Mouse mode was on when the app was last in front (Back in the app
     /// turns it off): what the Control Center's Mouse button shows.
     mouse_live: bool,
+    /// The keyboard opens as soon as the app is in front again.
+    keyboard: bool,
     /// Last time the shell drew a frame; old = the shell is hidden.
     last_frame: Option<Instant>,
     /// Or it has switched the display off (`ShellApp::blank_since`).
@@ -346,6 +348,8 @@ fn spawn_app_watcher(
         // The app a Wii Remote's profile is chosen by, as last written.
         let mut profile_app: Option<Option<String>> = None;
         let mut told_window: Option<Option<String>> = None;
+        // What is or was written in: the keyboard goes when that changes.
+        let mut writes_in: Option<(uinput::Front, Option<String>)> = None;
         // The Android app on screen has been seen in front since it was
         // opened (so Android's home screen showing afterwards means the user
         // backed out of it, not that it is still starting).
@@ -565,6 +569,7 @@ fn spawn_app_watcher(
                 (true, false) => uinput::Front::App,
             };
             let app = fg.clone().filter(|_| now_front != uinput::Front::Shell);
+            let here = (now_front, app.clone());
             if appliance && profile_app.as_ref() != Some(&app) {
                 uinput::set_front_app(app.as_deref());
                 profile_app = Some(app);
@@ -587,6 +592,16 @@ fn spawn_app_watcher(
                     let _ = SystemRunner.run(&android::pads_cmd());
                 }
                 front = Some(now_front);
+            }
+            if appliance && writes_in.as_ref() != Some(&here) {
+                let _ = hands::tell(&hands::News::Keyboard(Some(false)));
+                writes_in = Some(here);
+            }
+            if appliance
+                && now_front != uinput::Front::Shell
+                && std::mem::take(&mut lock(&watch).keyboard)
+            {
+                let _ = hands::tell(&hands::News::Keyboard(Some(true)));
             }
             if appliance && now_front == uinput::Front::App {
                 lock(&watch).mouse_live = cursor::is_on();
@@ -1840,7 +1855,13 @@ impl ShellApp {
             .as_deref()
             .and_then(|f| self.mouse_for(f))
             .map(|_| live);
-        self.shell.quick_app = Some(catostv_core::shell::QuickApp { name, mouse });
+        let own = |f: &str| catostv_core::gamepad::REMOTE_APPS.contains(&f);
+        let keyboard = self.foreground.as_deref().is_some_and(|f| !own(f));
+        self.shell.quick_app = Some(catostv_core::shell::QuickApp {
+            name,
+            mouse,
+            keyboard,
+        });
         self.shell.open_quick(true);
     }
 
@@ -3685,6 +3706,7 @@ impl ShellApp {
                     self.sync_watch();
                 }
             }
+            Effect::AppKeyboard => lock(&self.watch).keyboard = true,
             Effect::AppWindow(action) => {
                 if action == catostv_core::toplevel::WindowAction::Close {
                     self.leave_to_shell = true;

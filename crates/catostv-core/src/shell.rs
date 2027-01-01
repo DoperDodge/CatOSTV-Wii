@@ -323,6 +323,8 @@ pub enum EthRow {
 pub enum QuickAppItem {
     /// Mouse mode for this app (`crate::cursor`): not for Android apps.
     Mouse,
+    /// The on-screen keyboard over it (`crate::app_keyboard`).
+    Keyboard,
     Close,
 }
 
@@ -333,6 +335,9 @@ pub struct QuickApp {
     /// Mouse mode is on in this app right now; `None`: not offered
     /// (Android).
     pub mouse: Option<bool>,
+    /// CatosTV's keyboard is offered: not for its own apps, where there is
+    /// nothing to write or a keyboard already.
+    pub keyboard: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1349,6 +1354,8 @@ pub enum Effect {
     AppWindow(crate::toplevel::WindowAction),
     /// Mouse mode for the app in front, on or off (kept for that app).
     AppMouse(bool),
+    /// Open the on-screen keyboard once the app is in front again.
+    AppKeyboard,
     /// Open Catfyn (its Home tile).
     OpenFin,
     /// Open Catfyn on an item's details (Options on a Home media tile).
@@ -1720,12 +1727,15 @@ impl Shell {
         }
     }
 
-    /// The app controls, in order: Mouse · Close
-    /// (no Mouse for Android apps).
+    /// The app controls, in order: Mouse · Keyboard · Close, as far as they
+    /// are offered.
     pub fn quick_app_items(&self) -> Vec<QuickAppItem> {
-        let mouse = self.quick_app.as_ref().is_some_and(|a| a.mouse.is_some());
+        let app = self.quick_app.as_ref();
+        let mouse = app.is_some_and(|a| a.mouse.is_some());
+        let keyboard = app.is_some_and(|a| a.keyboard);
         [
             mouse.then_some(QuickAppItem::Mouse),
+            keyboard.then_some(QuickAppItem::Keyboard),
             Some(QuickAppItem::Close),
         ]
         .into_iter()
@@ -3702,6 +3712,9 @@ impl Shell {
                                         Effect::AppMouse(!mouse.unwrap_or(false)),
                                         Effect::ReturnToApp,
                                     ]
+                                }
+                                QuickAppItem::Keyboard => {
+                                    vec![Effect::AppKeyboard, Effect::ReturnToApp]
                                 }
                                 QuickAppItem::Close => {
                                     vec![Effect::AppWindow(crate::toplevel::WindowAction::Close)]

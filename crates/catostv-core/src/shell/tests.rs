@@ -1638,6 +1638,7 @@ fn a_click_on_the_volume_in_quick_settings_sets_it() {
         s.quick_app = Some(QuickApp {
             name: "FreeTube".into(),
             mouse: Some(false),
+            keyboard: true,
         });
         s.open_quick(over_app);
         let row = s.quick_offset() + QUICK_ITEMS.len();
@@ -1788,8 +1789,9 @@ fn quick_settings_over_an_app_return_to_it() {
     let f = Fixture::new();
     let mut s = Shell::new();
     s.quick_app = Some(QuickApp {
-        name: "Jellyfin".into(),
+        name: "Catfyn".into(),
         mouse: None,
+        keyboard: false,
     });
     s.open_quick(true);
     assert!(matches!(s.overlay(), Some(Overlay::Quick { index: 1 })));
@@ -1804,14 +1806,27 @@ fn quick_settings_over_an_app_return_to_it() {
     s.open_quick(true);
     assert_eq!(press(&mut s, &f, &[Back]), vec![Effect::ReturnToApp]);
     assert!(!s.quick_over_app);
+    // An Android app may want to be written in.
+    s.quick_app = Some(QuickApp {
+        name: "Jellyfin".into(),
+        mouse: None,
+        keyboard: true,
+    });
+    s.open_quick(true);
+    assert_eq!(s.quick_offset(), 2);
+    assert_eq!(
+        press(&mut s, &f, &[Up, Ok]),
+        vec![Effect::AppKeyboard, Effect::ReturnToApp]
+    );
     // A Linux app also has Mouse. Up reaches that row; OK toggles it.
     s.quick_app = Some(QuickApp {
         name: "FreeTube".into(),
         mouse: Some(false),
+        keyboard: true,
     });
     s.open_quick(true);
-    assert_eq!(s.quick_offset(), 2);
-    assert!(matches!(s.overlay(), Some(Overlay::Quick { index: 2 })));
+    assert_eq!(s.quick_offset(), 3);
+    assert!(matches!(s.overlay(), Some(Overlay::Quick { index: 3 })));
     assert_eq!(
         press(&mut s, &f, &[Up, Ok]),
         vec![Effect::AppMouse(true), Effect::ReturnToApp]
@@ -1825,6 +1840,11 @@ fn quick_settings_over_an_app_return_to_it() {
     s.open_quick(true);
     assert_eq!(
         press(&mut s, &f, &[Up, Right, Ok]),
+        vec![Effect::AppKeyboard, Effect::ReturnToApp]
+    );
+    s.open_quick(true);
+    assert_eq!(
+        press(&mut s, &f, &[Up, Right, Right, Ok]),
         vec![Effect::AppWindow(crate::toplevel::WindowAction::Close)]
     );
     // Opened inside CatosTV: Back just closes it, the page stays.

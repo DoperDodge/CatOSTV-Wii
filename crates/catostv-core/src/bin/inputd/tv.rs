@@ -29,7 +29,7 @@ use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 /// The compositor is asked again for a pointer after this long.
@@ -43,6 +43,12 @@ const ARROW_EVERY: Duration = Duration::from_secs(2);
 /// after this long. Without Android in front for a while there is none.
 const HELPER_AGAIN: Duration = Duration::from_secs(5);
 const HELPER_RESTS: Duration = Duration::from_secs(60);
+
+/// On a busy TV labwc may not answer in time. What the pointer should look
+/// like is then asked for again after this long, this often in all: a mouse
+/// would have no arrow otherwise.
+const LOOK_AGAIN: Duration = Duration::from_secs(5);
+const LOOK_TRIES: u32 = 12;
 
 /// Where everything a remote does goes.
 pub trait Sink {
@@ -86,9 +92,23 @@ enum Act {
     Arrow(bool),
 }
 
+/// What is to be done next: whatever comes, or the look that labwc did not take
+/// once more.
+fn next(rx: &Receiver<Act>, left: Option<(Look, u32)>, wait: Duration) -> Option<Act> {
+    let Some((look, _)) = left else {
+        return rx.recv().ok();
+    };
+    match rx.recv_timeout(wait) {
+        Err(RecvTimeoutError::Timeout) => Some(Act::Dress(look)),
+        act => act.ok(),
+    }
+}
+
 fn acts(rx: Receiver<Act>) {
     let mut hidden: Option<x11::Hidden> = None;
-    for act in rx {
+    // A look that labwc did not take, and how often it was asked.
+    let mut left: Option<(Look, u32)> = None;
+    while let Some(act) = next(&rx, left, LOOK_AGAIN) {
         match act {
             Act::Arrow(true) => hidden = None,
             Act::Arrow(false) if hidden.is_some() || !x11::is_running(Path::new("/proc")) => {}
@@ -114,8 +134,15 @@ fn acts(rx: Receiver<Act>) {
             // (The installer's session has no hand.)
             Act::Dress(look) if look != Look::Usual && !theme::installed() => {}
             Act::Dress(look) => {
+                let tried = left
+                    .take()
+                    .filter(|(l, _)| *l == look)
+                    .map_or(0, |(_, n)| n);
                 if let Err(e) = theme::show(&mut SystemRunner, &theme::environments(), look) {
-                    log(&format!("the pointer's look: {e}"));
+                    if tried == 0 {
+                        log(&format!("the pointer's look: {e}"));
+                    }
+                    left = (tried + 1 < LOOK_TRIES).then_some((look, tried + 1));
                 }
             }
         }
@@ -648,5 +675,33 @@ pub fn look() -> Screen {
         follows: front == Front::App
             && uinput::front_window().is_some_and(|w| gamepad::FOLLOWING.contains(&w.as_str())),
         ..Screen::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_look_that_labwc_did_not_take_comes_up_again() {
+        let (tx, rx) = mpsc::channel();
+        let wait = Duration::from_millis(10);
+        let left = Some((Look::Usual, 1));
+        let usual = |act| matches!(act, Some(Act::Dress(Look::Usual)));
+        assert!(usual(next(&rx, left, wait)));
+        assert!(usual(next(&rx, left, wait)));
+        // What comes meanwhile does not wait for it, and another look is the
+        // one that counts.
+        tx.send(Act::Arrow(true)).unwrap();
+        tx.send(Act::Dress(Look::Unseen)).unwrap();
+        assert!(matches!(next(&rx, left, wait), Some(Act::Arrow(true))));
+        assert!(matches!(
+            next(&rx, left, wait),
+            Some(Act::Dress(Look::Unseen))
+        ));
+        // The service ends.
+        drop(tx);
+        assert!(next(&rx, left, wait).is_none());
+        assert!(next(&rx, None, wait).is_none());
     }
 }

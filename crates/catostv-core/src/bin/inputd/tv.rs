@@ -1,14 +1,18 @@
 //! Where everything a Wii Remote does goes: the compositor's pointer, a
 //! virtual touch screen, keyboard and game controller, the program that draws
-//! the hands (`catostv-overlay`), and CatosTV itself; and what is on the
+//! the hands (`catostv-overlay`), the helper inside Android
+//! (`catostv_core::android_hand`), and CatosTV itself; and what is on the
 //! screen. The service (`wiimote.rs`) only knows the [`Sink`].
 
 use super::{log, notify};
+use catostv_core::android_hand::{self, Do, Helper, Reach, Spot};
 use catostv_core::hands::{self, Hand, News};
 use catostv_core::ipc::{self, ShellCommand};
 use catostv_core::process::SystemRunner;
 use catostv_core::touch::TouchScreen;
-use catostv_core::uinput::{self, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Front, VirtualKeyboard};
+use catostv_core::uinput::{
+    self, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Front, KEY_ENTER, VirtualKeyboard,
+};
 use catostv_core::wiimote::engine::{MouseButton, Out, Screen};
 use catostv_core::wiimote::pad::Pad;
 use catostv_core::wiimote::seat::Id;
@@ -18,8 +22,8 @@ use catostv_core::wiimote::{
 };
 use catostv_core::wlpointer::VirtualPointer;
 use catostv_core::{android, apps, bluetooth, compositor, cursor, gamepad, x11};
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
@@ -35,6 +39,10 @@ const POINTER_RETRY: Duration = Duration::from_secs(1);
 const HANDS_GONE: Duration = Duration::from_secs(2);
 /// Seconds between looks whether X11 programs run that show an arrow.
 const ARROW_EVERY: Duration = Duration::from_secs(2);
+/// A helper in Android that ended, or that can't be had, is asked for again
+/// after this long. Without Android in front for a while there is none.
+const HELPER_AGAIN: Duration = Duration::from_secs(5);
+const HELPER_RESTS: Duration = Duration::from_secs(60);
 
 /// Where everything a remote does goes.
 pub trait Sink {
@@ -45,9 +53,12 @@ pub trait Sink {
     fn pad(&mut self, id: Id, wanted: bool);
     /// Width divided by height of a display.
     fn aspect(&mut self, display: &str) -> Option<f64>;
-    /// Something to wait for, and what to do then.
-    fn fd(&self) -> Option<RawFd>;
-    fn ready(&mut self);
+    /// This is in front from now on.
+    fn front(&mut self, front: Front);
+    /// Things to wait for, and what to do then. Returns whether the displays
+    /// may have changed.
+    fn fds(&self) -> Vec<RawFd>;
+    fn ready(&mut self, fd: RawFd) -> bool;
     /// The pointer can be moved; keys can be pressed.
     fn works(&self) -> (bool, bool);
     /// Somebody draws the hands.
@@ -132,6 +143,17 @@ pub struct Tv {
     look: Look,
     /// When to see to the X11 programs' arrow again.
     arrow_at: Instant,
+    /// The hands in Android, and who helps them there.
+    reach: Reach,
+    helper: Option<Helper>,
+    /// When to ask for it (again), or to let it go.
+    helper_at: Instant,
+    android: bool,
+    /// What they are on, and whose OK is down.
+    frames: HashMap<Id, Spot>,
+    oks: HashSet<Id>,
+    display: String,
+    start: Instant,
     acts: Sender<Act>,
     works: (bool, bool),
 }
@@ -160,6 +182,14 @@ impl Tv {
             unheard: now.checked_sub(HANDS_GONE),
             look: Look::Usual,
             arrow_at: now,
+            reach: Reach::default(),
+            helper: None,
+            helper_at: now,
+            android: false,
+            frames: HashMap::new(),
+            oks: HashSet::new(),
+            display: String::new(),
+            start: now,
             acts: tx,
             works: (
                 false,
@@ -234,6 +264,103 @@ impl Tv {
         let _ = self.acts.send(Act::Arrow(shows));
     }
 
+    fn key(&mut self, code: u16, down: bool) {
+        if let Some(k) = &mut self.keys
+            && k.key(code, down).is_err()
+        {
+            self.keys = None;
+            self.works.1 = false;
+        }
+    }
+
+    // ------------------------------------------------- inside Android
+
+    /// Seconds, for who has no clock.
+    fn secs(&self) -> f64 {
+        self.start.elapsed().as_secs_f64()
+    }
+
+    /// What became of the hands in Android.
+    fn reach(&mut self, f: impl FnOnce(&mut Reach, f64) -> Vec<Do>) {
+        let now = self.secs();
+        let mut todo = VecDeque::from(f(&mut self.reach, now));
+        while let Some(d) = todo.pop_front() {
+            match d {
+                Do::Say(line) => {
+                    if let Some(h) = &mut self.helper
+                        && let Err(e) = h.say(&line)
+                    {
+                        todo.extend(self.without_helper(&e));
+                    }
+                }
+                Do::Finger(id, at) => {
+                    let display = self.display.clone();
+                    self.touch(id, at, &display);
+                }
+                Do::Ok(id, down) => {
+                    let before = self.oks.is_empty();
+                    match down {
+                        true => _ = self.oks.insert(id),
+                        false => _ = self.oks.remove(&id),
+                    }
+                    if before != self.oks.is_empty() {
+                        self.key(KEY_ENTER, down);
+                    }
+                }
+                Do::Frame(id, spot) => {
+                    match spot {
+                        Some(s) => _ = self.frames.insert(id, s),
+                        None => _ = self.frames.remove(&id),
+                    }
+                    if let Some(News::Hand(h)) = self.hands.get_mut(&id) {
+                        h.frame = spot;
+                        let news = News::Hand(h.clone());
+                        self.draw(&news);
+                    }
+                }
+            }
+        }
+    }
+
+    fn without_helper(&mut self, why: &io::Error) -> Vec<Do> {
+        if why.kind() != io::ErrorKind::UnexpectedEof {
+            log(&format!("the hands' helper in Android: {why}"));
+        }
+        self.helper = None;
+        self.helper_at = Instant::now() + HELPER_AGAIN;
+        self.reach.gone(self.secs())
+    }
+
+    /// There is a helper as long as Android is in front (and a little
+    /// longer: starting it takes a moment). How long until the next look.
+    fn see_to_helper(&mut self) -> Option<Duration> {
+        let wanted = self.android && self.keys.is_some();
+        if wanted == self.helper.is_some() {
+            return None;
+        }
+        let wait = self.helper_at.saturating_duration_since(Instant::now());
+        if !wait.is_zero() {
+            return Some(wait);
+        }
+        if !wanted {
+            self.helper = None;
+            self.reach(Reach::gone);
+            return None;
+        }
+        match Helper::connect(Path::new(android_hand::SOCKET)) {
+            Ok(h) => self.helper = Some(h),
+            Err(e) => {
+                // (Not there on a system without Android.)
+                if e.kind() != io::ErrorKind::NotFound {
+                    log(&format!("the hands' helper in Android: {e}"));
+                }
+                self.helper_at = Instant::now() + HELPER_AGAIN;
+                return Some(HELPER_AGAIN);
+            }
+        }
+        None
+    }
+
     /// The finger of a remote's hand.
     fn touch(&mut self, id: Id, at: Option<(f64, f64)>, display: &str) {
         let n = usize::from(id).saturating_sub(1);
@@ -263,6 +390,8 @@ impl Sink for Tv {
             self.keys = None;
             self.pointer = None;
             self.pads.clear();
+            self.oks.clear();
+            self.helper_at = Instant::now() + HELPER_RESTS;
             return;
         }
         // First: making the keyboard takes as long as the compositor needs to
@@ -286,6 +415,9 @@ impl Sink for Tv {
     }
 
     fn act(&mut self, id: Id, out: Out, display: &str) {
+        if self.display != display {
+            self.display = display.into();
+        }
         match out {
             Out::Shell(cmd) => {
                 self.tell(cmd);
@@ -303,17 +435,23 @@ impl Sink for Tv {
                     pressed: h.pressed,
                     holds: h.holds,
                     opens: h.opens,
+                    frame: self.frames.get(&id).copied(),
                 });
                 self.draw(&news);
                 if self.hands.is_empty() {
                     self.told = Instant::now();
                 }
                 self.hands.insert(id, news);
+                if self.android {
+                    self.reach(|r, now| r.hand(id, Some((h.x, h.y)), now));
+                }
             }
             Out::Hand(None) => {
                 self.hands.remove(&id);
                 self.draw(&News::Gone(id));
+                self.reach(|r, now| r.hand(id, None, now));
             }
+            Out::Finger(at) if self.android => self.reach(|r, now| r.finger(id, at, now)),
             Out::Finger(at) => self.touch(id, at, display),
             Out::Raise(cmd) => _ = self.acts.send(Act::Raise(cmd)),
             Out::Home => _ = self.acts.send(Act::Raise(ShellCommand::Home)),
@@ -321,14 +459,7 @@ impl Sink for Tv {
             Out::Profile(name) => self.note("Wii Remote", &name),
             Out::MouseMode(on) => cursor::set_on(on),
             Out::MouseEnds => cursor::end(),
-            Out::Key { code, down } => {
-                if let Some(k) = &mut self.keys
-                    && k.key(code, down).is_err()
-                {
-                    self.keys = None;
-                    self.works.1 = false;
-                }
-            }
+            Out::Key { code, down } => self.key(code, down),
             Out::Mouse { button, down } => {
                 let code = match button {
                     MouseButton::Left => BTN_LEFT,
@@ -373,12 +504,48 @@ impl Sink for Tv {
         self.pointer()?.layout().aspect(display)
     }
 
-    fn fd(&self) -> Option<RawFd> {
-        self.pointer.as_ref().map(|p| p.as_fd().as_raw_fd())
+    fn front(&mut self, front: Front) {
+        let android = front == Front::Android;
+        if android == self.android {
+            return;
+        }
+        self.android = android;
+        if android {
+            self.helper_at = Instant::now();
+            for news in self.hands.values().cloned().collect::<Vec<_>>() {
+                if let News::Hand(h) = news {
+                    self.reach(|r, now| r.hand(h.id, Some((h.x, h.y)), now));
+                }
+            }
+        } else {
+            self.helper_at = Instant::now() + HELPER_RESTS;
+            self.reach(Reach::leave);
+        }
     }
 
-    fn ready(&mut self) {
-        self.point(VirtualPointer::follow);
+    fn fds(&self) -> Vec<RawFd> {
+        let pointer = self.pointer.as_ref().map(|p| p.as_fd().as_raw_fd());
+        let helper = self.helper.as_ref().map(Helper::fd);
+        pointer.into_iter().chain(helper).collect()
+    }
+
+    fn ready(&mut self, fd: RawFd) -> bool {
+        let Some(h) = self.helper.as_mut().filter(|h| h.fd() == fd) else {
+            self.point(VirtualPointer::follow);
+            return true;
+        };
+        match h.lines() {
+            Ok(lines) => {
+                for line in lines {
+                    self.reach(|r, now| r.heard(&line, now));
+                }
+            }
+            Err(e) => {
+                let then = self.without_helper(&e);
+                self.reach(|_, _| then);
+            }
+        }
+        false
     }
 
     fn works(&self) -> (bool, bool) {
@@ -390,8 +557,14 @@ impl Sink for Tv {
     }
 
     fn again(&mut self) -> Option<Duration> {
+        let helper = self.see_to_helper();
+        self.reach(Reach::tick);
+        let now = self.secs();
+        let reach =
+            (self.reach.next()).and_then(|t| Duration::try_from_secs_f64((t - now).max(0.0)).ok());
+        let android = [helper, reach].into_iter().flatten().min();
         if self.hands.is_empty() {
-            return None;
+            return android;
         }
         if self.told.elapsed() >= hands::AGAIN {
             self.told = Instant::now();
@@ -402,7 +575,8 @@ impl Sink for Tv {
         if Instant::now() >= self.arrow_at {
             self.arrow();
         }
-        Some(hands::AGAIN.saturating_sub(self.told.elapsed()))
+        let again = hands::AGAIN.saturating_sub(self.told.elapsed());
+        Some(android.map_or(again, |t| t.min(again)))
     }
 
     fn switch_off(&mut self, address: &str) {

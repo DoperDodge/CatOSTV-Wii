@@ -33,6 +33,13 @@ const OPENS: f64 = 0.35;
 const RIPPLE: f64 = 0.32;
 const RING: f32 = 30.0;
 const RING_WIDTH: f32 = 3.0;
+/// What the hand is on, where the app doesn't show it: a frame this far
+/// outside of it, this wide, with corners this round (design units). None
+/// around what is nearly a page (shares of the screen).
+const FRAME_GAP: f32 = 4.0;
+const FRAME_WIDTH: f32 = 3.0;
+const FRAME_ROUND: f32 = 12.0;
+const FRAME_MOST: f64 = 0.4;
 /// The hand can be turned any way: its picture reaches this far from the
 /// fingertip (shares of its height), with its shadow.
 const REACH: f32 = 1.12;
@@ -199,23 +206,27 @@ struct Shown {
     /// What was drawn, as far as it can be told apart.
     looks: Option<[i32; 6]>,
     at: Option<(i32, i32)>,
-    /// Side in logical pixels.
-    side: i32,
+    /// In logical pixels.
+    size: (i32, i32),
 }
 
 impl Shown {
-    fn new(overlay: &mut Overlay, board: Board, side: f32, scale: f64) -> Result<Self> {
-        // A whole number of pixels for every usual scale.
-        let side = (side / 4.0).ceil() as i32 * 4;
-        let px = (f64::from(side) * scale).round() as u32;
+    fn new(overlay: &mut Overlay, board: Board, size: (f32, f32), scale: f64) -> Result<Self> {
+        let size = (Self::whole(size.0), Self::whole(size.1));
+        let px = |side: i32| (f64::from(side) * scale).round() as u32;
         Ok(Self {
             sprite: overlay.sprite(board)?,
-            painting: Painting::new(px, px),
+            painting: Painting::new(px(size.0), px(size.1)),
             used: Area::NOTHING,
             looks: None,
             at: None,
-            side,
+            size,
         })
+    }
+
+    /// A whole number of pixels for every usual scale.
+    fn whole(side: f32) -> i32 {
+        (side / 4.0).ceil() as i32 * 4
     }
 
     /// Draw it if it looks different. `draw` gets the middle of the picture.
@@ -234,11 +245,9 @@ impl Shown {
         self.looks = Some(looks);
         let before = std::mem::replace(&mut self.used, Area::NOTHING);
         self.painting.clear(before);
-        let middle = self.painting.w as f32 / 2.0;
+        let middle = pos2(self.painting.w as f32, self.painting.h as f32) * 0.5;
         let all = self.painting.all();
-        self.used = painter.paint(&mut self.painting, all, unit, now, |c| {
-            draw(c, pos2(middle, middle));
-        });
+        self.used = painter.paint(&mut self.painting, all, unit, now, |c| draw(c, middle));
         let changed = match before.with(self.used) {
             a if a.is_empty() => all,
             a => a,
@@ -249,7 +258,7 @@ impl Shown {
                 w: self.painting.w,
                 h: self.painting.h,
                 pixels: &self.painting.pixels,
-                size: (self.side, self.side),
+                size: self.size,
                 changed: (
                     changed.x0 as u32,
                     changed.y0 as u32,
@@ -263,8 +272,8 @@ impl Shown {
 
     /// Its middle goes there (logical pixels).
     fn place(&mut self, overlay: &mut Overlay, x: f64, y: f64) -> Result<bool> {
-        let half = f64::from(self.side) / 2.0;
-        let at = ((x - half).round() as i32, (y - half).round() as i32);
+        let corner = |middle: f64, side: i32| (middle - f64::from(side) / 2.0).round() as i32;
+        let at = (corner(x, self.size.0), corner(y, self.size.1));
         if self.at == Some(at) {
             return Ok(false);
         }
@@ -283,6 +292,7 @@ struct Table {
     beat: Option<f64>,
     hands: BTreeMap<Id, Shown>,
     rings: BTreeMap<Id, Shown>,
+    frames: BTreeMap<Id, Shown>,
 }
 
 /// All of it, on the compositor.
@@ -475,6 +485,7 @@ impl Stage {
                 beat: None,
                 hands: BTreeMap::new(),
                 rings: BTreeMap::new(),
+                frames: BTreeMap::new(),
             });
         }
         Ok(())
@@ -505,7 +516,7 @@ impl Stage {
                     Some(s) => t.rings.entry(id).or_insert(s),
                     None => {
                         let side = 2.0 * (RING + RING_WIDTH) * unit;
-                        let s = Shown::new(overlay, t.board, side, scale)?;
+                        let s = Shown::new(overlay, t.board, (side, side), scale)?;
                         t.rings.entry(id).or_insert(s)
                     }
                 };
@@ -534,7 +545,8 @@ impl Stage {
                 let shown = match t.hands.remove(&id) {
                     Some(s) => t.hands.entry(id).or_insert(s),
                     None => {
-                        let s = Shown::new(overlay, t.board, 2.0 * REACH * SIZE * unit, scale)?;
+                        let side = 2.0 * REACH * SIZE * unit;
+                        let s = Shown::new(overlay, t.board, (side, side), scale)?;
                         t.hands.entry(id).or_insert(s)
                     }
                 };
@@ -556,9 +568,42 @@ impl Stage {
                 overlay.remove_sprite(s.sprite)?;
                 changed = true;
             }
+            let framed = h.told.frame.filter(|_| h.here && here(&h.told.display));
+            let framed = framed.filter(|[l, t, r, b]| (r - l) * (b - t) <= FRAME_MOST);
+            // (Without its hand there is nothing it could be under.)
+            if let (Some([left, top, right, bottom]), Some(hand)) = (framed, t.hands.get(&id)) {
+                let (x0, y0) = at(left, top);
+                let (x1, y1) = at(right, bottom);
+                let (w, h) = ((x1 - x0) as f32, (y1 - y0) as f32);
+                let edge = 2.0 * (FRAME_GAP + FRAME_WIDTH) * unit;
+                let size = (w + edge, h + edge);
+                let fits = (Shown::whole(size.0), Shown::whole(size.1));
+                let shown = match t.frames.remove(&id) {
+                    Some(s) if s.size == fits => t.frames.entry(id).or_insert(s),
+                    other => {
+                        if let Some(s) = other {
+                            overlay.remove_sprite(s.sprite)?;
+                        }
+                        let s = Shown::new(overlay, t.board, size, scale)?;
+                        overlay.below(s.sprite, hand.sprite)?;
+                        t.frames.entry(id).or_insert(s)
+                    }
+                };
+                let looks = [w as i32, h as i32, id.into(), 0, 0, 0];
+                changed |= shown.draw(overlay, painter, looks, px, now, |c, middle| {
+                    let gap = vec2(FRAME_GAP, FRAME_GAP) * c.s;
+                    let inner = vec2(w, h) * scale as f32;
+                    let rect = Rect::from_center_size(middle, inner + gap * 2.0);
+                    c.outline(rect, FRAME_ROUND, FRAME_WIDTH, hand::colour(id));
+                })?;
+                changed |= shown.place(overlay, (x0 + x1) / 2.0, (y0 + y1) / 2.0)?;
+            } else if let Some(s) = t.frames.remove(&id) {
+                overlay.remove_sprite(s.sprite)?;
+                changed = true;
+            }
         }
         // Whoever has gone completely.
-        for list in [&mut t.hands, &mut t.rings] {
+        for list in [&mut t.hands, &mut t.rings, &mut t.frames] {
             let gone: Vec<Id> = list
                 .keys()
                 .filter(|id| !self.hands.contains_key(id))

@@ -595,6 +595,7 @@ impl<S: Sink> Service<S> {
             // Presses wait in the device while the keyboard is made.
             self.sink.active(true);
             self.look(now);
+            self.sink.front(self.seat.current_screen().front);
         }
         // It connects because somebody has pressed a button on it.
         let outs = self.seat.with(id, now, |e| e.is_there());
@@ -1012,8 +1013,11 @@ impl<S: Sink> Service<S> {
                 .unwrap_or(self.seat.current_screen().aspect),
         };
         if screen != *self.seat.current_screen() {
+            let front = screen.front;
             let outs = self.seat.screen(screen, now);
             self.act(outs);
+            // (Whatever was held was let go of where it was held.)
+            self.sink.front(front);
             self.news = true;
         }
     }
@@ -1221,7 +1225,7 @@ impl<S: Sink> Service<S> {
             Watch,
             Control,
             Wake,
-            Sink,
+            Sink(RawFd),
             Mouse,
             Part(u64, Node),
         }
@@ -1232,9 +1236,7 @@ impl<S: Sink> Service<S> {
         if let Some(c) = &self.control {
             fds.push((c.as_raw_fd(), From::Control));
         }
-        if let Some(fd) = self.sink.fd() {
-            fds.push((fd, From::Sink));
-        }
+        fds.extend(self.sink.fds().into_iter().map(|fd| (fd, From::Sink(fd))));
         if !self.remotes.is_empty() || self.dress_at.is_some() {
             fds.extend(self.mice.fds().map(|fd| (fd, From::Mouse)));
         }
@@ -1289,9 +1291,10 @@ impl<S: Sink> Service<S> {
                         self.finished(d, now);
                     }
                 }
-                From::Sink => {
-                    self.sink.ready();
-                    self.look(now);
+                From::Sink(fd) => {
+                    if self.sink.ready(fd) {
+                        self.look(now);
+                    }
                 }
                 From::Mouse => self.mice.read(now),
                 From::Part(serial, node) => self.read(serial, node),
@@ -1418,6 +1421,8 @@ mod tests {
         pads: Vec<(Id, bool)>,
         displays: Vec<String>,
         off: Vec<String>,
+        /// What is in front, and how many outputs there were before.
+        fronts: Vec<(Front, usize)>,
         dress: Vec<Look>,
         /// Nobody draws the hands.
         no_hands: bool,
@@ -1446,10 +1451,17 @@ mod tests {
         fn aspect(&mut self, _: &str) -> Option<f64> {
             Some(16.0 / 9.0)
         }
-        fn fd(&self) -> Option<RawFd> {
-            None
+        fn front(&mut self, front: Front) {
+            let mut l = self.0.borrow_mut();
+            let before = l.outs.len();
+            l.fronts.push((front, before));
         }
-        fn ready(&mut self) {}
+        fn fds(&self) -> Vec<RawFd> {
+            Vec::new()
+        }
+        fn ready(&mut self, _: RawFd) -> bool {
+            false
+        }
         fn works(&self) -> (bool, bool) {
             (true, true)
         }
@@ -1880,6 +1892,31 @@ mod tests {
         rig.unplug(1);
         rig.until("gone", |r| r.s.remotes.is_empty());
         assert!(rig.did(&key(false)));
+    }
+
+    #[test]
+    fn whoever_acts_knows_what_is_in_front() {
+        let mut rig = Rig::new("front");
+        // The service started again while Android was there.
+        *rig.screen.borrow_mut() = screen(Front::Android, None, false);
+        rig.s.look(0.0);
+        rig.log.borrow_mut().fronts.clear();
+        rig.remote(1, "a");
+        rig.until("connected", |r| !r.s.remotes.is_empty());
+        let last = |r: &Rig| r.log.borrow().fronts.last().copied();
+        assert_eq!(last(&rig).map(|f| f.0), Some(Front::Android));
+        rig.button(1, Button::A, true);
+        let up = |o: &(Id, Out)| matches!(o.1, Out::Key { down: false, .. });
+        let down = Out::Key {
+            code: KEY_ENTER,
+            down: true,
+        };
+        rig.until("OK down", |r| r.did(&down));
+        *rig.screen.borrow_mut() = screen(Front::App, Some("cattube"), false);
+        rig.until("the app", |r| last(r).map(|f| f.0) == Some(Front::App));
+        // What was held in Android was let go of there.
+        let at = rig.log.borrow().outs.iter().position(up).unwrap();
+        assert!(at < last(&rig).unwrap().1);
     }
 
     /// Somebody at the other end of the battery's file who takes a second,

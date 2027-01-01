@@ -32,6 +32,9 @@ pub struct Hand {
     /// pages, which tell by the shape of the system's pointer, and that one is
     /// where this hand is.)
     pub opens: bool,
+    /// What it is on, where the app shows nothing of that by itself: left,
+    /// top, right, bottom (shares of the display).
+    pub frame: Option<[f64; 4]>,
 }
 
 /// One message.
@@ -57,8 +60,11 @@ impl News {
                         how.push(letter);
                     }
                 }
+                let frame: String = (h.frame.iter().flatten())
+                    .map(|side| format!(" {side:.4}"))
+                    .collect();
                 format!(
-                    "hand {} {display} {:.5} {:.5} {} {how}",
+                    "hand {} {display} {:.5} {:.5} {} {how}{frame}",
                     h.id, h.x, h.y, h.roll
                 )
             }
@@ -77,6 +83,12 @@ impl News {
                 let (x, y) = (share(words.next()?)?, share(words.next()?)?);
                 let roll = words.next()?.parse().ok()?;
                 let how = words.next()?;
+                let sides: Vec<f64> = words.by_ref().map(share).collect::<Option<_>>()?;
+                let frame = match sides[..] {
+                    [] => None,
+                    [l, t, r, b] if l < r && t < b => Some([l, t, r, b]),
+                    _ => return None,
+                };
                 Self::Hand(Hand {
                     id,
                     display: if display == "-" { "" } else { display }.into(),
@@ -86,6 +98,7 @@ impl News {
                     pressed: how.contains('p'),
                     holds: how.contains('h'),
                     opens: how.contains('o'),
+                    frame,
                 })
             }
             _ => return None,
@@ -114,6 +127,7 @@ mod tests {
             pressed: true,
             holds: false,
             opens: true,
+            frame: None,
         };
         let text = News::Hand(hand.clone()).encode();
         assert_eq!(text, "hand 2 HDMI-A-1 0.25000 1.00000 -37 -po");
@@ -126,6 +140,10 @@ mod tests {
                 ..hand
             }),
             News::Hand(Hand::default()),
+            News::Hand(Hand {
+                frame: Some([0.25, 0.0, 0.5, 1.0]),
+                ..Hand::default()
+            }),
             News::Gone(4),
         ] {
             assert_eq!(News::parse(&news.encode()), Some(news));
@@ -147,6 +165,10 @@ mod tests {
             "hand 1 A 0.5 NaN 0 -",
             "hand 1 A 0.5 0.5 200 -",
             "hand 1 A 0.5 0.5 0 - more",
+            "hand 1 A 0.5 0.5 0 - 0.1 0.2 0.3",
+            "hand 1 A 0.5 0.5 0 - 0.1 0.2 0.1 0.3",
+            "hand 1 A 0.5 0.5 0 - 0.1 0.2 0.3 0.4 0.5",
+            "hand 1 A 0.5 0.5 0 - 0.1 0.2 1.3 0.4",
         ] {
             assert_eq!(News::parse(text), None, "{text:?}");
         }

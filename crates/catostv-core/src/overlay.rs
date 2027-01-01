@@ -643,6 +643,17 @@ impl Overlay {
         Ok(())
     }
 
+    /// It lies under another sprite of its board. Seen with the next
+    /// [`Self::show`].
+    pub fn below(&mut self, sprite: Sprite, other: Sprite) -> Result<()> {
+        match self.surfaces.get(&sprite.0) {
+            Some(s) if self.surfaces.contains_key(&other.0) => {
+                self.conn.send(s.role, 3, &[Arg::U(other.0)])
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn remove_sprite(&mut self, sprite: Sprite) -> Result<()> {
         self.remove(sprite.0)
     }

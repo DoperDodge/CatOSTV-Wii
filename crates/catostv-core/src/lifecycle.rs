@@ -70,6 +70,9 @@ pub enum LaunchResult {
 
 struct Tracked {
     child: Option<Child>,
+    /// Further starts of it ([`AppManager::start_again`]).
+    again: Vec<Child>,
+    since: Instant,
     pgid: i32,
     leader_status: Option<ExitStatus>,
     closing_since: Option<Instant>,
@@ -77,6 +80,21 @@ struct Tracked {
     /// Replaced by a new instance while it was closing: its end is not
     /// reported under the app's id (that is the new instance now).
     superseded: bool,
+}
+
+impl Tracked {
+    fn new(child: Option<Child>, pgid: i32) -> Self {
+        Self {
+            child,
+            again: vec![],
+            since: Instant::now(),
+            pgid,
+            leader_status: None,
+            closing_since: None,
+            killed: false,
+            superseded: false,
+        }
+    }
 }
 
 /// Tracks running apps. Call [`AppManager::poll`] regularly (the shell does
@@ -141,17 +159,7 @@ impl AppManager {
         let mut groups = read_groups(&path);
         if let Some(index) = groups.iter().position(|(_, id)| Some(id.as_str()) == keep) {
             let (pgid, id) = groups.swap_remove(index);
-            self.tracked.insert(
-                id,
-                Tracked {
-                    child: None,
-                    pgid,
-                    leader_status: None,
-                    closing_since: None,
-                    killed: false,
-                    superseded: false,
-                },
-            );
+            self.tracked.insert(id, Tracked::new(None, pgid));
         }
         stop_groups(&groups);
         self.record = Some(path);
@@ -212,22 +220,10 @@ impl AppManager {
         {
             t.superseded = true;
         }
-        let argv = app.launch_argv()?;
-        if crate::process::find_executable(&argv[0]).is_none() {
-            return Err(Error::msg(format!("{} is not installed", app.name)));
-        }
+        let mut command = command(app)?;
         let (stdout, stderr) = self.log_files(&app.id);
-        let child = Command::new(&argv[0])
-            .args(&argv[1..])
-            .env("CATOSTV_APP_ID", &app.id)
-            // The hand of a Wii Remote, where it is the pointer now.
-            .envs(wiimote::theme::for_apps().map(|t| ("XCURSOR_THEME", t)))
-            .stdin(Stdio::null())
-            .stdout(stdout)
-            .stderr(stderr)
-            .process_group(0)
-            .spawn()
-            .map_err(|e| Error::msg(format!("{} could not start: {e}", app.name)))?;
+        command.stdout(stdout).stderr(stderr).process_group(0);
+        let child = spawn(&mut command, app)?;
         let pgid = child.id() as i32;
         // A non-singleton app launched twice keeps only the newest handle
         // under its id; the older instance is still reaped below because
@@ -235,19 +231,27 @@ impl AppManager {
         if let Some(old) = self.tracked.remove(&app.id) {
             self.tracked.insert(format!("{}#{}", app.id, old.pgid), old);
         }
-        self.tracked.insert(
-            app.id.clone(),
-            Tracked {
-                child: Some(child),
-                pgid,
-                leader_status: None,
-                closing_since: None,
-                killed: false,
-                superseded: false,
-            },
-        );
+        self.tracked
+            .insert(app.id.clone(), Tracked::new(Some(child), pgid));
         self.write_record();
         Ok(LaunchResult::Started)
+    }
+
+    /// Start it once more beside the one that runs. Apps that run on without
+    /// a window (in the tray) show one then, and the second start ends.
+    pub fn start_again(&mut self, app: &AppEntry) -> Result<()> {
+        let Some(t) = self.tracked.get_mut(&app.id) else {
+            return Err(Error::msg(format!("{} is not running", app.name)));
+        };
+        let mut command = command(app)?;
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        t.again.push(spawn(command.process_group(t.pgid), app)?);
+        Ok(())
+    }
+
+    /// How long ago it was started.
+    pub fn age(&self, id: &str) -> Option<Duration> {
+        Some(self.tracked.get(id)?.since.elapsed())
     }
 
     fn log_files(&self, id: &str) -> (Stdio, Stdio) {
@@ -292,6 +296,8 @@ impl AppManager {
                 t.leader_status = Some(status);
                 t.child = None;
             }
+            t.again
+                .retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_))));
             let leader_gone = t.child.is_none();
             if leader_gone && !group_alive(t.pgid) {
                 finished.push(key.clone());
@@ -339,6 +345,28 @@ impl AppManager {
             self.close(&id);
         }
     }
+}
+
+/// How an app is started.
+fn command(app: &AppEntry) -> Result<Command> {
+    let argv = app.launch_argv()?;
+    if crate::process::find_executable(&argv[0]).is_none() {
+        return Err(Error::msg(format!("{} is not installed", app.name)));
+    }
+    let mut command = Command::new(&argv[0]);
+    command
+        .args(&argv[1..])
+        .env("CATOSTV_APP_ID", &app.id)
+        // The hand of a Wii Remote, where it is the pointer now.
+        .envs(wiimote::theme::for_apps().map(|t| ("XCURSOR_THEME", t)))
+        .stdin(Stdio::null());
+    Ok(command)
+}
+
+fn spawn(command: &mut Command, app: &AppEntry) -> Result<Child> {
+    command
+        .spawn()
+        .map_err(|e| Error::msg(format!("{} could not start: {e}", app.name)))
 }
 
 fn describe_status(s: ExitStatus) -> String {
@@ -466,6 +494,40 @@ mod tests {
             poll_until(&mut m, 5),
             vec![LifecycleEvent::Closed { id: "tube".into() }]
         );
+    }
+
+    #[test]
+    fn an_app_without_a_window_is_started_once_more() {
+        // The second start tells the first one, and ends.
+        let dir = crate::testutil::TempDir::new("start-again");
+        let asked = dir.path().join("asked");
+        let start = format!(
+            "sh -c 'if [ -e {0} ]; then echo again >> {0}; else touch {0}; exec sleep 30; fi'",
+            asked.display()
+        );
+        let steam = app("steam", &start);
+        let mut m = AppManager::new(None);
+        assert!(m.start_again(&steam).is_err(), "nothing runs");
+        assert_eq!(m.age("steam"), None);
+        m.launch(&steam).unwrap();
+        while !asked.exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        m.start_again(&steam).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while std::fs::read_to_string(&asked).unwrap() != "again\n" {
+            assert!(Instant::now() < until, "it was not asked");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        while !m.tracked["steam"].again.is_empty() {
+            assert!(Instant::now() < until, "the second start is left over");
+            assert!(m.poll().is_empty(), "the app itself runs on");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(m.is_running("steam") && m.age("steam").is_some());
+        m.close("steam");
+        let id = "steam".into();
+        assert_eq!(poll_until(&mut m, 5), [LifecycleEvent::Closed { id }]);
     }
 
     #[test]

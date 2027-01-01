@@ -1,0 +1,252 @@
+# After the first test on a real TV
+
+The first build ran on a real TV, with real Wii Remotes, at the end of December 2026:
+a Dell Latitude E7470 (Intel graphics), CatosTV on a 128 GB USB stick, a Samsung TV as
+second screen. It installs and runs. This is the list of what the maintainer found and
+wants next, what is known about each item, and how it will be done.
+
+**How to read it.** A box is ticked when the work is in the branch with its tests.
+*Needs the TV* means that no test here can show it: it gets a step in
+[the checklist for a real TV](../TEST-REPORT.md#8-trying-it-on-a-real-tv) and counts as
+fixed only after somebody has tried it there. Words in quotation marks are the
+maintainer's.
+
+**Rules for the work**
+
+* Find the cause first. Then a test that fails, the fix, all tests, a small commit, push.
+* MANUAL.md and the other documents say what the build does, not what it should do.
+* Nothing is merged into `main` and no release is published without the maintainer's OK.
+* The rules of `PLAN.md` still hold: no DRM tricks, official apps and sites only, no new
+  root service for the remote, settings and sign-ins stay on the TV, a keyboard or an
+  ordinary remote can always do everything.
+
+**Order:** 1 the hand, 2 windows, 3 Store, Steam and games, 4 sound, 5 updates,
+6 Dolphin, 7 smaller items, 8 desktop mode (a plan only).
+
+---
+
+## Group 1: one Wii hand everywhere
+
+"the goal for android apps is that i want it to feel universal like the home screen wii
+hand, they should work exactly the same, same as web browser"
+
+### What is different today, and why
+
+| On the TV | Cause in the code |
+| --- | --- |
+| Outside Home the hand is smaller and always points | Home draws its own hand (`src/hand.rs`), 74/720 of the screen's height, and it turns, presses and opens. Elsewhere the compositor shows a cursor theme (`wiimote/theme.rs`): one picture, in the sizes cursors have |
+| In Android there is an arrow | Android draws the mouse pointer itself |
+| The hand is missing in apps until *Mouse* is switched on | `Engine::hand_wanted`: in apps only with mouse mode, in Android never |
+| Holding A and moving does nothing useful | A is a mouse button there; scrolling by hand is on B, in one profile |
+| One hand for all remotes | `Seat` gives the one system pointer to one remote at a time |
+| No keyboard on websites | The on-screen keyboard (`osk.rs`) is part of CatosTV's own pages |
+
+### The design
+
+**The hand is a finger.** It does the same thing everywhere, and everything below follows
+from this table.
+
+| With the remote | Home | Websites, Linux apps, Store apps | Android |
+| --- | --- | --- | --- |
+| Point | Selects what is under the hand | The app's own highlight | The hand moves |
+| Press A | OK | Tap | Tap |
+| Hold A and move | Scrolls | Drags and scrolls | Drags and scrolls |
+| Hold A still | Options | The app's own long press | The app's own long press |
+| B | Back | Back | Back |
+| D-pad | Moves the selection; the hand steps aside, and A is OK until the remote is moved | The same | The same. Needed for apps that only listen to a TV remote |
+
+1. **One program draws every hand: `catostv-overlay`** (new, in the GUI crate). It puts
+   one surface over everything on the chosen display (`zwlr_layer_shell_v1`, layer
+   *overlay*), lets all input through, and draws up to four hands in it: same pictures,
+   size, tilt, press, number and fading as Home has now. Home stops drawing its own. So
+   there is one hand in the code, and it cannot look different in two places. With no
+   hand to show the surface is gone, and a full-screen film goes straight to the display
+   as before.
+2. **Every remote has its own hand**, up to four. `Seat` keeps one *main* hand, which
+   moves the system's pointer (that is what highlights things). The others are shown and
+   can press: on Home a press makes that hand the main one, in apps each hand is a finger
+   of its own.
+3. **Pressing is touching.** In apps the service presses through a virtual touch screen
+   (`uinput`, one finger per player). Apps then tap, drag, scroll and long-press by their
+   own rules. An app without touch gets a mouse click: labwc translates. In Android this
+   also takes the arrow away, because nothing moves Android's mouse any more.
+4. **No second pointer.** While a hand is on the screen the system's pointer is
+   invisible; a mouse or touchpad that moves brings the normal arrow back. Without
+   `catostv-overlay` (an older or broken session) the cursor theme is used as today.
+5. **The on-screen keyboard** is drawn by the same program, in the look of CatosTV's own.
+   labwc tells it when a text box gets the focus (`zwp_input_method_v2`), and it types
+   through the same way. It opens after a press on a text box, moves out of the way of
+   that box, and works with the hand, the D-pad and every other remote. Programs that
+   don't report text boxes (Steam and other X11 programs) get it from Quick settings or
+   a button of the remote. In Android, Android's own keyboard opens; CatosTV makes sure
+   that it does.
+
+### Steps
+
+- [ ] **1.1 Try the ground** on the virtual TV: a surface over a full-screen app; a uinput
+      touch screen with one and with two displays; what Firefox, CatTube, mpv and an X11
+      program do with a tap, a drag and a long press; how Firefox reports a text box; how
+      the pointer can be made invisible and visible again, and how long that takes.
+      *Done when* each answer is in `docs/WII-REMOTE-ARCHITECTURE.md`.
+- [ ] **1.2 The overlay's ground floor**: `wayland.rs` learns to pass pictures on;
+      `overlay.rs` (surfaces), `hands.rs` (messages from the service). Tests against a
+      compositor made of test data, and against labwc.
+- [ ] **1.3 The hand's drawing** moves from the shell to the overlay. Tests: the same
+      picture at the same size as Home's today, at 720p, 1080p and 4K; turned, pressed,
+      open, closed; fading.
+- [ ] **1.4 The finger**: a virtual touch screen in the service, one finger per remote.
+      Nothing stays pressed when an app changes, a remote goes or the service ends.
+- [ ] **1.5 The rules** in `Engine` and `Seat`: the hand in every app with the *CatosTV*
+      profile; tap, drag, long press; the D-pad puts it aside everywhere; every remote has
+      its hand; a press by another hand on Home.
+- [ ] **1.6 The pointer underneath**: invisible while a hand is there, back for a mouse.
+- [ ] **1.7 Home** uses the overlay's hand and tells it when there is something to press.
+      Holding A and moving scrolls Home's pages too.
+- [ ] **1.8 The keyboard** over websites and apps, with the hand, the D-pad and a real
+      keyboard; the entry in Quick settings; the button action; Android's setting.
+- [ ] **1.9 Documents**: MANUAL.md, STREAMING-SERVICES.md, the architecture note, the
+      checklist for the TV.
+- [ ] **1.10 The virtual TV** with everything together: two remotes, a mouse in between, a
+      film underneath, the service and the overlay killed on purpose.
+
+**Needs the TV:** Android (profile screen, scrolling, its keyboard), the size and the speed
+of the hand on the Samsung, two or more real remotes, a sign-in on a website.
+
+**To ask:** which Android app has the profile screen on which A did nothing. Some apps
+for Android TV ignore every kind of pointer, taps included. There only the D-pad helps,
+and the D-pad is in the design for that reason.
+
+---
+
+## Group 2: windows
+
+- [ ] **2.1 Back to the window that was in front.** With Minecraft started from Modrinth,
+      Quick settings led back to Modrinth, with no way to Minecraft. Likely cause, to be
+      proved first: CatosTV remembers *which app* was in front, not which window, and
+      `toplevel::activate` takes the newest window with that app's name. Instead one
+      connection stays open, follows all windows and knows the order in which they were
+      used. Coming back means: that window.
+- [ ] **2.2 Recents shows windows**, one card each, with switching and closing. Two windows
+      of one app are two cards.
+- [ ] **2.3 Running programs**, a page like a task manager: every window and every program
+      of the TV account, also those that are not on Home, with memory and processor use.
+      Close asks the program first and ends it after a few seconds.
+- [ ] **2.4 Small windows keep their size.** The catch-all rule in `rc.xml` maximizes every
+      window of the type *normal*. For Wayland programs labwc guesses that type. Dialogs and
+      windows of a fixed size stay as they are, in the middle of their app, with a way to
+      close them by remote. Tests with labwc: a dialog, a fixed-size window, a small X11
+      window, an ordinary app.
+
+**Needs the TV:** Minecraft from Modrinth; Steam's small window.
+
+---
+
+## Group 3: Store, Steam and games
+
+- [ ] **3.1 Steam's page says Protontricks.** `parse_app_details` takes the first
+      `<id>` with the app's name anywhere; Protontricks recommends Steam and comes first.
+      Only a component's own `<id>` may count. Test with both orders.
+- [ ] **3.2 Steam's first start and Big Picture.** Find out what the Store's Steam does at
+      its first start, and why Big Picture is slow on Intel graphics (size of the picture,
+      drawing without the graphics chip, something else). Then: a choice between a normal
+      window and Big Picture, 1080p at first on weak graphics, and `gamescope` if it helps.
+      Big Picture does not become the default before the cause is known.
+- [ ] **3.3 Old games fill the screen.** Command & Conquer "isn't sized well on the tv at
+      all": about 1024×768, near the top left. A full-screen game of a low resolution is
+      scaled up and centred, and keeps its shape. Test with an X11 program that does what
+      such games do.
+- [ ] **3.4 "Disk full" with 88 GB free.** Not certain that it was on CatosTV. Check where
+      each Store browser puts a download and how much room there is, above all in
+      memory-backed directories. Store browsers may write to *Downloads*.
+
+**Needs the TV:** all of Steam; a big download.
+
+---
+
+## Group 4: sound
+
+- [ ] **4.1 One press counts once.** "when i unmute the tv it re mutes itself". It may be
+      the TV's own mute. CatosTV's part: `audio::toggle_mute` flips, so a press that arrives
+      twice (keyboard and HDMI-CEC, for example) undoes itself. Find every way a mute can
+      come in, count one press once, and let mute say *on* or *off*.
+- [ ] **4.2 Sound that stops after the first time.** Look at what changes when the display
+      or the HDMI output goes and comes back, and whether CatosTV then still plays to the TV.
+
+**Needs the TV:** both.
+
+---
+
+## Group 5: updates
+
+The original's updater is in the code (`updates.rs`, `/usr/local/lib/catostv/update`),
+but it asks the original's server, and that never has a release of this edition.
+
+- [ ] **5.1 The design**, written down first: where releases come from (this repository's
+      GitHub Releases), who signs them and where the key is, what happens when the power
+      goes in the middle, how to go back, what is kept (apps, sign-ins, saves, settings).
+- [ ] **5.2 Build it**, with tests on the virtual TV: an update, a power cut at every
+      stage, going back, a damaged and a wrongly signed download.
+- [ ] **5.3 The way there.** The installed version can't update itself to the first one that
+      can. A simple manual way, without losing anything.
+
+**To ask:** the signing key. Only the maintainer can put it into the repository's secrets.
+
+---
+
+## Group 6: built-in Dolphin
+
+"i want it to use the public github repo of dolophin emulator and make a version of it
+that comes pre installed with the os (installs with the next update on existing systems
+using os, and replaces old dolphin app) the new version works directly with the wii remote
+system of the os, and basically you should be able to navigate the main menu of the dolphin
+app, and when launching a game it switches into the actual wii remote mode."
+
+- [ ] **6.1 The remote reaches Dolphin at all.** With *Hands off* set by hand the remote gave
+      no input. Likely cause: nothing lets the TV account open the remote's `hidraw`
+      device. Prove it with the emulated remote, then the access rule, for Wii Remotes only.
+- [ ] **6.2 Menu and game.** In Dolphin's menus the hand, in a game the remote itself
+      (buttons, pointer, motion), without pairing again; the hand is back when the game
+      ends. Home held for 1.5 seconds always leads out.
+- [ ] **6.3 Our own build** from Dolphin's public source, with our changes as patches in this
+      repository, built by GitHub, its source published with it (GPL). No games and no
+      Nintendo files.
+- [ ] **6.4 Moving in.** Saves, settings and game folders of the Store's Dolphin are copied,
+      compared, and only then is the old app removed.
+
+Comes together with group 5 or after it.
+
+---
+
+## Group 7: smaller items
+
+- [ ] **7.1** A terminal on the TV.
+- [ ] **7.2** A page with each Store app's permissions, in plain words. (An idea, not a
+      request; Sober asked for `device=input`.)
+- [ ] **7.3** A picture of one's own as Home's background.
+- [ ] **7.4** *Settings → Display*: a hint about the TV's own *Screen Fit*, which solved the
+      cut-off edges, and *Picture fit* for apps too. (Low priority.)
+- [ ] **7.5** The black screen after the plain *Install* entry on a PC that probably has an
+      RTX 3070 Ti. Cause unknown. Look at the open driver and at a safe way out.
+
+---
+
+## Group 8: desktop mode, a plan only
+
+"a windows pc like mode similar to that of the steam deck"
+
+- [ ] **8.1** A document of its own: switching there and back, which desktop, what is in it,
+      how the hand and the keyboard work in it, how much larger the ISO and the
+      installation get. Then ask the maintainer. Nothing is built before that.
+
+---
+
+## Settled, not to be touched
+
+* The hand on the laptop's screen instead of the TV: *Pointer → Screen* is the setting.
+* Apps and the browser not fitting the TV: the TV's own overscan.
+
+## At the end
+
+- [ ] The whole list once more on the virtual TV, from a new ISO.
+- [ ] Release notes and the test report say what is tested, and how.
+- [ ] Ask the maintainer whether to merge and to publish the release with the ISO.

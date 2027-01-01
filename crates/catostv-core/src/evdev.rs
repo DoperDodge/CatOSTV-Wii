@@ -938,7 +938,8 @@ mod tests {
         ] {
             assert!(!of(name).own, "{name}");
         }
-        for name in [crate::cursor::WII_KEYS_NAME, crate::cursor::WII_PAD_NAME] {
+        use crate::cursor::{WII_KEYS_NAME, WII_PAD_NAME, WII_TOUCH_NAME};
+        for name in [WII_KEYS_NAME, WII_PAD_NAME, WII_TOUCH_NAME] {
             assert!(of(name).own, "{name}");
         }
     }

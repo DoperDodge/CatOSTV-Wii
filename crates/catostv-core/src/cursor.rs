@@ -69,14 +69,16 @@ pub fn has_ended() -> bool {
 pub const MOUSE_NAME: &str = "CatosTV mouse";
 pub const KEYS_NAME: &str = "CatosTV keys";
 pub const MAPPED_KEYS_NAME: &str = "CatosTV mapped keys";
-/// The Wii Remote's keyboard for apps and its game controller for games.
+/// The Wii Remote's keyboard for apps, its game controller for games, and the
+/// touch screen its hand is a finger on.
 pub const WII_KEYS_NAME: &str = "CatosTV Wii keys";
 pub const WII_PAD_NAME: &str = "CatosTV Wii gamepad";
+pub const WII_TOUCH_NAME: &str = "CatosTV Wii hands";
 
 pub fn is_own_device(name: &str) -> bool {
     matches!(
         name,
-        MOUSE_NAME | KEYS_NAME | MAPPED_KEYS_NAME | WII_KEYS_NAME | WII_PAD_NAME
+        MOUSE_NAME | KEYS_NAME | MAPPED_KEYS_NAME | WII_KEYS_NAME | WII_PAD_NAME | WII_TOUCH_NAME
     )
 }
 

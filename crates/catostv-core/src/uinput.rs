@@ -239,10 +239,10 @@ mod ffi {
     }
 }
 
-const EV_SYN: u16 = 0;
-const EV_KEY: u16 = 1;
+pub(crate) const EV_SYN: u16 = 0;
+pub(crate) const EV_KEY: u16 = 1;
 const EV_REL: u16 = 2;
-const EV_ABS: u16 = 3;
+pub(crate) const EV_ABS: u16 = 3;
 pub const REL_X: u16 = 0;
 pub const REL_Y: u16 = 1;
 pub const REL_HWHEEL: u16 = 6;
@@ -263,11 +263,11 @@ const UI_DEV_CREATE: std::ffi::c_ulong = 0x5501;
 const UI_DEV_DESTROY: std::ffi::c_ulong = 0x5502;
 const UI_DEV_SETUP: std::ffi::c_ulong = iow(3, 92);
 const UI_ABS_SETUP: std::ffi::c_ulong = iow(4, 28);
-const UI_SET_EVBIT: std::ffi::c_ulong = iow(100, 4);
-const UI_SET_KEYBIT: std::ffi::c_ulong = iow(101, 4);
+pub(crate) const UI_SET_EVBIT: std::ffi::c_ulong = iow(100, 4);
+pub(crate) const UI_SET_KEYBIT: std::ffi::c_ulong = iow(101, 4);
 const UI_SET_RELBIT: std::ffi::c_ulong = iow(102, 4);
 const UI_SET_ABSBIT: std::ffi::c_ulong = iow(103, 4);
-const UI_SET_PROPBIT: std::ffi::c_ulong = iow(110, 4);
+pub(crate) const UI_SET_PROPBIT: std::ffi::c_ulong = iow(110, 4);
 
 /// `struct uinput_setup` (linux/uinput.h): input_id + name + ff_effects_max.
 #[repr(C)]
@@ -289,7 +289,7 @@ struct UinputAbsSetup {
 }
 
 /// Who a device says it is.
-struct Identity {
+pub(crate) struct Identity {
     bus: u16,
     vendor: u16,
     product: u16,
@@ -298,7 +298,7 @@ struct Identity {
 
 impl Identity {
     /// One of CatosTV's own ("tx").
-    const fn own(product: u16) -> Self {
+    pub(crate) const fn own(product: u16) -> Self {
         Self {
             bus: BUS_VIRTUAL,
             vendor: 0x7478,
@@ -321,7 +321,7 @@ pub fn event_bytes(kind: u16, code: u16, value: i32) -> [u8; 24] {
 /// Create a uinput device: `bits` are (ioctl, value) pairs set before
 /// the setup, e.g. (UI_SET_EVBIT, EV_KEY), (UI_SET_KEYBIT, KEY_UP); `axes`
 /// are absolute axes with their range.
-fn create_device(
+pub(crate) fn create_device(
     name: &str,
     identity: &Identity,
     bits: &[(std::ffi::c_ulong, u16)],
@@ -384,7 +384,7 @@ fn settle() {
     std::thread::sleep(Duration::from_millis(300));
 }
 
-fn destroy_device(file: &File) {
+pub(crate) fn destroy_device(file: &File) {
     // SAFETY: ioctl without arguments on our own fd.
     unsafe {
         ffi::ioctl(file.as_raw_fd(), UI_DEV_DESTROY);

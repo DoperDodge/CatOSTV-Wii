@@ -25,10 +25,12 @@
 //! | System adapters | `net`, `bluetooth`, `audio`, `power`, `compositor`,  |
 //! |                 | `sysinfo` (free storage)                             |
 //! | Compositor      | `wayland` (wire client), `toplevel` (windows),       |
-//! |                 | `wlpointer` (moves the pointer), `outputs`, `fdpass`, |
-//! |                 | `idle` (input after a quiet while)                   |
+//! |                 | `wlpointer` (moves the pointer), `overlay` (pictures  |
+//! |                 | over the apps), `outputs`, `fdpass`, `idle` (input   |
+//! |                 | after a quiet while)                                 |
 //! | Devices         | `display` (wlr-randr), `cec` (HDMI-CEC → keys)       |
-//! | IPC             | `ipc` (compositor shortcuts → shell)                 |
+//! | IPC             | `ipc` (compositor shortcuts → shell), `hands` (Wii   |
+//! |                 | Remotes → overlay)                                   |
 //! | LAN daemons     | `http`, `ssdp`, `signal` (castd / remoted plumbing)  |
 //! | Casting         | `dlna` (MediaRenderer), `mpv` (player), `dial` (YouTube) |
 //! | Phone remote    | `remote` (web remote), `kdeconnect` (KDE Connect)    |
@@ -90,6 +92,7 @@ pub mod display;
 pub mod idle;
 pub mod net;
 pub mod outputs;
+pub mod overlay;
 pub mod power;
 pub mod toplevel;
 pub mod uinput;
@@ -101,6 +104,7 @@ pub mod wiimote;
 pub mod wlfilter;
 pub mod wlpointer;
 
+pub mod hands;
 pub mod ipc;
 
 pub mod http;

@@ -65,6 +65,9 @@ fn picture(pose: Pose, player: Id) -> &'static [u8] {
     }
 }
 
+/// How high a picture may be drawn (pixels) without getting blurred.
+pub const SHARPEST: u32 = PIXELS;
+
 /// The colour of a player's number.
 pub fn colour(player: Id) -> Color32 {
     match player {

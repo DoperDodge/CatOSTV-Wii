@@ -276,9 +276,14 @@ pub(crate) fn current_uid() -> u32 {
 }
 
 pub fn socket_path() -> PathBuf {
+    socket("catostv-shell")
+}
+
+/// The socket of one of the session's programs.
+pub(crate) fn socket(program: &str) -> PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir).join("catostv-shell.sock"),
-        None => PathBuf::from(format!("/tmp/catostv-shell-{}.sock", current_uid())),
+        Some(dir) => PathBuf::from(dir).join(format!("{program}.sock")),
+        None => PathBuf::from(format!("/tmp/{program}-{}.sock", current_uid())),
     }
 }
 

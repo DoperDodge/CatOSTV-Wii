@@ -1,0 +1,153 @@
+//! What `catostv-inputd` tells `catostv-overlay`: where each Wii Remote's
+//! hand is and how it looks. One datagram is the whole state of a hand, so
+//! one that gets lost is made up for by the next; while a hand is shown it is
+//! told again at least every [`AGAIN`], and a hand nobody speaks of for
+//! [`FORGOTTEN`] goes by itself (the service ended).
+
+use crate::ipc;
+use crate::wiimote::seat::Id;
+use std::path::PathBuf;
+use std::time::Duration;
+
+pub const AGAIN: Duration = Duration::from_millis(500);
+pub const FORGOTTEN: Duration = Duration::from_millis(1600);
+
+/// A hand on the screen.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Hand {
+    /// Whose it is: 1 to 4.
+    pub id: Id,
+    /// The display it is on; empty: the first.
+    pub display: String,
+    /// Where the tip of its finger is (shares of the display).
+    pub x: f64,
+    pub y: f64,
+    /// Degrees clockwise.
+    pub roll: i16,
+    /// It presses.
+    pub pressed: bool,
+    /// It holds on to something and moves it.
+    pub holds: bool,
+    /// The system's pointer is where this hand is: its shape says whether
+    /// there is something to press.
+    pub leads: bool,
+}
+
+/// One message.
+#[derive(Debug, Clone, PartialEq)]
+pub enum News {
+    Hand(Hand),
+    Gone(Id),
+}
+
+impl News {
+    pub fn encode(&self) -> String {
+        match self {
+            Self::Gone(id) => format!("gone {id}"),
+            Self::Hand(h) => {
+                let display = if h.display.is_empty() {
+                    "-"
+                } else {
+                    &h.display
+                };
+                let mut how = String::from("-");
+                for (is, letter) in [(h.pressed, 'p'), (h.holds, 'h'), (h.leads, 'l')] {
+                    if is {
+                        how.push(letter);
+                    }
+                }
+                format!(
+                    "hand {} {display} {:.5} {:.5} {} {how}",
+                    h.id, h.x, h.y, h.roll
+                )
+            }
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut words = text.split_ascii_whitespace();
+        let kind = words.next()?;
+        let id: Id = words.next()?.parse().ok()?;
+        let share = |w: &str| w.parse().ok().filter(|v| (0.0..=1.0).contains(v));
+        let news = match kind {
+            "gone" => Self::Gone(id),
+            "hand" => {
+                let display = words.next()?;
+                let (x, y) = (share(words.next()?)?, share(words.next()?)?);
+                let roll = words.next()?.parse().ok()?;
+                let how = words.next()?;
+                Self::Hand(Hand {
+                    id,
+                    display: if display == "-" { "" } else { display }.into(),
+                    x,
+                    y,
+                    roll: Some(roll).filter(|r| (-180..=180).contains(r))?,
+                    pressed: how.contains('p'),
+                    holds: how.contains('h'),
+                    leads: how.contains('l'),
+                })
+            }
+            _ => return None,
+        };
+        words.next().is_none().then_some(news)
+    }
+}
+
+/// Where `catostv-overlay` listens.
+pub fn socket_path() -> PathBuf {
+    ipc::socket("catostv-overlay")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_told_is_understood() {
+        let hand = Hand {
+            id: 2,
+            display: "HDMI-A-1".into(),
+            x: 0.25,
+            y: 1.0,
+            roll: -37,
+            pressed: true,
+            holds: false,
+            leads: true,
+        };
+        let text = News::Hand(hand.clone()).encode();
+        assert_eq!(text, "hand 2 HDMI-A-1 0.25000 1.00000 -37 -pl");
+        for news in [
+            News::Hand(hand.clone()),
+            News::Hand(Hand {
+                display: String::new(),
+                holds: true,
+                leads: false,
+                ..hand
+            }),
+            News::Hand(Hand::default()),
+            News::Gone(4),
+        ] {
+            assert_eq!(News::parse(&news.encode()), Some(news));
+        }
+    }
+
+    #[test]
+    fn nonsense_is_not() {
+        for text in [
+            "",
+            "hand",
+            "hand 1",
+            "gone",
+            "gone x",
+            "gone 1 2",
+            "wave 1",
+            "hand 1 A 0.5 0.5 0",
+            "hand 1 A 0.5 1.5 0 -",
+            "hand 1 A 0.5 NaN 0 -",
+            "hand 1 A 0.5 0.5 200 -",
+            "hand 1 A 0.5 0.5 0 - more",
+        ] {
+            assert_eq!(News::parse(text), None, "{text:?}");
+        }
+    }
+}

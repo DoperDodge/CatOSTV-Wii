@@ -6,8 +6,7 @@
 
 use super::*;
 use crate::i18n::trial;
-use crate::images::Images;
-use crate::ui::preview::Stage;
+use crate::ui::preview::{Stage, view};
 use crate::ui::shell as screen;
 use catostv_core::apps::{AppEntry, AppSource};
 use catostv_core::display::DisplayPrefs;
@@ -19,9 +18,7 @@ use catostv_core::providers::website::{self, Added};
 use catostv_core::providers::{PROVIDERS, Source, Way, by_id};
 use catostv_core::settings::{AppView, ShellContext, SystemSnapshot};
 use catostv_core::shell::{AppOption, Page, STORE_CATS, STORE_COLS, SearchFocus, Shell, StoreCat};
-use catostv_core::usage::Usage;
-use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 struct World {
@@ -131,31 +128,7 @@ impl World {
     }
 
     fn view<R>(&self, now: f64, f: impl FnOnce(&ShellView) -> R) -> R {
-        let (none, thumbs, cache) = (HashMap::new(), HashMap::new(), HashMap::new());
-        f(&ShellView {
-            shell: &self.shell,
-            ctx: &self.ctx(),
-            images: &Images::new(),
-            store_icons: &none,
-            toast: None,
-            confirm_left: None,
-            now,
-            launching: None,
-            launch_splash: None,
-            launch_cold: false,
-            since_start: 100.0,
-            page_t: 1.0,
-            shots: &none,
-            thumbs: &thumbs,
-            usage: &Usage::default(),
-            fin_cache: &cache,
-            fin_wanted: &RefCell::default(),
-            over_app: false,
-            blank: false,
-            volume_t: 0.0,
-            saver: None,
-            home_bg: None,
-        })
+        view(&self.shell, &self.ctx(), now, f)
     }
 }
 

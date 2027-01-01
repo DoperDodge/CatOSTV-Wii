@@ -9,4 +9,6 @@ mod preview;
 pub mod saver;
 pub mod services;
 pub mod shell;
+#[cfg(test)]
+mod tests;
 pub mod wii;

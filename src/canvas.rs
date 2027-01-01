@@ -15,6 +15,7 @@
 //! the app hit-tests the pointer against last frame's list.
 
 use crate::motion;
+use crate::scroll::{By, List, Scroll};
 use crate::theme::{self, Rgb, Weight};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Mesh, Painter, Pos2, Rect, Shadow,
@@ -35,6 +36,8 @@ pub struct Canvas<H: Copy = ()> {
     /// Screen points per design unit.
     pub s: f32,
     pub screen: Rect,
+    /// What moved the selection: lists scroll along or stay ([`Self::scroll`]).
+    pub by: By,
     hits: Rc<RefCell<Vec<(Rect, H)>>>,
     interactive: bool,
     draw_scrim: bool,
@@ -58,6 +61,7 @@ impl<H: Copy> Canvas<H> {
             origin,
             s,
             screen,
+            by: By::default(),
             hits: Rc::new(RefCell::new(Vec::new())),
             interactive: true,
             draw_scrim: true,
@@ -462,6 +466,41 @@ impl<H: Copy> Canvas<H> {
     /// Repeated input preserves velocity instead of restarting the curve.
     pub fn anim(&self, id: impl std::hash::Hash + std::fmt::Debug, target: f32) -> f32 {
         self.spring(("shared", id), target, motion::FOCUS, 1.0).0
+    }
+
+    /// Where a list is scrolled to, or is on its way to: for [`Self::anim`].
+    /// One that was not there a moment ago begins where the arrows have it.
+    pub fn scroll(&self, id: impl std::hash::Hash + std::fmt::Debug, list: &List) -> f32 {
+        let id = egui::Id::new(("scroll", id));
+        let frame = self.ctx.cumulative_frame_nr();
+        self.ctx.data_mut(|d| {
+            let before = d.get_temp::<(Scroll, u64)>(id);
+            let before = before.filter(|(_, seen)| seen + 1 >= frame);
+            let now = list.scroll(before.map(|(scroll, _)| scroll), self.by);
+            d.insert_temp(id, (now, frame));
+            now.at
+        })
+    }
+
+    /// [`Self::scroll`] for things that are all `step` apart, `visible` of them
+    /// at a time. The arrows bring the next one in as the last of these.
+    pub fn scroll_even(
+        &self,
+        id: impl std::hash::Hash + std::fmt::Debug,
+        selected: usize,
+        count: usize,
+        step: f32,
+        visible: usize,
+    ) -> f32 {
+        let list = List {
+            selected,
+            count,
+            at: &|i| i as f32 * step,
+            len: step,
+            view: visible as f32 * step,
+            to: &|i| (i + 1).saturating_sub(visible) as f32 * step,
+        };
+        self.scroll(id, &list)
     }
 
     /// Animate only when the screen's identity changes, never on key repeats.
@@ -1005,6 +1044,27 @@ mod motion_tests {
             |ui| draw(Canvas::new(ui, 0)),
         )
         .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn a_list_that_was_away_begins_where_the_arrows_have_it() {
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut row = |selected, by| {
+            time += 0.02;
+            let mut at = 0.0;
+            frame(&ctx, time, |mut c| {
+                c.by = by;
+                at = c.scroll_even("row", selected, 20, 10.0, 5);
+            });
+            at
+        };
+        assert_eq!(row(9, By::Arrows), 50.0);
+        assert_eq!(row(6, By::Pointing), 50.0, "it stays under the hand");
+        assert_eq!(row(6, By::Pointing), 50.0);
+        // Another page for a moment.
+        frame(&ctx, 1.0, |_| {});
+        assert_eq!(row(6, By::Pointing), 20.0);
     }
 
     #[test]

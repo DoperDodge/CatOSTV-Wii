@@ -9,6 +9,7 @@ use crate::canvas::Canvas;
 use crate::icons;
 use crate::images::Images;
 use crate::motion;
+use crate::scroll::List;
 use crate::theme::{self, Weight};
 use crate::widgets::{self, ButtonStyle, ListRow};
 use catostv_core::installer::Scan;
@@ -1056,13 +1057,18 @@ fn draw_home(c: &C, v: &ShellView) {
             .position(|p| Some(p.source) == s.home_player)
             .unwrap_or(0);
         let step = width + 24.0;
-        let max_scroll = (retained.len() as f32 * step - 24.0 - 1152.0).max(0.0);
-        let (scroll, _) = c.spring(
-            "home-players-scroll",
-            (selected as f32 * step).min(max_scroll),
-            0.5,
-            0.86,
-        );
+        let most = (retained.len() as f32 * step - 24.0 - 1152.0).max(0.0);
+        let at = |i: usize| i as f32 * step;
+        let list = List {
+            selected,
+            count: retained.len(),
+            at: &at,
+            len: width,
+            view: 1152.0,
+            to: &|i| at(i).min(most),
+        };
+        let to = c.scroll("home-players", &list);
+        let (scroll, _) = c.spring("home-players-scroll", to, 0.5, 0.86);
         let rail = if flat {
             c.clipped(52.0, 94.0, 1176.0, 280.0)
         } else {
@@ -1130,8 +1136,8 @@ fn draw_home(c: &C, v: &ShellView) {
         .clipped(0.0, 90.0, 1280.0, 630.0)
         .opacity(if flat { 1.0 - shift } else { 1.0 });
     let grow = widgets::home_lift();
-    let first = s.rail_index.saturating_sub(visible - 1) as f32;
-    let (scroll, _) = c.spring("rail-scroll", first * step, 0.5, 0.86);
+    let to = c.scroll_even("rail", s.rail_index, apps.len(), step, visible);
+    let (scroll, _) = c.spring("rail-scroll", to, 0.5, 0.86);
     // Where each app sits: by app, not by place, so when an app is moved
     // its neighbours glide out of its way.
     let slot = |i: usize, app: &AppView| {
@@ -1160,7 +1166,7 @@ fn draw_home(c: &C, v: &ShellView) {
             continue;
         }
         // Tiles rise into place one after another when Home opens.
-        let shown = ease(v.page_t * 2.2 - (i as f32 - first).max(0.0) * 0.12);
+        let shown = ease(v.page_t * 2.2 - (i as f32 - to / step).max(0.0) * 0.12);
         let held = moving && s.rail_index == i;
         // The picked-up app floats a little above the others.
         let float = if held { 5.0 } else { 0.0 };
@@ -1200,7 +1206,13 @@ fn draw_home(c: &C, v: &ShellView) {
             }
         }
         if !in_media {
-            rail.hit(rail.r(x, y, tw, th + 36.0), Target::Rail(i));
+            // Where a picked-up app can go: the places, not the apps that are
+            // still on their way out of them.
+            let (x, w) = match moving {
+                true => (row_x + i as f32 * step - scroll, step),
+                false => (x, tw),
+            };
+            rail.hit(rail.r(x, y, w, th + 36.0), Target::Rail(i));
         }
     }
     if moving {
@@ -1384,12 +1396,21 @@ fn draw_recents(c: &C, v: &ShellView) {
 
     // The row: the focused card in the middle, others slide past.
     let (cw, ch, gap, y) = (416.0, 234.0, 44.0, 216.0);
-    let target = 640.0 - (card_i as f32 * (cw + gap) + cw / 2.0);
-    let x0 = c.anim("recents-scroll", target);
+    let (step, middle) = (cw + gap, 640.0 - cw / 2.0);
+    let list = List {
+        selected: card_i,
+        count: n,
+        // Half the gap belongs to each card: none ends at the screen's edge.
+        at: &|k| k as f32 * step - gap / 2.0,
+        len: step,
+        view: 1280.0,
+        to: &|k| k as f32 * step - middle,
+    };
+    let x0 = -c.anim("recents-scroll", c.scroll("recents", &list));
 
     for (k, &i) in running.iter().enumerate() {
         let a = &ctx.apps[i];
-        let x = x0 + k as f32 * (cw + gap);
+        let x = x0 + k as f32 * step;
         if x > 1320.0 || x + cw < -40.0 {
             continue;
         }
@@ -1561,9 +1582,9 @@ fn draw_apps(c: &C, v: &ShellView) {
         (174.0, 98.0, 26.0)
     };
     let row_h = h + if flat { 67.25 } else { 58.0 };
-    let row = s.grid_index / cols;
-    let first_row = row.saturating_sub(2) as f32;
-    let scroll = c.anim("grid-scroll", first_row * row_h);
+    let rows = v.ctx.apps.len().div_ceil(cols);
+    let to = c.scroll_even("grid", s.grid_index / cols, rows, row_h, 3);
+    let scroll = c.anim("grid-scroll", to);
     let focus_ok = s.overlay().is_none() && !s.top_focus;
     let list = if flat {
         c.clipped(48.0, 148.0, 1184.0, 540.0)
@@ -1958,8 +1979,17 @@ fn draw_store(c: &C, v: &ShellView) {
     let gap = 20.0;
     let w = (948.0 - gap * (cols - 1.0)) / cols;
     let (h, row_h) = (112.0, 156.0);
-    let row = s.store_index / STORE_COLS;
-    let scroll = c.anim("store-scroll", row.saturating_sub(1) as f32 * row_h);
+    let at = |row: usize| row as f32 * row_h;
+    let list = List {
+        selected: s.store_index / STORE_COLS,
+        count: items.len().div_ceil(STORE_COLS),
+        at: &at,
+        len: row_h,
+        view: 3.0 * row_h,
+        // The arrows keep it between its neighbours.
+        to: &|row| at(row.saturating_sub(1)),
+    };
+    let scroll = c.anim("store-scroll", c.scroll(("store", s.store_cat), &list));
     for (i, item) in items.iter().enumerate() {
         let x = x0 + (i % STORE_COLS) as f32 * (w + gap);
         let y = top + 12.0 + (i / STORE_COLS) as f32 * row_h - scroll;
@@ -2061,12 +2091,13 @@ fn draw_store_updates(c: &C, v: &ShellView) {
         Weight::Regular,
     );
     let focus = s.overlay().is_none() && !s.top_focus && s.store_grid;
-    let first = s.store_index.saturating_sub(5);
-    let scroll = c.anim("store-updates-scroll", first as f32 * 76.0);
+    let items = s.store_update_items(v.ctx);
+    let to = c.scroll_even("store-updates", s.store_index, items.len(), 76.0, 6);
+    let scroll = c.anim("store-updates-scroll", to);
     let list = c.clipped(268.0, 192.0, 972.0, 496.0);
     let busy = u.apps_checking || u.apps_installing;
     let check_busy = busy || s.catos_store.checking || s.catos_store.installing.is_some();
-    for (i, item) in s.store_update_items(v.ctx).iter().enumerate() {
+    for (i, item) in items.iter().enumerate() {
         let y = 204.0 + i as f32 * 76.0 - scroll;
         if y + 64.0 < 192.0 || y > 688.0 {
             continue;
@@ -2498,8 +2529,11 @@ fn draw_settings(c: &C, v: &ShellView) {
     let visible = 8usize;
     // Smooth scrolling: the list glides to keep the focused row on screen,
     // drawn through a clip so rows slide in and out at the edges.
-    let first = s.settings_row.saturating_sub(visible - 1);
-    let scroll = c.anim(("settings-scroll", page), first as f32 * step);
+    let id = ("settings-scroll", page);
+    let scroll = c.anim(
+        id,
+        c.scroll_even(id, s.settings_row, rows.len(), step, visible),
+    );
     // Clipped to the glass: rows slide in and out under the panel's top
     // and bottom margins, never past its edge.
     let list = c.clipped(356.0, top - 8.0, 860.0, 682.0 - (top - 8.0));
@@ -2994,7 +3028,8 @@ pub(super) fn modal_list(
     index: usize,
     visible: usize,
 ) {
-    let first = index.saturating_sub(visible - 1);
+    let to = c.scroll_even((id, "rows"), index, rows.len(), 60.0, visible);
+    let first = (to / 60.0).round() as usize;
     // One highlight gliding between rows, like Settings.
     if index < rows.len() && rows[index].kind != Some(RowKind::Primary) && !theme::flat() {
         let at = c.anim((id, "highlight"), (index - first) as f32 * 60.0);
@@ -4598,11 +4633,17 @@ fn draw_store_app(c: &C, v: &ShellView, item: &StoreItem, index: usize) {
     let (w, h, gap) = (448.0, 252.0, 28.0);
     let row_y = (y + 24.0).clamp(420.0, 440.0);
     let focus = index.checked_sub(acts.len());
-    let target = match focus {
-        Some(k) => (64.0 - (k as f32 * (w + gap) - (1216.0 - 64.0 - w) / 2.0).max(0.0)).min(64.0),
-        None => 64.0,
+    let (at, view) = (|k: usize| k as f32 * (w + gap), 1216.0 - 64.0);
+    let list = List {
+        selected: focus.unwrap_or(0),
+        count: shots.len(),
+        at: &at,
+        len: w,
+        view,
+        to: &|k| (at(k) - (view - w) / 2.0).max(0.0),
     };
-    let x0 = c.anim(("shots-scroll", &item.id), target);
+    let id = ("shots-scroll", &item.id);
+    let x0 = 64.0 - c.anim(id, c.scroll(id, &list));
     for (k, url) in shots.iter().enumerate() {
         let x = x0 + k as f32 * (w + gap);
         if x > 1290.0 || x + w < -10.0 {
@@ -4635,6 +4676,23 @@ pub fn hit_test(hits: &[(Rect, Target)], pos: eframe::egui::Pos2) -> Option<Targ
 pub fn hit(hits: &[(Rect, Target)], pos: eframe::egui::Pos2) -> Option<(Rect, Target)> {
     let topmost = hits.iter().rev().find(|(r, _)| r.contains(pos)).copied();
     topmost.filter(|(_, t)| *t != Target::Item(usize::MAX))
+}
+
+/// What a hand takes hold of there: also from the space beside it, `space` at
+/// most, and a page can be taken along between two cards, too.
+pub fn held(
+    hits: &[(Rect, Target)],
+    pos: eframe::egui::Pos2,
+    space: f32,
+) -> Option<(Rect, Target)> {
+    if hits.iter().any(|(r, _)| r.contains(pos)) {
+        return hit(hits, pos);
+    }
+    let away = |r: &Rect| r.distance_sq_to_pos(pos);
+    hits.iter()
+        .filter(|(r, _)| away(r) <= space * space)
+        .min_by(|(a, _), (b, _)| away(a).total_cmp(&away(b)))
+        .copied()
 }
 
 /// The place on the same slider as `level` that is nearest to `x`.
@@ -4897,6 +4955,29 @@ fn draw_hidden(c: &C, v: &ShellView, overlay: &Overlay) {
 mod tests {
     use super::super::preview::Stage;
     use super::*;
+    use eframe::egui::{pos2, vec2};
+
+    #[test]
+    fn a_hand_takes_hold_of_a_row_between_two_cards() {
+        let card = |x: f32| Rect::from_min_size(pos2(x, 440.0), vec2(200.0, 110.0));
+        let hits = [
+            (card(60.0), Target::Item(0)),
+            (card(284.0), Target::Item(1)),
+            (card(508.0), Target::Item(2)),
+        ];
+        let at = |x, y| held(&hits, pos2(x, y), 24.0).map(|(_, t)| t);
+        assert_eq!(at(300.0, 500.0), Some(Target::Item(1)));
+        // The nearer one of the two.
+        assert_eq!(at(265.0, 500.0), Some(Target::Item(0)));
+        assert_eq!(at(280.0, 500.0), Some(Target::Item(1)));
+        assert_eq!(at(300.0, 560.0), Some(Target::Item(1)), "just below");
+        assert_eq!(at(300.0, 600.0), None, "nowhere near");
+        // Not through what lies over it.
+        let mut covered = hits.to_vec();
+        let all = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        covered.push((all, Target::Item(usize::MAX)));
+        assert_eq!(held(&covered, pos2(265.0, 500.0), 24.0), None);
+    }
 
     #[test]
     fn a_busy_rows_spinner_covers_neither_its_value_nor_its_switch() {

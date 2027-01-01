@@ -19,6 +19,7 @@ pub mod overlay;
 pub mod pointer;
 pub mod raster;
 pub mod saver;
+pub mod scroll;
 pub mod theme;
 pub mod ui;
 pub mod weather_icons;

@@ -14,9 +14,10 @@ use catostv::canvas::Canvas;
 use catostv::hand::Hand;
 use catostv::images::Images;
 use catostv::pointer::{self, Drag, Hover, Mouse, Pointer, PutDown};
+use catostv::scroll::By;
 use catostv::ui::shell::{self as view, ShellView};
 use catostv::{catfyn, config, jobs::Jobs, keys, theme};
-use catostv_core::apps::{AppEntry, AppSource};
+use catostv_core::apps::{self, AppEntry, AppSource};
 use catostv_core::audio::{self, VolumeState};
 use catostv_core::bluetooth::{self, Device};
 use catostv_core::catos_apps::{self, App as CatosApp};
@@ -63,6 +64,9 @@ const TOAST_SECS: f64 = 2.6;
 const HDR_CONFIRM: Duration = Duration::from_secs(20);
 /// Interface size is applied this long after the last change.
 const SCALE_SETTLE: Duration = Duration::from_millis(700);
+/// A hand that closes between two cards takes hold of the nearer one: the
+/// widest space beside one (design units).
+const BESIDE: f32 = 24.0;
 /// A linked plex.tv account: user id, name, its token and its servers.
 type PlexLinked = (String, String, String, Vec<catostv_core::plex::PlexServer>);
 
@@ -990,6 +994,8 @@ struct ShellApp {
     hand: Hand,
     /// A page that is taken along with it, or the slider it holds.
     drag: Drag,
+    /// What moved the selection last.
+    by: By,
     slider: Option<Target>,
     /// A design unit in points, as drawn last.
     unit: f32,
@@ -1376,6 +1382,7 @@ impl ShellApp {
             pointer_at: None,
             hand: Hand::default(),
             drag: Drag::default(),
+            by: By::default(),
             slider: None,
             unit: 1.0,
             hand_pressed: None,
@@ -2726,24 +2733,30 @@ impl ShellApp {
     }
 
     /// A page is taken along with the hand that holds it, or with two fingers:
-    /// the selection goes on with it. A slider goes where the hand is: returns
-    /// that place on it.
+    /// the selection goes on with it. A slider goes where the hand is, and so
+    /// does an app that is picked up: returns that place, and whether it is
+    /// chosen.
     fn take_along(
         &mut self,
         p: &pointer::Frame,
         by_hand: bool,
         actions: &mut Vec<Action>,
-    ) -> Option<Target> {
+    ) -> Option<(Target, bool)> {
         let (by, begins) = p.drag?;
         let at = self.pointer_at?;
         if begins {
-            let over = view::hit(&self.hits, at);
+            let space = if by_hand { BESIDE * self.unit } else { 0.0 };
+            let over = view::held(&self.hits, at, space);
             self.drag.begin(over.map(|(r, _)| r), by_hand, self.unit);
             self.slider = over.map(|(_, t)| t).filter(|t| t.is_level());
         }
         // The pointer's events are made for apps, which go further.
         let scale = if by_hand { PAGE_STEP as f32 } else { 1.0 };
         let (right, down) = self.drag.go(by * scale);
+        if by_hand && self.shell.moving {
+            let to = view::hit_test(&self.hits, at + self.drag.by());
+            return to.map(|t| (t, false));
+        }
         let steps = |n: i32, on, back| {
             let action = if n > 0 { on } else { back };
             std::iter::repeat_n(action, n.unsigned_abs().min(5) as usize)
@@ -2756,7 +2769,7 @@ impl ShellApp {
         let x = at.x + self.drag.sideways()?;
         let level = view::level_at(&self.hits, slider, x).filter(|t| *t != slider)?;
         self.slider = Some(level);
-        Some(level)
+        Some((level, true))
     }
 
     /// Beside a dialog there is nothing to press, although a click there
@@ -2851,8 +2864,8 @@ impl ShellApp {
             Effect::Launch(i) => self.launch(ctx, i),
             Effect::MoveApp { from, to } => {
                 if from < self.apps.len() && to < self.apps.len() {
-                    self.apps.swap(from, to);
-                    self.installed.swap(from, to);
+                    apps::carry(&mut self.apps, from, to);
+                    apps::carry(&mut self.installed, from, to);
                     self.prefs.app_order = self.apps.iter().map(|a| a.id.clone()).collect();
                     if let Err(e) = prefs::save(&self.prefs) {
                         eprintln!("catostv-shell: saving the app order: {e}");
@@ -5810,7 +5823,15 @@ impl eframe::App for ShellApp {
             p = Default::default();
             self.pending_nav.clear();
         }
+        let keys = actions.len() + self.pending_nav.len();
         let level = self.take_along(&p, by_hand, &mut actions);
+        self.by = if actions.len() + self.pending_nav.len() > keys || p.wheel != 0 {
+            By::Taking
+        } else if keys > 0 || p.back {
+            By::Arrows
+        } else {
+            self.by
+        };
         if self.saver.is_some() {
             // Nobody points at what is behind it.
             p.moved_to = None;
@@ -5919,6 +5940,7 @@ impl eframe::App for ShellApp {
                     if self.shell.turns_page(t) {
                         self.hover.wait(now);
                     } else {
+                        self.by = By::Pointing;
                         effects.extend(self.shell.pointer(t, false, &sctx));
                     }
                     // The remote ticks when the hand comes onto a button
@@ -5938,8 +5960,9 @@ impl eframe::App for ShellApp {
                 ctx.request_repaint_after(due.saturating_duration_since(now));
             }
             let clicked = p.click.and_then(|pos| view::hit_test(&self.hits, pos));
-            for t in clicked.into_iter().chain(level) {
-                effects.extend(self.shell.pointer(t, true, &sctx));
+            for (t, chosen) in clicked.map(|t| (t, true)).into_iter().chain(level) {
+                self.by = By::Pointing;
+                effects.extend(self.shell.pointer(t, chosen, &sctx));
             }
             if p.back {
                 effects.extend(self.shell.handle(Action::Back, &sctx));
@@ -6060,7 +6083,8 @@ impl eframe::App for ShellApp {
             media: &media,
         };
         self.shell.clamp(&sctx);
-        let c = Canvas::new(ui, self.display.safe_area_pct);
+        let mut c = Canvas::new(ui, self.display.safe_area_pct);
+        c.by = self.by;
         let now = Instant::now();
         if matches!(&self.toast, Some((_, until)) if now >= *until) {
             self.toast = None;

@@ -218,6 +218,11 @@ impl Drag {
         }
     }
 
+    /// How far it was taken in all.
+    pub fn by(&self) -> Vec2 {
+        self.by
+    }
+
     /// How far it was taken sideways, if that is where it goes: what was
     /// taken hold of may be a slider.
     pub fn sideways(&self) -> Option<f32> {

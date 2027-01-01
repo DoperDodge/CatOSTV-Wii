@@ -7,14 +7,48 @@
 //! 2560×1440, `CATOSTV_PICTURES_ONLY=en-help` saves the ones named like that.
 
 use crate::canvas::Canvas;
+use crate::images::Images;
 use crate::theme;
-use catostv_core::shell::Target;
+use crate::ui::shell::ShellView;
+use catostv_core::settings::ShellContext;
+use catostv_core::shell::{Shell, Target};
+use catostv_core::usage::Usage;
 use eframe::egui::{self, Color32, ColorImage, ImageData, Pos2, Rect, TextureId, vec2};
 use egui::epaint::{ClippedShape, ImageDelta, Mesh, Primitive, Shape, Vertex};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 const SIZE: egui::Vec2 = vec2(1280.0, 720.0);
+
+/// What CatosTV shows when that is how things are.
+pub fn view<R>(shell: &Shell, ctx: &ShellContext, now: f64, f: impl FnOnce(&ShellView) -> R) -> R {
+    let (none, thumbs, cache) = (HashMap::new(), HashMap::new(), HashMap::new());
+    f(&ShellView {
+        shell,
+        ctx,
+        images: &Images::new(),
+        store_icons: &none,
+        toast: None,
+        confirm_left: None,
+        now,
+        launching: None,
+        launch_splash: None,
+        launch_cold: false,
+        since_start: 100.0,
+        page_t: 1.0,
+        shots: &none,
+        thumbs: &thumbs,
+        usage: &Usage::default(),
+        fin_cache: &cache,
+        fin_wanted: &RefCell::default(),
+        over_app: false,
+        blank: false,
+        volume_t: 0.0,
+        saver: None,
+        home_bg: None,
+    })
+}
 
 /// A text in the last frame, and the space its letters take.
 #[derive(Debug, Clone)]

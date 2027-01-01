@@ -1215,8 +1215,8 @@ pub fn can_be_set(row: &settings::Row) -> bool {
 pub enum Effect {
     /// Start the app (index into `ctx.apps`).
     Launch(usize),
-    /// Home: the picked-up app swapped places with its neighbour; keep the
-    /// new order.
+    /// Home: the picked-up app was carried there, and those it passed made
+    /// room ([`crate::apps::carry`]); keep the new order.
     MoveApp {
         from: usize,
         to: usize,
@@ -2446,6 +2446,18 @@ impl Shell {
         if !click && matches!(target, Target::SettingsCat(_)) && !self.wii_pages.is_empty() {
             return vec![];
         }
+        // A picked-up app goes along, and a click puts it down.
+        if self.moving {
+            self.moving = !click;
+            let from = self.rail_index;
+            return match target {
+                Target::Rail(to) if to < ctx.apps.len() && to != from => {
+                    self.rail_index = to;
+                    vec![Effect::MoveApp { from, to }]
+                }
+                _ => vec![],
+            };
+        }
         if !self.focus_target(target, ctx) {
             return vec![];
         }
@@ -2746,7 +2758,7 @@ impl Shell {
 
     /// Home's row while an app is picked up (hold OK): Left / Right carry
     /// it along, OK or Back puts it down, Down puts it down and opens its
-    /// options.
+    /// options. For the pointer see [`Self::pointer`].
     fn handle_moving(&mut self, action: Action, ctx: &ShellContext) -> Vec<Effect> {
         let n = ctx.apps.len();
         let i = self.rail_index;

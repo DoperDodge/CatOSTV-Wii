@@ -296,11 +296,8 @@ fn draw_list(c: &C, f: &Files, images: &Images, now: f64) {
     let list_focus = f.pane == Pane::List && f.menu.is_none();
     let index = f.index();
     let visible = ((720.0 - TOP) / (ROW_H + ROW_GAP)) as usize;
-    let first = index.saturating_sub(visible.saturating_sub(1));
-    let scroll = c.anim(
-        ("files-scroll", f.stack.len()),
-        first as f32 * (ROW_H + ROW_GAP),
-    );
+    let (id, step) = (("files-scroll", f.stack.len()), ROW_H + ROW_GAP);
+    let scroll = c.anim(id, c.scroll_even(id, index, rows.len(), step, visible));
     let list = c.clipped(LIST_X - 8.0, TOP - 8.0, LIST_W + 16.0, 720.0 - TOP + 8.0);
     for (i, e) in rows.iter().enumerate() {
         let y = TOP + i as f32 * (ROW_H + ROW_GAP) - scroll;
@@ -371,9 +368,7 @@ fn draw_list(c: &C, f: &Files, images: &Images, now: f64) {
                 theme::text3(),
             );
         }
-        if y >= TOP - 10.0 && y + ROW_H <= 720.0 {
-            c.hit(c.r(LIST_X, y, LIST_W, ROW_H), Target::Files(i));
-        }
+        list.hit(rect, Target::Files(i));
     }
 }
 

@@ -353,9 +353,31 @@ pub fn apply_order(apps: &mut [AppEntry], order: &[String]) {
     apps.sort_by_key(rank);
 }
 
+/// What is at `from` goes to `to`, and those between make room.
+pub fn carry<T>(list: &mut [T], from: usize, to: usize) {
+    if from < to {
+        list[from..=to].rotate_left(1);
+    } else {
+        list[to..=from].rotate_right(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn those_between_make_room_for_what_is_carried() {
+        let carried = |from, to| {
+            let mut list = ['a', 'b', 'c', 'd', 'e'];
+            carry(&mut list, from, to);
+            String::from_iter(list)
+        };
+        assert_eq!(carried(1, 2), "acbde");
+        assert_eq!(carried(1, 4), "acdeb");
+        assert_eq!(carried(4, 1), "aebcd");
+        assert_eq!(carried(0, 0), "abcde");
+    }
 
     #[test]
     fn user_order_first_new_apps_after() {

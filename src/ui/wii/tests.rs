@@ -5,8 +5,7 @@
 //! picture of each.
 
 use crate::i18n::trial;
-use crate::images::Images;
-use crate::ui::preview::Stage;
+use crate::ui::preview::{Stage, view};
 use crate::ui::shell::{self as screen, ShellView};
 use crate::widgets;
 use catostv_core::apps::{AppEntry, AppSource};
@@ -20,7 +19,6 @@ use catostv_core::prefs::{ACCENTS, UiPrefs};
 use catostv_core::settings::{AppView, Category, RowId, ShellContext, SystemSnapshot};
 use catostv_core::shell::wii::*;
 use catostv_core::shell::{Effect, Overlay, Page, QUICK_ITEMS, QuickApp, Shell, Target};
-use catostv_core::usage::Usage;
 use catostv_core::wiimote::action::{Action as WiiAction, Group, PadButton};
 use catostv_core::wiimote::bindings::Trigger;
 use catostv_core::wiimote::button::{Button, ButtonSet};
@@ -32,8 +30,7 @@ use catostv_core::wiimote::status::{
     CameraState, Infrared, LIGHTS_RUN, LIGHTS_STEP, Remote, Status,
 };
 
-use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 const MAC: &str = "00:1F:32:AA:BB:CC";
 
@@ -263,31 +260,7 @@ impl World {
     }
 
     fn view<R>(&self, now: f64, f: impl FnOnce(&ShellView) -> R) -> R {
-        let (none, thumbs, cache) = (HashMap::new(), HashMap::new(), HashMap::new());
-        f(&ShellView {
-            shell: &self.shell,
-            ctx: &self.ctx(),
-            images: &Images::new(),
-            store_icons: &none,
-            toast: None,
-            confirm_left: None,
-            now,
-            launching: None,
-            launch_splash: None,
-            launch_cold: false,
-            since_start: 100.0,
-            page_t: 1.0,
-            shots: &none,
-            thumbs: &thumbs,
-            usage: &Usage::default(),
-            fin_cache: &cache,
-            fin_wanted: &RefCell::default(),
-            over_app: false,
-            blank: false,
-            volume_t: 0.0,
-            saver: None,
-            home_bg: None,
-        })
+        view(&self.shell, &self.ctx(), now, f)
     }
 }
 

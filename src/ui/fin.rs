@@ -11,6 +11,7 @@
 use crate::canvas::Canvas;
 use crate::icons;
 use crate::images::Images;
+use crate::scroll::List;
 use crate::theme::{self, Weight};
 use crate::widgets::{self, ButtonStyle, ListRow};
 use catostv_core::fin::{self, Fin, Screen, SignInStep};
@@ -672,14 +673,15 @@ fn draw_browse(c: &C, f: &Fin, accounts: &Accounts, pics: &FinPics, server: &str
             282.0
         }
     };
-    let mut offsets = Vec::with_capacity(rows.len());
+    let mut offsets = Vec::with_capacity(rows.len() + 1);
     let mut acc = 0.0;
     for r in &rows {
         offsets.push(acc);
         acc += row_h(r);
     }
-    let target = offsets.get(f.row).copied().unwrap_or(0.0);
-    let scroll = c.anim("fin-rows", target);
+    offsets.push(acc);
+    let to = scroll_rows(c, "fin-rows", &offsets, f.row, 720.0 - 352.0);
+    let scroll = c.anim("fin-rows", to);
     let list = c.clipped(0.0, 330.0, 1280.0, 390.0);
     for (ri, r) in rows.iter().enumerate() {
         let y = 352.0 + offsets[ri] - scroll;
@@ -714,8 +716,9 @@ fn draw_browse(c: &C, f: &Fin, accounts: &Accounts, pics: &FinPics, server: &str
         };
         let col = f.cols.get(ri).copied().unwrap_or(0);
         let visible = ((1216.0 - 64.0) / (w + gap)) as usize;
-        let first = col.saturating_sub(visible.saturating_sub(1));
-        let sx = list.anim(("fin-row-x", ri), first as f32 * (w + gap));
+        let id = ("fin-row-x", ri);
+        let to = list.scroll_even(id, col, r.items.len(), w + gap, visible);
+        let sx = list.anim(id, to);
         for (ci, it) in r.items.iter().enumerate() {
             let x = 64.0 + ci as f32 * (w + gap) - sx;
             if x > 1280.0 || x + w < 0.0 {
@@ -752,9 +755,7 @@ fn draw_browse(c: &C, f: &Fin, accounts: &Accounts, pics: &FinPics, server: &str
             } else {
                 card_state(&list, it, x, y + ROW_GAP, w, h);
             }
-            if y + ROW_GAP > 330.0 && y + ROW_GAP + h < 720.0 {
-                c.hit(c.r(x, y + ROW_GAP, w, h), Target::Fin(ri, ci));
-            }
+            list.hit(list.r(x, y + ROW_GAP, w, h), Target::Fin(ri, ci));
         }
     }
 }
@@ -762,6 +763,21 @@ fn draw_browse(c: &C, f: &Fin, accounts: &Accounts, pics: &FinPics, server: &str
 /// Continue watching / Next up show landscape stills.
 fn is_wide(r: &fin::Row) -> bool {
     r.title == "Continue watching" || r.title == "Next up"
+}
+
+/// Where a page of rows is scrolled to. `offsets`: where each row begins, and
+/// where the last one ends; the arrows bring theirs to the top of the `view`.
+fn scroll_rows(c: &C, id: &str, offsets: &[f32], row: usize, view: f32) -> f32 {
+    let at = |i: usize| offsets.get(i).copied().unwrap_or(0.0);
+    let list = List {
+        selected: row,
+        count: offsets.len() - 1,
+        at: &at,
+        len: at(row + 1) - at(row),
+        view,
+        to: &at,
+    };
+    c.scroll(id, &list)
 }
 
 /// The Jellyfin | Plex switch: a glass pill whose accent half slides to
@@ -1199,8 +1215,17 @@ fn draw_library(
     }
     let (w, h, gx, gy) = (150.0, 225.0, 42.0, 60.0);
     let cols = fin::GRID_COLS;
-    let row = index / cols;
-    let scroll = c.anim("fin-lib-scroll", row as f32 * (h + gy));
+    let at = |row: usize| row as f32 * (h + gy);
+    let list = List {
+        selected: index / cols,
+        count: all.len().div_ceil(cols),
+        at: &at,
+        // With the title under it.
+        len: h + 36.0,
+        view: 720.0 - 206.0,
+        to: &at,
+    };
+    let scroll = c.anim("fin-lib-scroll", c.scroll("fin-lib", &list));
     let list = c.clipped(0.0, 180.0, 1280.0, 540.0);
     for (i, it) in all.iter().enumerate() {
         let x = 64.0 + (i % cols) as f32 * (w + gx);
@@ -1239,9 +1264,7 @@ fn draw_library(
             Weight::Medium,
         );
         card_state(&list, it, x, y, w, h);
-        if y > 180.0 && y + h < 720.0 {
-            c.hit(c.r(x, y, w, h), Target::Fin(0, i));
-        }
+        list.hit(list.r(x, y, w, h), Target::Fin(0, i));
     }
 }
 
@@ -1295,7 +1318,8 @@ fn draw_series(
     }
     let eps = episodes.items();
     let (rh, gap) = (126.0, 14.0);
-    let scroll = c.anim("fin-ep-scroll", index.saturating_sub(2) as f32 * (rh + gap));
+    let to = c.scroll_even("fin-ep", index, eps.len(), rh + gap, 3);
+    let scroll = c.anim("fin-ep-scroll", to);
     let list = c.clipped(0.0, 200.0, 1280.0, 520.0);
     for (i, e) in eps.iter().enumerate() {
         let y = 210.0 + i as f32 * (rh + gap) - scroll;
@@ -1374,9 +1398,7 @@ fn draw_series(
             theme::text2(),
             Weight::Regular,
         );
-        if y > 200.0 && y + rh < 720.0 {
-            c.hit(c.r(64.0, y, 1152.0, rh), Target::Fin(1, i));
-        }
+        list.hit(list.r(64.0, y, 1152.0, rh), Target::Fin(1, i));
     }
 }
 
@@ -1654,13 +1676,15 @@ pub fn home_rows(
     let is_wide_row =
         |r: &fin::Row| r.title == "Continue watching" || r.title == catostv_core::cattube::ROW;
     let row_h = |r: &fin::Row| if is_wide_row(r) { 262.0 } else { 344.0 };
-    let mut offsets = Vec::with_capacity(rows.len());
+    let mut offsets = Vec::with_capacity(rows.len() + 1);
     let mut acc = 0.0;
     for r in rows {
         offsets.push(acc);
         acc += row_h(r);
     }
-    let scroll = c.anim("home-rows", offsets.get(frow).copied().unwrap_or(0.0));
+    offsets.push(acc);
+    let to = scroll_rows(c, "home-rows", &offsets, frow, 720.0 - y);
+    let scroll = c.anim("home-rows", to);
     // Clipped just above the focused row's title: the rows scrolled past
     // (titles included) are gone, not peeking out under the hero.
     let list = c.clipped(0.0, y - 14.0, 1280.0, 720.0 - y + 14.0);
@@ -1679,8 +1703,9 @@ pub fn home_rows(
         };
         let col = if ri == frow { fcol } else { 0 };
         let visible = ((1216.0 - 64.0) / (w + gap)) as usize;
-        let first = col.saturating_sub(visible.saturating_sub(1));
-        let sx = list.anim(("home-media-x", ri), first as f32 * (w + gap));
+        let id = ("home-media-x", ri);
+        let to = list.scroll_even(id, col, r.items.len(), w + gap, visible);
+        let sx = list.anim(id, to);
         let row_focus = focus.filter(|(r, _)| *r == ri).map(|(_, i)| i);
         for (i, it) in r.items.iter().enumerate() {
             // The focused card grows; its neighbours step aside for it.

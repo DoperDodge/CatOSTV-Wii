@@ -557,6 +557,33 @@ fn move_from_the_options_picks_the_app_up() {
 }
 
 #[test]
+fn a_picked_up_app_goes_where_the_pointer_is() {
+    let f = Fixture::new();
+    let mut s = Shell::new();
+    press(&mut s, &f, &[Right, Options, Down, Ok]);
+    assert!(s.moving);
+    // Those it passes make room, at once.
+    assert_eq!(
+        s.pointer(Target::Rail(4), false, &f.ctx()),
+        vec![Effect::MoveApp { from: 1, to: 4 }]
+    );
+    assert!(s.moving && s.rail_index == 4);
+    assert!(s.pointer(Target::Rail(4), false, &f.ctx()).is_empty());
+    // It does not get lost on the way past the tabs.
+    assert!(s.pointer(Target::Top(2), false, &f.ctx()).is_empty());
+    assert!(s.moving && s.page == Page::Home && !s.top_focus);
+    // A click puts it down and opens nothing, wherever it is.
+    assert!(s.pointer(Target::Rail(4), true, &f.ctx()).is_empty());
+    assert!(!s.moving && s.rail_index == 4);
+    press(&mut s, &f, &[OkLong]);
+    assert!(s.pointer(Target::Top(2), true, &f.ctx()).is_empty());
+    assert!(!s.moving && s.page == Page::Home && s.rail_index == 4);
+    // Then the pointer picks again.
+    assert!(s.pointer(Target::Rail(2), false, &f.ctx()).is_empty());
+    assert_eq!(s.rail_index, 2);
+}
+
+#[test]
 fn store_apps_can_be_uninstalled() {
     let mut f = Fixture::new();
     f.apps[3].entry.source = AppSource::Flatpak {

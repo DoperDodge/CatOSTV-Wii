@@ -3353,10 +3353,14 @@ DP-1 "TV"
         ] {
             assert!(density.contains(key), "{key}");
         }
-        assert!(density.contains("pm disable-user --user 0 \"$wraith\""));
+        // Google's setup app and LineageOS's.
+        assert!(density.contains(
+            "for app in com.google.android.tungsten.setupwraith org.lineageos.setupwizard;"
+        ));
+        assert!(density.contains("pm disable-user --user 0 \"$app\""));
         // Only when the package exists and is not already off.
-        assert!(density.contains("pm list packages \"$wraith\""));
-        assert!(density.contains("pm list packages -d \"$wraith\""));
+        assert!(density.contains("pm list packages -e"));
+        assert!(density.contains("grep -qx \"package:$app\""));
         let call = density.find("\nfinish_tv_setup\n").expect("called");
         assert!(call < density.find("exec waydroid shell -- wm density").unwrap());
         // The setup's first boot runs the same script.

@@ -33,22 +33,23 @@ waydroid shell -- pm disable-user --user 0 com.google.android.katniss >/dev/null
 # Android (the setup's first boot, or the first boot after Repair → Start
 # over moved the data folder aside) is "not set up": HOME stays Google's
 # setup app (setupwraith), which Waydroid's display HAL hides, so Android
-# showed nothing. Mark setup done and switch the setup app off, once,
-# every step is skipped when already in place, and setupwraith only on
-# images that have it.
+# showed nothing; or LineageOS's own, whose "Welcome" page came up behind
+# the apps. Mark setup done and switch the setup app off, once, every step is
+# skipped when already in place.
 finish_tv_setup() {
-  local key val
+  local key val app on
   for key in "secure user_setup_complete" "global device_provisioned" "secure tv_user_setup_complete"; do
     val=$(waydroid shell -- settings get $key 2>/dev/null | tr -d '\r[:space:]')
     [[ "$val" == 1 ]] || waydroid shell -- settings put $key 1 >/dev/null 2>&1 || true
   done
-  local wraith=com.google.android.tungsten.setupwraith
-  if waydroid shell -- pm list packages "$wraith" 2>/dev/null | tr -d '\r' | grep -qx "package:$wraith" &&
-     ! waydroid shell -- pm list packages -d "$wraith" 2>/dev/null | tr -d '\r' | grep -qx "package:$wraith"; then
-    waydroid shell -- pm disable-user --user 0 "$wraith" >/dev/null 2>&1 \
-      && echo "Android TV setup finished (setup app off)" \
-      || echo "could not switch off Android's setup app" >&2
-  fi
+  # Those that are there and on.
+  on=$(waydroid shell -- pm list packages -e 2>/dev/null | tr -d '\r' || true)
+  for app in com.google.android.tungsten.setupwraith org.lineageos.setupwizard; do
+    grep -qx "package:$app" <<<"$on" || continue
+    waydroid shell -- pm disable-user --user 0 "$app" >/dev/null 2>&1 \
+      && echo "Android TV setup finished ($app off)" \
+      || echo "could not switch off Android's setup app $app" >&2
+  done
 }
 finish_tv_setup
 # Game controllers into Android.

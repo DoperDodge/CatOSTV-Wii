@@ -371,6 +371,9 @@ before somebody has tried it on a real TV.
 | Two remotes | Each has its hand and presses what it is on, on Home, in Firefox, in Android and on the keyboard |
 | A mouse in between | Its arrow is back after 50 ms and goes with the next movement of a remote |
 | The program that draws the hands, or the service, is killed | Nothing stays pressed. Both are back after about 2 s. |
+| Two remotes press A on the same thing in an Android app, one after the other | It is pressed once, and let go of when the last one lets go |
+| The hand slides off the screen while A is down on something in an Android app | It isn't pressed |
+| Android's own system ends and starts again | The hand works there again by itself. Android's own keyboard is as it was once the remotes are off. |
 | Processor time of drawing, outside the emulator, without a graphics card | While a hand sweeps about 9 % of one core at 1080p and 21 % at 4K, at rest nothing measurable |
 
 ### The keyboard over apps
@@ -382,6 +385,7 @@ before somebody has tried it on a real TV.
 | Jellyfin for Android TV, a web page inside an Android app | By hand, with the D-pad and with a controller |
 | Home, Quick settings, the volume | The keyboard goes, and doesn't come back by itself |
 | An app that never says that it wants text | *Keyboard* in Quick settings and the button *On-screen keyboard* open it |
+| Text from the phone remote while the keyboard is open | It arrives, in a website and in an Android app, and the keyboard closes |
 
 ### Still open
 

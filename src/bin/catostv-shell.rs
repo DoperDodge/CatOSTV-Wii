@@ -21,6 +21,7 @@ use catostv_core::apps::{self, AppEntry, AppSource};
 use catostv_core::audio::{self, VolumeState};
 use catostv_core::bluetooth::{self, Device};
 use catostv_core::catos_apps::{self, App as CatosApp};
+use catostv_core::desk::{self, Screen};
 use catostv_core::display::{self, DisplayPrefs};
 use catostv_core::fin::{self, Fin, FinEffect};
 use catostv_core::first_party;
@@ -41,15 +42,17 @@ use catostv_core::shell::{Effect, Page, Shell, StoreItem, StoreJob, Target};
 use catostv_core::wiimote::button::Button;
 use catostv_core::wiimote::pairing::PairEvent;
 use catostv_core::wiimote::status::{self as wii_status, Control};
+use catostv_core::windows::{Act, Window};
 use catostv_core::wlpointer::PAGE_STEP;
 use catostv_core::{
     android, cec, compositor, cursor, desktop, env, hands, idle, kdeconnect, keyboard, power,
-    remote, uinput,
+    remote, uinput, wait,
 };
 use eframe::egui::{self, Rect};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -178,8 +181,8 @@ enum Msg {
     Lifecycle(LifecycleEvent),
     /// An APK install finished (toast text); refresh the app list.
     ApkDone(String),
-    /// App `id` opened a window with this Wayland app id.
-    WindowSeen(String, String),
+    /// An app that was just started has closed its window, and runs on.
+    StillOpening(String),
     /// Android's package set changed (Play Store install/uninstall).
     AndroidAppsChanged,
     /// Appstream details for the Store page of app `id`.
@@ -205,14 +208,15 @@ enum Msg {
 /// left a black App desktop).
 #[derive(Default)]
 struct Watch {
-    /// The app on the App desktop (see `ShellApp::foreground`).
+    /// The app on the App desktop, or the one there before CatosTV came: the
+    /// one started or brought back last, or whose window has come to the
+    /// front since. A window that belongs to no app has a name of its own
+    /// (`desk::stranger`).
     foreground: Option<String>,
-    /// `foreground` is an Android app (so the Android session ending counts).
-    android_front: bool,
-    /// The window of `foreground` (see `ShellApp::window_pattern`).
-    foreground_window: Option<String>,
-    /// Mouse mode is chosen for `foreground` (`catostv_core::cursor`).
-    mouse: bool,
+    /// What is known about the apps' windows.
+    apps: Arc<Vec<desk::App>>,
+    /// The app started last, and when: its window may be called anything.
+    starting: Option<(String, Instant)>,
     /// Mouse mode was on when the app was last in front (Back in the app
     /// turns it off): what the Control Center's Mouse button shows.
     mouse_live: bool,
@@ -249,6 +253,21 @@ enum Dark {
 }
 
 impl Watch {
+    fn front(&self) -> Option<&desk::App> {
+        let front = self.foreground.as_deref()?;
+        self.apps.iter().find(|a| a.id == front)
+    }
+
+    /// An Android app is in front, or Android itself.
+    fn android_front(&self) -> bool {
+        self.front().is_some_and(|a| a.android)
+    }
+
+    /// Mouse mode is chosen for the app in front (`catostv_core::cursor`).
+    fn mouse(&self) -> bool {
+        self.front().is_some_and(|a| a.mouse)
+    }
+
     /// CatosTV is behind an app: it draws no frames. It draws none with the
     /// display off either, but then it is in front.
     fn is_behind(&self) -> bool {
@@ -298,6 +317,17 @@ const HIDDEN_AFTER: Duration = Duration::from_millis(1500);
 /// loading showed Android's home screen until the 1.5 s were over).
 const BEHIND_APP_AFTER: Duration = Duration::from_millis(200);
 
+/// An app this young may close its window only to open another one: Steam's
+/// updater, its sign-in, then Steam.
+const STILL_OPENING: Duration = Duration::from_secs(60);
+
+/// … and runs on for this long without one.
+const REOPENS: Duration = Duration::from_secs(1);
+
+/// With nothing else to be seen, a window may take this long to make room for
+/// the next one (a game that changes its resolution).
+const GONE: Duration = Duration::from_millis(200);
+
 /// How long an Android app may take to come to the front after CatosTV
 /// opened it before Android's launcher or an older app showing instead
 /// means it did not start (Android's own start timeout is 10 s).
@@ -344,6 +374,7 @@ fn hide_android_window() {}
 fn spawn_app_watcher(
     manager: Arc<Mutex<AppManager>>,
     watch: Arc<Mutex<Watch>>,
+    screen: Arc<Mutex<Screen>>,
     (tx, ctx): (std::sync::mpsc::Sender<Msg>, egui::Context),
 ) {
     // Short: when an app closes, Android's window underneath shows until
@@ -356,11 +387,10 @@ fn spawn_app_watcher(
     const THUMB_EVERY: Duration = Duration::from_secs(30);
     let run = move || {
         let mut front = None;
-        // The app in front, and the window of it that was in front last.
-        let mut front_app: Option<String> = None;
-        // App windows (by app id, how many) as last seen.
-        let mut seen_windows: Option<HashMap<String, usize>> = None;
-        let mut last_window: Option<String> = None;
+        // Since when the window in front is gone, with nothing after it.
+        let mut gone_since: Option<Instant> = None;
+        // A young app that has closed its window, and when.
+        let mut reopens: Option<(String, Instant)> = None;
         // What mouse mode was last set for: (front, app, chosen). It is set
         // again only when one of them changes, so Back (which turns it off
         // in catostv-inputd) holds until you leave the app.
@@ -409,9 +439,16 @@ fn spawn_app_watcher(
         loop {
             // Android's front app changing wakes the loop early: leaving an
             // app (Back past its first screen) shows Android's own home
-            // screen until CatosTV takes over, so that has to be quick.
+            // screen until CatosTV takes over, so that has to be quick. So
+            // does a window that comes or goes.
+            let news = lock(&screen).news();
             for _ in 0..10 {
-                std::thread::sleep(TICK / 10);
+                let fd: Vec<_> = news.iter().map(AsRawFd::as_raw_fd).collect();
+                if wait::readable(&fd, Some(TICK / 10)).is_ok_and(|r| r.contains(&true)) {
+                    // What belongs together comes together.
+                    std::thread::sleep(TICK / 10);
+                    break;
+                }
                 let stamp = top_stamp();
                 if stamp != last_top_stamp {
                     last_top_stamp = stamp;
@@ -419,72 +456,81 @@ fn spawn_app_watcher(
                 }
             }
             let events = lock(&manager).poll();
-            let (fg, android_front, appliance, mut hidden, fg_window, mouse) = {
+            let (mut fg, mut android_front, appliance, mut hidden, apps, starting) = {
                 let w = lock(&watch);
                 (
                     w.foreground.clone(),
-                    w.android_front,
+                    w.android_front(),
                     w.appliance,
                     w.is_hidden(),
-                    w.foreground_window.clone(),
-                    w.mouse,
+                    w.apps.clone(),
+                    w.starting.clone(),
                 )
             };
-            // Android opened its window over the app in front (its session
-            // starting, or its screen service coming back): new windows
-            // come to the front, and Android's home screen covered a film
-            // that went on playing. The app goes back on top; Android's
-            // window is only moved behind (resizing it re-plugs Android's
-            // display).
-            // The app's windows (with an app in front): the one the user
-            // last had in front is the one to bring back, which is not
-            // always the app's main window (CatTube plays in its own
-            // player window; raising CatTube's list hid the video).
-            let all = if appliance {
-                catostv_core::toplevel::list().ok()
-            } else {
-                None
-            };
-            // A new app window while CatosTV is on screen (an app opened
-            // from here, a cast, a player): go to it. CatosTV does this, not
-            // the window manager, so it can clear its own screen first;
-            // what it shows when it goes behind an app is what flashes up
-            // when it comes back.
-            if let Some(list) = all.as_ref() {
-                let mut counts: HashMap<String, usize> = HashMap::new();
-                for t in list.iter().filter(|t| {
-                    !t.app_id.is_empty()
-                        && !is_android_window(&t.app_id)
-                        && t.app_id != SHELL_APP_ID
-                }) {
-                    *counts.entry(t.app_id.clone()).or_insert(0) += 1;
-                }
-                let new = seen_windows
-                    .as_ref()
-                    .and_then(|before: &HashMap<String, usize>| {
-                        counts
-                            .iter()
-                            .find(|(id, n)| **n > before.get(*id).copied().unwrap_or(0))
-                            .map(|(id, _)| id.clone())
-                    });
-                seen_windows = Some(counts);
-                if let Some(id) = new
-                    && !hidden
+            // Every window there is, and what follows from it.
+            let (all, news) = if appliance {
+                let mut screen = lock(&screen);
+                let all = screen.windows();
+                if hidden
+                    && android_front
+                    && let Some(app) = &fg
                 {
-                    wait_for_blank(&watch, &ctx);
-                    if compositor::show_app_workspace(&mut SystemRunner, true).is_err() {
-                        lock(&watch).blank = None;
+                    screen.desk.android(app);
+                }
+                let keys = |w: &Window| w.activated && w.app_id == desk::SHELL;
+                let now = desk::Now {
+                    // (Right after the switch it may count as hidden still.)
+                    behind: hidden && !all.iter().flatten().any(keys),
+                    apps: &apps,
+                    front: fg.as_deref(),
+                    starting: starting
+                        .as_ref()
+                        .filter(|(_, t)| t.elapsed() < STILL_OPENING)
+                        .map(|(app, _)| app.as_str()),
+                };
+                let news = all.as_deref().map(|all| screen.desk.look(all, &now));
+                (all, news.unwrap_or_default())
+            } else {
+                (None, vec![])
+            };
+            let mut gone = None;
+            for event in news {
+                match event {
+                    // A new app window while CatosTV is on screen (an app
+                    // opened from here, a cast, a player): go to it. CatosTV
+                    // does this, not the window manager, so it can clear its
+                    // own screen first; what it shows when it goes behind an
+                    // app is what flashes up when it comes back.
+                    desk::Event::Opened(id) => {
+                        wait_for_blank(&watch, &ctx);
+                        if !lock(&screen).show(id) {
+                            lock(&watch).blank = None;
+                        }
+                        // The app is on screen: no launch screen to come back
+                        // to.
+                        let _ = tx.send(Msg::AppShown);
+                        reopens = None;
                     }
-                    let _ = catostv_core::toplevel::activate(&id);
-                    // The app is on screen: no launch screen to come back to.
-                    let _ = tx.send(Msg::AppShown);
+                    // A game out of its launcher is in front by itself: its
+                    // own choices count now, and it is what Quick settings
+                    // come over and lead back to.
+                    desk::Event::Front(open) => {
+                        lock(&watch).foreground = Some(open.app.clone());
+                        (fg, android_front) = (Some(open.app), false);
+                    }
+                    // The compositor may have brought up anything.
+                    desk::Event::Next(id) => {
+                        let mut screen = lock(&screen);
+                        screen.show(id);
+                        fg = screen.desk.front().map(|o| o.app.clone());
+                        lock(&watch).foreground.clone_from(&fg);
+                    }
+                    desk::Event::Nothing { app, minimized } => gone = Some((app, minimized)),
                 }
             }
-            let windows = if appliance && hidden && !android_front {
-                all.clone()
-            } else {
-                None
-            };
+            if gone.is_none() {
+                gone_since = None;
+            }
             let android_on_top = all.as_ref().is_some_and(|list| {
                 list.iter()
                     .any(|t| t.activated && is_android_window(&t.app_id))
@@ -499,87 +545,74 @@ fn spawn_app_watcher(
             if android_front && android_on_top && recovery.is_none() {
                 hidden = true;
             }
-            if fg != front_app {
-                front_app = fg.clone();
-                last_window = None;
-            }
-            // The window to bring back: the one that was in front (a video
-            // player in front of its app's list, CatTube's), else the newest.
-            let ours = |t: &&catostv_core::toplevel::Toplevel| {
-                !is_android_window(&t.app_id) && !t.app_id.is_empty() && t.app_id != SHELL_APP_ID
-            };
-            if let Some(t) = windows.iter().flatten().filter(ours).find(|t| t.activated) {
-                last_window = Some(t.app_id.clone());
-            } else if last_window.is_none()
-                && let Some(t) = windows.iter().flatten().rev().find(ours)
-            {
-                last_window = Some(t.app_id.clone());
-            }
-            // The app's window was minimized (its title bar button): with no
-            // taskbar to bring it back from, that means Home, the app kept
-            // running (opening it again restores the window).
-            let minimized = hidden
-                && last_window.as_deref().is_some_and(|w| {
-                    let mine: Vec<_> = all.iter().flatten().filter(|t| t.app_id == w).collect();
-                    !mine.is_empty() && mine.iter().all(|t| t.minimized)
-                });
             if recovery == Some(compositor::AndroidRecovery::Shell) {
                 eprintln!("catostv: Android covered the interface; restoring CatosTV");
                 let _ = compositor::show_shell_workspace(&mut SystemRunner, true);
-                let _ = catostv_core::toplevel::activate(SHELL_APP_ID);
-            } else if minimized {
-                eprintln!(
-                    "catostv: {} minimized; back to Home",
-                    last_window.as_deref().unwrap_or("")
-                );
-                last_window = None;
-                let _ = tx.send(Msg::LeftApp);
-                ctx.request_repaint();
-                let _ = compositor::show_shell_workspace(&mut SystemRunner, true);
-            } else if recovery == Some(compositor::AndroidRecovery::App)
-                && let Some(w) = last_window
-                    .clone()
-                    .or_else(|| fg_window.clone())
-                    .filter(|w| !is_android_window(w))
-            {
-                // That window may be gone by now: the app's main one then.
-                // None of its windows left (the app is closing: its window
-                // goes a moment before the program ends): Home, not
-                // Android's home screen.
-                let back = catostv_core::toplevel::activate(&w).unwrap_or(false)
-                    || fg_window
-                        .as_deref()
-                        .filter(|m| *m != w)
-                        .is_some_and(|m| catostv_core::toplevel::activate(m).unwrap_or(false));
+                let _ = catostv_core::toplevel::activate(desk::SHELL);
+            } else if let Some((app, minimized)) = gone {
+                // No window left: Home, not whatever else is there. (With no
+                // taskbar to bring it back from, a window that is put away
+                // means that, too. Opening the app again restores it.)
+                let since = *gone_since.get_or_insert_with(Instant::now);
+                let bare = !all.iter().flatten().any(|w| w.activated);
+                if minimized || !bare || since.elapsed() >= GONE {
+                    gone_since = None;
+                    lock(&screen).desk.away();
+                    // Handled before CatosTV draws again.
+                    let _ = tx.send(if minimized {
+                        eprintln!("catostv: {app} minimized; back to Home");
+                        Msg::LeftApp
+                    } else {
+                        eprintln!("catostv: {app} closed its window; back to Home");
+                        reopens = Some((app.clone(), Instant::now()));
+                        Msg::AppWindowGone(app)
+                    });
+                    ctx.request_repaint();
+                    let _ = compositor::show_shell_workspace(&mut SystemRunner, true);
+                }
+            } else if recovery == Some(compositor::AndroidRecovery::App) {
+                // Android opened its window over the app in front (its session
+                // starting, or its screen service coming back): new windows
+                // come to the front, and Android's home screen covered a film
+                // that went on playing. The app goes back on top; Android's
+                // window is only moved behind (resizing it re-plugs Android's
+                // display).
+                let back = fg.as_deref().is_some_and(|app| {
+                    let mut screen = lock(&screen);
+                    let id = screen.desk.back_to(&known(&apps, app));
+                    id.is_some_and(|id| screen.show(id))
+                });
                 if back {
-                    eprintln!("catostv: Android came over {w}; back to {w}");
+                    eprintln!("catostv: Android came over an app; back to it");
                 } else if all.is_some()
                     && fg
                         .as_deref()
                         .is_none_or(|id| !lock(&manager).is_running(id))
                     && lock(&watch).foreground == fg
                 {
-                    eprintln!("catostv: {w} closed its window; back to Home");
-                    // Handled before CatosTV draws again: no launch screen left
-                    // over from opening the app.
+                    // Nothing open, or it has no window any more: Android's
+                    // (it is kept running) came over Home and left its own
+                    // home screen showing.
+                    eprintln!("catostv: Android came over Home; back to Home");
                     if let Some(id) = fg.clone() {
                         let _ = tx.send(Msg::AppWindowGone(id));
                     }
                     ctx.request_repaint();
                     let _ = compositor::show_shell_workspace(&mut SystemRunner, true);
                 }
-            } else if recovery == Some(compositor::AndroidRecovery::App) && fg.is_none() {
-                // No app open: Android's window starting in the background
-                // (it is kept running) came over Home and left its own home
-                // screen showing. CatosTV goes back on top.
-                eprintln!("catostv: Android came over Home; back to Home");
-                let _ = compositor::show_shell_workspace(&mut SystemRunner, true);
+            }
+            if let Some((app, _)) = reopens.take_if(|(_, t)| t.elapsed() >= REOPENS) {
+                let age = lock(&manager).age(&app);
+                if age.is_some_and(|t| t < STILL_OPENING) {
+                    let _ = tx.send(Msg::StillOpening(app));
+                    ctx.request_repaint();
+                }
             }
             // An app or a cast has taken the screen while the display was off,
             // and the UI loop doesn't run to notice it.
             let ours = all
                 .as_ref()
-                .map(|list| list.iter().any(|t| t.activated && t.app_id == SHELL_APP_ID));
+                .map(|list| list.iter().any(|t| t.activated && t.app_id == desk::SHELL));
             if ours == Some(false) {
                 lock(&watch).dark = Dark::No;
             }
@@ -592,13 +625,17 @@ fn spawn_app_watcher(
             };
             let app = fg.clone().filter(|_| now_front != uinput::Front::Shell);
             let here = (now_front, app.clone());
+            // A game has the profile of its launcher: that one can be chosen.
+            let (app, window) = {
+                let desk = &lock(&screen).desk;
+                let window = desk.front().map(|o| o.window.app_id.clone());
+                (app.map(|a| desk.home_app(&a)), window)
+            };
             if appliance && profile_app.as_ref() != Some(&app) {
                 uinput::set_front_app(app.as_deref());
                 profile_app = Some(app);
             }
-            let window = last_window
-                .clone()
-                .filter(|_| now_front == uinput::Front::App);
+            let window = window.filter(|_| now_front == uinput::Front::App);
             if appliance && told_window.as_ref() != Some(&window) {
                 uinput::set_front_window(window.as_deref());
                 told_window = Some(window);
@@ -634,6 +671,7 @@ fn spawn_app_watcher(
                 catostv_core::gamepad::set_keys(keys);
                 pad_keys = Some(keys);
             }
+            let mouse = lock(&watch).mouse();
             let key = (now_front, fg.clone(), mouse);
             if appliance && mouse_for.as_ref() != Some(&key) {
                 cursor::set_on(now_front == uinput::Front::App && mouse);
@@ -651,15 +689,10 @@ fn spawn_app_watcher(
             if appliance && hidden && android_front && tidy_tick == 0 {
                 // A mode change or a restored window can lose its fullscreen
                 // state. Reassert it once, without minimizing or toggling it.
-                if let Some(window) = all.as_ref().and_then(|windows| {
-                    windows.iter().rev().find(|window| {
-                        window.activated && is_android_window(&window.app_id) && !window.fullscreen
-                    })
-                }) {
-                    let _ = catostv_core::toplevel::control(
-                        &window.app_id,
-                        catostv_core::toplevel::WindowAction::Fullscreen(true),
-                    );
+                let small =
+                    |w: &&Window| w.activated && is_android_window(&w.app_id) && !w.fullscreen;
+                if let Some(w) = all.iter().flatten().find(small) {
+                    lock(&screen).act(w.id, Act::Fullscreen(true));
                 }
                 // Only when Android's front app changes (every
                 // window touch is a re-plug), and only a raise.
@@ -1008,6 +1041,7 @@ struct ShellApp {
     /// Shared with the app watcher thread, which polls it.
     manager: Arc<Mutex<AppManager>>,
     watch: Arc<Mutex<Watch>>,
+    screen: Arc<Mutex<Screen>>,
     sys: SystemSnapshot,
     prefs: UiPrefs,
     display: DisplayPrefs,
@@ -1021,9 +1055,6 @@ struct ShellApp {
     refreshing: bool,
     playback_at: Option<Instant>,
     playback_reading: bool,
-    /// The app most recently launched/resumed, the one on the App desktop.
-    /// Only its exit switches the TV back to the shell.
-    foreground: Option<String>,
     pending_restart: HashSet<String>,
     /// Websites taken off this TV while Firefox was still closing: its app
     /// id → the service. The profile goes when Firefox is gone.
@@ -1036,8 +1067,6 @@ struct ShellApp {
     /// Android apps launched since the session started (shown as running,
     /// closable from Recents). Cleared when the Android session ends.
     android_running: Vec<String>,
-    /// App id → its window's Wayland app id (learned at launch).
-    windows: HashMap<String, String>,
     /// Store screenshots: URL → cached PNG.
     store_shots: HashMap<String, String>,
     /// The app being opened (launch bounce on its tile) and since when.
@@ -1391,6 +1420,7 @@ impl ShellApp {
             apps: Vec::new(),
             installed: Vec::new(),
             manager: Arc::new(Mutex::new(manager)),
+            screen: Arc::default(),
             watch: Arc::new(Mutex::new(Watch {
                 appliance,
                 ..Watch::default()
@@ -1410,7 +1440,6 @@ impl ShellApp {
             refreshing: false,
             playback_at: None,
             playback_reading: false,
-            foreground: None,
             pending_restart: HashSet::new(),
             pending_forget: HashMap::new(),
             android_started: false,
@@ -1438,7 +1467,6 @@ impl ShellApp {
             fin_wanted: RefCell::new(Vec::new()),
             fin_fetching: HashSet::new(),
             last_media_refresh: None,
-            windows: HashMap::new(),
             page_since: Instant::now(),
             last_page: Page::Home,
             confirm_deadline: None,
@@ -1577,10 +1605,7 @@ impl ShellApp {
                 let source = catostv_core::playback::Source::CatTube;
                 let mut w = lock(&watch);
                 w.foreground = Some(source.app().into());
-                w.foreground_window = Some(source.window().into());
-                w.android_front = false;
                 w.android_opened = None;
-                w.mouse = false;
             }
             // Back ×3 / hold Back inside an app (catostv-inputd): switch to
             // CatosTV right here, the UI loop is paused while an app is in
@@ -1660,7 +1685,12 @@ impl ShellApp {
                 Msg::Nothing
             });
         }
-        spawn_app_watcher(app.manager.clone(), app.watch.clone(), app.jobs.sender());
+        spawn_app_watcher(
+            app.manager.clone(),
+            app.watch.clone(),
+            app.screen.clone(),
+            app.jobs.sender(),
+        );
         if appliance {
             light_when_somebody_is_back(app.watch.clone(), app.power.waker());
         }
@@ -1719,6 +1749,78 @@ impl ShellApp {
                 running: self.mgr().is_running(&entry.id),
             })
             .collect();
+        self.tell_apps();
+    }
+
+    /// What the app watcher should know about the apps' windows.
+    fn tell_apps(&self) {
+        use catostv_core::playback::Source;
+        let app = |a: &AppEntry, hidden: bool| {
+            let class = match &a.source {
+                AppSource::Flatpak { app_id } => desktop::of_flatpak(app_id)
+                    .and_then(|text| desktop::parse_desktop_entry(&text)?.wm_class),
+                _ => None,
+            };
+            desk::App {
+                id: a.id.clone(),
+                names: desk::names(a, class.as_deref()),
+                mouse: self.mouse_for(&a.id).unwrap_or(false),
+                android: matches!(a.source, AppSource::Android { .. }),
+                hidden,
+            }
+        };
+        let mut apps: Vec<desk::App> = self.apps.iter().map(|a| app(a, false)).collect();
+        apps.extend(self.hidden_apps.iter().map(|a| app(a, true)));
+        apps.push(desk::App {
+            id: android::SESSION_APP_ID.into(),
+            android: true,
+            ..desk::App::default()
+        });
+        // CatosTV's own players can be in front without their app.
+        let players = [
+            Source::CatTube,
+            Source::Catfyn,
+            Source::Cast,
+            Source::Player,
+        ];
+        apps.extend(players.map(|source| desk::App {
+            id: source.window().into(),
+            names: vec![source.window().into()],
+            mouse: self.mouse_for(source.window()).unwrap_or(false),
+            hidden: self.player_hidden(source),
+            android: false,
+        }));
+        // Mouse mode may be on for a window that belongs to no app.
+        let strangers = self
+            .prefs
+            .mouse_apps
+            .iter()
+            .filter(|(id, on)| *on && desk::is_stranger(id));
+        apps.extend(strangers.map(|(id, _)| desk::App {
+            id: id.clone(),
+            mouse: true,
+            ..desk::App::default()
+        }));
+        lock(&self.watch).apps = Arc::new(apps);
+    }
+
+    /// The app in front, or the one before CatosTV came (`Watch::foreground`).
+    fn front(&self) -> Option<String> {
+        lock(&self.watch).foreground.clone()
+    }
+
+    fn set_front(&self, app: Option<String>) {
+        lock(&self.watch).foreground = app;
+    }
+
+    fn known(&self, id: &str) -> desk::App {
+        known(&lock(&self.watch).apps, id)
+    }
+
+    /// An app on Home, or a hidden one.
+    fn entry(&self, id: &str) -> Option<&AppEntry> {
+        let all = self.apps.iter().chain(&self.hidden_apps);
+        all.into_iter().find(|a| a.id == id)
     }
 
     /// Store → Streaming services.
@@ -1846,32 +1948,33 @@ impl ShellApp {
     /// Quick settings over the app in front, with that app's controls.
     fn quick_over_app(&mut self) {
         // Which app the controls belong to.
-        let name = self
-            .foreground
-            .as_deref()
+        let front = self.front();
+        let front = front.as_deref();
+        let player = |f| {
+            Some(
+                catostv_core::playback::Source::from_window(f)?
+                    .label()
+                    .into(),
+            )
+        };
+        let name = front
             .and_then(|f| {
-                self.apps
-                    .iter()
-                    .chain(&self.hidden_apps)
-                    .find(|a| a.id == f)
+                let entry = self.entry(f).map(|a| a.name.clone());
+                // CatosTV's own players are apps without an entry; a game out
+                // of its launcher is called what its window says.
+                entry.or_else(|| player(f)).or_else(|| {
+                    let screen = lock(&self.screen);
+                    let window = &screen.desk.front()?.window;
+                    Some(window.title.clone()).filter(|t| !t.is_empty())
+                })
             })
-            .map(|a| a.name.clone())
-            // CatosTV's own players are apps without an entry.
-            .or_else(|| {
-                let player = catostv_core::playback::Source::from_window;
-                Some(player(self.foreground.as_deref()?)?.label().into())
-            })
-            .or_else(|| self.foreground.clone())
+            .or_else(|| front.map(String::from))
             .unwrap_or_else(|| "App".into());
         // Offered as chosen, showing whether it is on right now.
         let live = lock(&self.watch).mouse_live;
-        let mouse = self
-            .foreground
-            .as_deref()
-            .and_then(|f| self.mouse_for(f))
-            .map(|_| live);
+        let mouse = front.and_then(|f| self.mouse_for(f)).map(|_| live);
         let own = |f: &str| catostv_core::gamepad::REMOTE_APPS.contains(&f);
-        let keyboard = self.foreground.as_deref().is_some_and(|f| !own(f));
+        let keyboard = front.is_some_and(|f| !own(f));
         self.shell.quick_app = Some(catostv_core::shell::QuickApp {
             name,
             mouse,
@@ -1886,11 +1989,7 @@ impl ShellApp {
         if id == android::SESSION_APP_ID {
             return None;
         }
-        let entry = self
-            .apps
-            .iter()
-            .chain(&self.hidden_apps)
-            .find(|a| a.id == id);
+        let entry = self.entry(id);
         if entry.is_some_and(|a| matches!(a.source, AppSource::Android { .. })) {
             return None;
         }
@@ -2153,49 +2252,77 @@ impl ShellApp {
         }
     }
 
-    /// Show the App desktop with `app`'s window in front of the others
-    /// (the desktop alone showed whichever app was on
-    /// top, FreeTube instead of the Android app just opened).
-    fn show_app(&self, app_id: &str) {
-        self.show_app_when_ready(app_id, ANDROID_FIRST_FRAME);
-    }
-
-    fn show_app_when_ready(&self, app_id: &str, android_stable: Duration) {
+    /// Bring an app back: the window of it that was in front last. (A game has
+    /// a name of its own; its launcher's name leads to the launcher.)
+    fn show_app(&mut self, ctx: &egui::Context, app_id: &str) {
         if !self.appliance {
             return;
         }
-        let window = self.window_pattern(app_id);
-        // Its player window, brought forward first while a video plays
-        // (CatTube's cattube-player): bringing the app's list over it hid
-        // the video, which went on playing behind. Named after the
-        // program (`cattube` -> `cattube-player`) or its window.
-        let players: Vec<String> = self
-            .apps
-            .iter()
-            .chain(&self.hidden_apps)
-            .find(|a| a.id == app_id)
-            .and_then(|a| a.command.split_whitespace().next())
-            .and_then(|c| c.rsplit('/').next())
-            .map(|c| format!("{c}-player"))
-            .into_iter()
-            .chain(window.as_ref().map(|w| format!("{w}-player")))
-            .collect();
-        let name = self
-            .apps
-            .iter()
-            .chain(&self.hidden_apps)
-            .find(|a| a.id == app_id)
-            .map_or_else(|| "Android".to_string(), |a| a.name.clone());
+        let app = self.known(app_id);
+        if app.android {
+            return self.show_android(app_id, ANDROID_FIRST_FRAME);
+        }
+        let window = lock(&self.screen).desk.back_to(&app);
+        match window {
+            Some(id) => self.show_window(id, app.id),
+            None => self.ask_for_a_window(ctx, app_id),
+        }
+    }
+
+    /// Can Quick settings lead back to this app?
+    fn can_show(&self, app_id: &str) -> bool {
+        let app = self.known(app_id);
+        app.android || lock(&self.screen).desk.back_to(&app).is_some()
+    }
+
+    fn show_window(&self, id: u64, app: String) {
+        let (watch, screen) = (self.watch.clone(), self.screen.clone());
+        let (_, ui) = self.jobs.sender();
+        self.jobs.spawn(move || {
+            // A blank frame first: what the window shows when it goes
+            // behind the app is what flashes up when it next comes over it.
+            wait_for_blank(&watch, &ui);
+            if lock(&screen).show(id) {
+                return Msg::AppShown;
+            }
+            lock(&watch).blank = None;
+            Msg::AppWindowGone(app)
+        });
+    }
+
+    /// An app runs without a window: it is in the tray, or still starting.
+    /// The launch screen shows until it has one.
+    fn ask_for_a_window(&mut self, ctx: &egui::Context, app_id: &str) {
+        let (app, age) = (self.entry(app_id).cloned(), self.mgr().age(app_id));
+        let (Some(app), Some(age)) = (app, age) else {
+            return self.shell.go_home();
+        };
+        if age >= STILL_OPENING {
+            let asked = self.mgr().start_again(&app);
+            if let Err(e) = asked {
+                return self.show_toast(ctx, e.message());
+            }
+        }
+        self.launching = Some((app.id, Instant::now()));
+        self.launch_cold = false;
+    }
+
+    /// Show Android's window once this app is in front there.
+    fn show_android(&self, app_id: &str, android_stable: Duration) {
+        if !self.appliance {
+            return;
+        }
+        let entry = self.entry(app_id);
+        let name = entry.map_or_else(|| "Android".to_string(), |a| a.name.clone());
         // The Android app being opened, to wait until Android shows it.
-        let package = self
-            .apps
-            .iter()
-            .chain(&self.hidden_apps)
-            .find(|a| a.id == app_id)
-            .and_then(|a| match &a.source {
-                AppSource::Android { package } => Some(package.clone()),
-                _ => None,
-            });
+        let package = entry.and_then(|a| match &a.source {
+            AppSource::Android { package } => Some(package.clone()),
+            _ => None,
+        });
+        let window = match &package {
+            Some(package) => android::window_of(package),
+            None => "waydroid*".into(),
+        };
         let watch = self.watch.clone();
         let (_, ui) = self.jobs.sender();
         self.jobs.spawn(move || {
@@ -2207,10 +2334,7 @@ impl ShellApp {
             // or an empty desktop when it never comes. CatosTV stays
             // in front until the window is there, up to ANDROID_WINDOW_WAIT;
             // without one it stays on Home and says so.
-            let android = window.as_deref().is_some_and(is_android_window);
-            if let Some(w) = window.as_deref().filter(|_| android)
-                && !wait_for_window(w, ANDROID_WINDOW_WAIT)
-            {
+            if !wait_for_window(&window, ANDROID_WINDOW_WAIT) {
                 return Msg::AndroidNoWindow(name);
             }
             let window_ready = Instant::now();
@@ -2221,42 +2345,29 @@ impl ShellApp {
             // front. Confirmed launches already waited for their first
             // draw and preceding Home requests. Other reveal paths still
             // require settled focus before showing the shared window.
-            if let Some(pkg) = package.as_deref().filter(|_| android)
+            if let Some(pkg) = package.as_deref()
                 && !wait_for_android_top(pkg, ANDROID_TOP_WAIT, android_stable)
             {
                 return Msg::AndroidDidNotStart(pkg.to_string());
             }
             let focus_ready = Instant::now();
-            // A blank frame first: what the window shows when it goes
-            // behind the app is what flashes up when it next comes over it.
+            // (See `show_window`.)
             wait_for_blank(&watch, &ui);
             let blank_ready = Instant::now();
             // Activating Android's own window also selects its desktop.
             // A keyboard desktop switch first adds another handover.
-            let switched = if let Some(w) = window.as_deref().filter(|_| android) {
-                match catostv_core::toplevel::activate_fullscreen(w) {
-                    Ok(true) => Ok(()),
-                    Ok(false) => {
-                        lock(&watch).blank = None;
-                        return Msg::AndroidNoWindow(name);
-                    }
-                    Err(e) => Err(e),
+            let switched = match catostv_core::toplevel::activate_fullscreen(&window) {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    lock(&watch).blank = None;
+                    return Msg::AndroidNoWindow(name);
                 }
-            } else {
-                compositor::show_app_workspace(&mut SystemRunner, true)
+                Err(e) => Err(e),
             };
             if switched.is_err() {
                 lock(&watch).blank = None;
             }
-            if let Some(w) = window.filter(|_| !android) {
-                let player = players
-                    .iter()
-                    .any(|p| catostv_core::toplevel::activate(p).unwrap_or(false));
-                if !player {
-                    let _ = catostv_core::toplevel::activate(&w);
-                }
-            }
-            if let Some(pkg) = package.as_deref().filter(|_| android) {
+            if let Some(pkg) = package.as_deref() {
                 eprintln!(
                     "catostv: {pkg} shown: window {} ms, focus {} ms, blank {} ms, switch {} ms",
                     window_ready.duration_since(started).as_millis(),
@@ -2280,80 +2391,18 @@ impl ShellApp {
             .any(|s| s.is_default && s.kind == audio::SinkKind::Hdmi)
     }
 
-    /// Which compositor window belongs to app `id`: Android apps share
-    /// Waydroid's window; a Flatpak's window carries its app id; others are
-    /// learned when they first open a window (`Msg::WindowSeen`).
     /// Android is the foreground app (an Android app, or Android itself):
     /// `Some(package)` with the app to stop on Close, `Some(None)` when it
     /// is Android's own screen. `None` for every other app.
     fn foreground_android(&self) -> Option<Option<String>> {
-        let f = self.foreground.as_deref()?;
+        let f = self.front()?;
         if f == android::SESSION_APP_ID {
             return Some(android::read_top().filter(|t| !android::is_android_home(t)));
         }
-        match &self
-            .apps
-            .iter()
-            .chain(&self.hidden_apps)
-            .find(|a| a.id == f)?
-            .source
-        {
+        match &self.entry(&f)?.source {
             AppSource::Android { package } => Some(Some(package.clone())),
             _ => None,
         }
-    }
-
-    fn window_pattern(&self, id: &str) -> Option<String> {
-        if id == android::SESSION_APP_ID {
-            return Some("waydroid*".into());
-        }
-        if matches!(
-            id,
-            "catfyn-player" | "cattube-player" | "tv.catostv.cast" | "catostv-files-player"
-        ) {
-            return Some(id.into());
-        }
-        let app = self
-            .apps
-            .iter()
-            .chain(&self.hidden_apps)
-            .find(|a| a.id == id)?;
-        match &app.source {
-            // Its own window on the Android TV image; `show_app` falls back
-            // to any Waydroid window when there is none by that name.
-            AppSource::Android { package } => Some(android::window_of(package)),
-            AppSource::Flatpak { app_id } => Some(
-                self.windows
-                    .get(id)
-                    .cloned()
-                    .unwrap_or_else(|| app_id.clone()),
-            ),
-            AppSource::Website { service } => Some(website::app_id(service)),
-            AppSource::Configured => self.windows.get(id).cloned(),
-        }
-    }
-
-    /// After launching app `id`, note which new window appears (its
-    /// Wayland app id), so Resume can bring exactly that window forward.
-    /// `before`: the windows there were before the app started (taken
-    /// then: a quick app's window may already be there by now).
-    fn learn_window(&self, id: String, before: HashSet<String>) {
-        if !self.appliance {
-            return;
-        }
-        self.jobs.spawn(move || {
-            for _ in 0..60 {
-                std::thread::sleep(Duration::from_millis(500));
-                if let Ok(now) = catostv_core::toplevel::list()
-                    && let Some(w) = now
-                        .into_iter()
-                        .find(|w| !w.app_id.is_empty() && !before.contains(&w.app_id))
-                {
-                    return Msg::WindowSeen(id, w.app_id);
-                }
-            }
-            Msg::Nothing
-        });
     }
 
     fn launch_entry(&mut self, ctx: &egui::Context, app: &AppEntry) {
@@ -2389,27 +2438,19 @@ impl ShellApp {
                 return;
             }
         }
-        let before: HashSet<String> = if self.appliance {
-            catostv_core::toplevel::list()
-                .map(|v| v.into_iter().map(|w| w.app_id).collect())
-                .unwrap_or_default()
-        } else {
-            HashSet::new()
-        };
         let launched = self.mgr().launch(app);
         match launched {
             // No "Opening…" banner: the app simply appears.
             Ok(LaunchResult::Started) => {
-                self.foreground = Some(app.id.clone());
-                if !self.windows.contains_key(&app.id) {
-                    self.learn_window(app.id.clone(), before);
-                }
+                let mut w = lock(&self.watch);
+                w.foreground = Some(app.id.clone());
+                w.starting = Some((app.id.clone(), Instant::now()));
             }
             // Tracked but not Running means it is still closing; never
             // call Resume here (Resume falls back to launch → recursion).
             Ok(LaunchResult::AlreadyRunning) if self.mgr().is_running(&app.id) => {
-                self.foreground = Some(app.id.clone());
-                self.show_app(&app.id);
+                self.set_front(Some(app.id.clone()));
+                self.show_app(ctx, &app.id);
             }
             Ok(LaunchResult::AlreadyRunning) => self.show_toast(
                 ctx,
@@ -2882,16 +2923,15 @@ impl ShellApp {
                 else {
                     return;
                 };
-                let window = item.source.window().to_string();
-                self.foreground = Some(window.clone());
-                let watch = self.watch.clone();
+                let player = item.source.window();
+                self.set_front(Some(player.into()));
+                let window = lock(&self.screen).desk.window_of(&self.known(player));
+                let (watch, screen) = (self.watch.clone(), self.screen.clone());
                 let (_, ui) = self.jobs.sender();
                 self.jobs.spawn(move || {
-                    let exists = catostv_core::toplevel::list()
-                        .is_ok_and(|all| all.iter().any(|t| t.app_id == window));
-                    if !exists {
+                    let Some(window) = window else {
                         return Msg::PlayerGone(source);
-                    }
+                    };
                     if item.paused {
                         let _ = catostv_core::mpv::ipc_request(
                             &env::runtime_dir().join(item.source.socket()),
@@ -2903,12 +2943,11 @@ impl ShellApp {
                         );
                     }
                     wait_for_blank(&watch, &ui);
-                    if let Err(e) = compositor::show_app_workspace(&mut SystemRunner, true) {
-                        lock(&watch).blank = None;
-                        return Msg::Toast(e.to_string());
+                    if lock(&screen).show(window) {
+                        return Msg::AppShown;
                     }
-                    let _ = catostv_core::toplevel::activate(&window);
-                    Msg::AppShown
+                    lock(&watch).blank = None;
+                    Msg::PlayerGone(source)
                 });
             }
             Effect::Resume(i) => {
@@ -2922,8 +2961,8 @@ impl ShellApp {
                 // Catfyn's tile while a video plays: back to the video.
                 if app.is_builtin() {
                     if self.mgr().is_running(catfyn::PLAYER_ID) {
-                        self.foreground = Some(catfyn::PLAYER_ID.into());
-                        self.show_app(catfyn::PLAYER_ID);
+                        self.set_front(Some(catfyn::PLAYER_ID.into()));
+                        self.show_app(ctx, catfyn::PLAYER_ID);
                     } else {
                         self.open_fin(ctx, None);
                     }
@@ -2932,9 +2971,9 @@ impl ShellApp {
                 if !self.mgr().is_running(&app.id) {
                     return self.launch(ctx, i);
                 }
-                self.foreground = Some(app.id.clone());
+                self.set_front(Some(app.id.clone()));
                 if self.appliance {
-                    self.show_app(&app.id);
+                    self.show_app(ctx, &app.id);
                 } else {
                     self.show_toast(ctx, &format!("{} is in its own window", app.name));
                 }
@@ -3695,8 +3734,7 @@ impl ShellApp {
                 self.android_running.clear();
                 self.android_started = false;
                 if self.foreground_android().is_some() {
-                    self.foreground = None;
-                    self.sync_watch();
+                    self.set_front(None);
                     self.return_to_shell();
                 }
                 self.show_toast(ctx, "Restarting Android…");
@@ -3721,24 +3759,24 @@ impl ShellApp {
             Effect::KdePing(id) => self.job(move |r| kdeconnect::ping(r, &id)),
             Effect::KdeUnpair(id) => self.job(move |r| kdeconnect::unpair(r, &id)),
             Effect::AppMouse(on) => {
-                if let Some(id) = self.foreground.clone() {
+                if let Some(id) = self.front() {
                     self.prefs.set_mouse_choice(&id, on);
                     self.save_prefs(ctx);
-                    self.sync_watch();
+                    self.tell_apps();
                 }
             }
             Effect::AppKeyboard => lock(&self.watch).keyboard = true,
             Effect::AppWindow(action) => {
-                if action == catostv_core::toplevel::WindowAction::Close {
-                    self.leave_to_shell = true;
-                }
+                use catostv_core::toplevel::WindowAction;
+                let closes = action == WindowAction::Close;
                 // Android's one full-screen window is never closed or
                 // resized from CatosTV: once the compositor closes it, the
                 // display HAL ignores that Android task until it ends, and
                 // every sized configure is a display re-plug.
                 // Close stops the app inside Android instead.
                 if let Some(package) = self.foreground_android() {
-                    if action == catostv_core::toplevel::WindowAction::Close {
+                    if closes {
+                        self.leave_to_shell = true;
                         if let Some(package) = package {
                             self.android_running.retain(|p| p != &package);
                             self.job(move |r| {
@@ -3749,29 +3787,24 @@ impl ShellApp {
                     }
                     return;
                 }
-                let Some(window) = self
-                    .foreground
-                    .as_deref()
-                    .and_then(|f| self.window_pattern(f))
-                else {
-                    return;
+                let act = match action {
+                    WindowAction::Close => Act::Close,
+                    WindowAction::Minimize => Act::Minimize,
+                    WindowAction::Fullscreen(on) => Act::Fullscreen(on),
                 };
-                self.jobs.spawn(move || {
-                    use catostv_core::toplevel::WindowAction;
-                    match catostv_core::toplevel::control(&window, action) {
-                        Ok(true) => match action {
-                            WindowAction::Fullscreen(true) => Msg::Toast(
-                                "Full screen. The Control Center key brings these controls back"
-                                    .into(),
-                            ),
-                            WindowAction::Close => Msg::Nothing,
-                            _ => Msg::Nothing,
-                        },
-                        Ok(false) => Msg::Toast("The app's window is gone".into()),
-                        Err(e) => Msg::Toast(e.to_string()),
-                    }
+                // The launcher of a game is there again when it ends, and a
+                // question it may ask first is seen.
+                let (window, behind) = {
+                    let desk = &lock(&self.screen).desk;
+                    (desk.front().map(|o| o.window.id), desk.behind().is_some())
+                };
+                let screen = self.screen.clone();
+                self.jobs.spawn(move || match window {
+                    Some(id) if lock(&screen).act(id, act) => Msg::Nothing,
+                    _ => Msg::Toast("The app's window is gone".into()),
                 });
-                if action == catostv_core::toplevel::WindowAction::Close {
+                if closes && !behind {
+                    self.leave_to_shell = true;
                     self.shell.go_home();
                 }
             }
@@ -3805,8 +3838,8 @@ impl ShellApp {
             Effect::Fin(e) => self.fin_effect(ctx, e),
             // Over the app already: closing what shows goes back to it.
             Effect::ReturnToApp if self.over_app.is_some() => {}
-            Effect::ReturnToApp => match self.foreground.clone() {
-                Some(id) => self.show_app(&id),
+            Effect::ReturnToApp => match self.front() {
+                Some(id) => self.show_app(ctx, &id),
                 None => self.shell.go_home(),
             },
             Effect::KdePair(id) => {
@@ -3900,10 +3933,7 @@ impl ShellApp {
                 };
                 let launched = self.mgr().launch(&app);
                 match launched {
-                    Ok(_) => {
-                        self.foreground = Some(PLAYER_ID.into());
-                        self.windows.insert(PLAYER_ID.into(), PLAYER_ID.into());
-                    }
+                    Ok(_) => self.set_front(Some(PLAYER_ID.into())),
                     Err(e) => self.show_toast(ctx, e.message()),
                 }
             }
@@ -4227,9 +4257,7 @@ impl ShellApp {
         let launched = self.mgr().launch(&entry);
         match launched {
             Ok(_) => {
-                self.foreground = Some(catfyn::PLAYER_ID.into());
-                self.windows
-                    .insert(catfyn::PLAYER_ID.into(), catfyn::PLAYER_ID.into());
+                self.set_front(Some(catfyn::PLAYER_ID.into()));
                 let (tx, rctx) = self.jobs.sender();
                 let autoplay = catfyn::Autoplay {
                     enabled: self.prefs.fin_autoplay,
@@ -4339,7 +4367,7 @@ impl ShellApp {
         let launched = self.mgr().launch(&entry);
         match launched {
             Ok(_) => {
-                self.foreground = Some(entry.id.clone());
+                self.set_front(Some(entry.id.clone()));
                 self.launching = Some((entry.id, Instant::now()));
             }
             Err(e) => self.show_toast(ctx, e.message()),
@@ -4428,9 +4456,9 @@ impl ShellApp {
                 self.last_input = Instant::now();
             }
             Msg::Ipc(ShellCommand::CastPlaying, _) => {
-                self.foreground = Some(catostv_core::playback::Source::CatTube.app().into());
+                let player = catostv_core::playback::Source::CatTube;
+                self.set_front(Some(player.app().into()));
                 self.last_input = Instant::now();
-                self.sync_watch();
             }
             // Controller navigation is queued for the next frame (it needs
             // the shell context). A press older than a moment was made
@@ -4644,20 +4672,20 @@ impl ShellApp {
                     self.android_running.push(pkg.clone());
                 }
                 // The Android app's own id, so Recents thumbnails attach to it.
-                self.foreground = self
+                let front = self
                     .apps
                     .iter()
                     .chain(&self.hidden_apps)
                     .find(
                         |a| matches!(&a.source, AppSource::Android { package } if *package == pkg),
                     )
-                    .map(|a| a.id.clone())
-                    .or_else(|| Some(android::SESSION_APP_ID.to_string()));
-                let front = self.foreground.clone().unwrap_or_default();
+                    .map_or(android::SESSION_APP_ID, |a| &a.id)
+                    .to_string();
+                self.set_front(Some(front.clone()));
                 // The launcher has waited for the first draw and earlier
                 // Home requests. Wait for its focus report without adding
                 // another half second after the app is ready.
-                self.show_app_when_ready(&front, Duration::ZERO);
+                self.show_android(&front, Duration::ZERO);
             }
             Msg::AndroidFailed(e) => {
                 self.end_launch();
@@ -4668,15 +4696,17 @@ impl ShellApp {
                 self.show_toast(ctx, &text);
                 self.refresh_soon();
             }
-            Msg::WindowSeen(id, window) => {
-                // The app is on screen: its launch screen is simply gone. No
-                // fade: CatosTV draws nothing while the app is in front, so a
-                // fade would only play when you come back.
-                if self.launching.as_ref().is_some_and(|(l, _)| *l == id) {
-                    self.launching = None;
-                    self.launch_end = None;
+            Msg::StillOpening(id) => {
+                // Its launch screen again, unless somebody has gone on to
+                // something else.
+                if self.launching.is_none()
+                    && self.last_input.elapsed() >= REOPENS
+                    && self.mgr().is_running(&id)
+                {
+                    self.set_front(Some(id.clone()));
+                    self.launching = Some((id, Instant::now()));
+                    self.launch_cold = false;
                 }
-                self.windows.insert(id, window);
             }
             Msg::AndroidAppsChanged => {
                 // Re-read Android's apps and make Home icons for TV-only ones;
@@ -4881,12 +4911,12 @@ impl ShellApp {
                 // Backed out of an Android app: an app that was open
                 // underneath (shown now) goes to the background too.
                 self.send_android_home();
-                self.foreground = None;
+                self.set_front(None);
                 self.shell.go_home();
             }
             Msg::AndroidDidNotStart(pkg) => {
                 self.end_launch();
-                self.foreground = None;
+                self.set_front(None);
                 self.shell.go_home();
                 let name = self
                     .apps
@@ -4963,8 +4993,8 @@ impl ShellApp {
                 if self.launch_end.as_ref().is_some_and(|(l, _)| *l == id) {
                     self.launch_end = None;
                 }
-                if self.foreground.as_deref() == Some(id.as_str()) {
-                    self.foreground = None;
+                if self.front().as_ref() == Some(&id) {
+                    self.set_front(None);
                     self.shell.go_home();
                 }
             }
@@ -4989,10 +5019,10 @@ impl ShellApp {
                 // The app CatosTV opened last is gone: CatosTV takes over
                 // again rather than leaving whatever Android shows next.
                 let ours = android::read_launched().is_some_and(|l| l.package == pkg);
-                if ours && self.foreground.is_some() {
+                if ours && self.front().is_some() {
                     let _ = compositor::show_shell_workspace(&mut SystemRunner, true);
                     hide_android_window();
-                    self.foreground = None;
+                    self.set_front(None);
                     self.shell.go_home();
                 }
                 self.show_toast(
@@ -5013,17 +5043,10 @@ impl ShellApp {
                 if self.sys.android_restarting {
                     return;
                 }
-                if self.foreground.as_deref().is_some_and(|f| {
-                    f == android::SESSION_APP_ID
-                        || self
-                            .apps
-                            .iter()
-                            .chain(&self.hidden_apps)
-                            .any(|a| a.id == f && matches!(a.source, AppSource::Android { .. }))
-                }) {
+                if self.foreground_android().is_some() {
                     let _ = compositor::show_shell_workspace(&mut SystemRunner, true);
                     hide_android_window();
-                    self.foreground = None;
+                    self.set_front(None);
                     self.shell.go_home();
                 }
                 self.show_toast(ctx, "Android stopped opening apps. Restarting it");
@@ -5086,7 +5109,7 @@ impl ShellApp {
             }
             Msg::AndroidNoWindow(name) => {
                 self.end_launch();
-                self.foreground = None;
+                self.set_front(None);
                 self.shell.go_home();
                 self.show_toast(
                     ctx,
@@ -5095,7 +5118,7 @@ impl ShellApp {
                 );
             }
             Msg::AndroidScreenRestart => {
-                self.foreground = None;
+                self.set_front(None);
                 self.shell.go_home();
                 self.show_toast(
                     ctx,
@@ -5396,16 +5419,8 @@ impl ShellApp {
         // Android itself stopped (or crashed) while an Android app was in
         // front: come back to CatosTV instead of revealing whatever other app
         // is still on the app desktop.
-        let android_in_front = self.foreground.as_deref().is_some_and(|f| {
-            f == android::SESSION_APP_ID
-                || self
-                    .apps
-                    .iter()
-                    .chain(&self.hidden_apps)
-                    .any(|a| a.id == f && matches!(a.source, AppSource::Android { .. }))
-        });
-        if id == android::SESSION_APP_ID && android_in_front {
-            self.foreground = None;
+        if id == android::SESSION_APP_ID && self.foreground_android().is_some() {
+            self.set_front(None);
             self.android_running.clear();
             self.return_to_shell();
         }
@@ -5414,8 +5429,8 @@ impl ShellApp {
     /// Switch back to CatosTV only when the app that was in front ended, so a
     /// background app exiting never yanks the user out of what they watch.
     fn return_to_foreground_exit(&mut self, id: &str) {
-        if self.foreground.as_deref() == Some(id) {
-            self.foreground = None;
+        if self.front().as_deref() == Some(id) {
+            self.set_front(None);
             self.return_to_shell();
         }
     }
@@ -5510,33 +5525,6 @@ impl ShellApp {
         lock(&self.manager)
     }
 
-    /// Tell the app watcher which app is in front.
-    fn sync_watch(&self) {
-        let android_front = self.foreground.as_deref().is_some_and(|f| {
-            f == android::SESSION_APP_ID
-                || self
-                    .apps
-                    .iter()
-                    .chain(&self.hidden_apps)
-                    .any(|a| a.id == f && matches!(a.source, AppSource::Android { .. }))
-        });
-        let window = self
-            .foreground
-            .as_deref()
-            .and_then(|f| self.window_pattern(f));
-        let mouse = self
-            .foreground
-            .as_deref()
-            .and_then(|f| self.mouse_for(f))
-            .unwrap_or(false);
-        let mut w = lock(&self.watch);
-        w.foreground = self.foreground.clone();
-        w.android_front = android_front;
-        w.primary_output.clone_from(&self.display.primary);
-        w.foreground_window = window;
-        w.mouse = mouse;
-    }
-
     fn busy(&self) -> bool {
         self.sys.android_setup.as_ref().is_some_and(|s| s.running())
             || self.sys.android_repairing
@@ -5609,7 +5597,7 @@ impl eframe::App for ShellApp {
         }
         // Announce an available update once, when it will not cover playback.
         if self.appliance
-            && self.foreground.is_none()
+            && self.front().is_none()
             && self.toast.is_none()
             && self.saver.is_none()
             && !self.sys.updates.checking
@@ -5723,7 +5711,6 @@ impl eframe::App for ShellApp {
                 self.apply(ctx, Effect::RestartShell);
             }
         }
-        self.sync_watch();
         // App exits have their own watcher; the visible clock needs one tick.
         ctx.request_repaint_after(Duration::from_secs(1));
     }
@@ -6046,7 +6033,7 @@ impl eframe::App for ShellApp {
             self.apply(&ctx, Effect::CheckAppUpdates);
         }
         if self.shell.page == Page::Store
-            && self.foreground.is_none()
+            && self.front().is_none()
             && matches!(
                 self.shell.current_store_cat(),
                 catostv_core::shell::StoreCat::CatosApps | catostv_core::shell::StoreCat::Updates
@@ -6255,8 +6242,8 @@ impl eframe::App for ShellApp {
             if frame_blank {
                 w.blank_drawn = Some(now);
             }
+            w.primary_output.clone_from(&self.display.primary);
         }
-        self.sync_watch();
         // A couple of frames after leaving began (blank, or CatosTV drawn
         // in full again), the window moves.
         if let Some((to_app, n, since)) = self.leaving {
@@ -6271,10 +6258,11 @@ impl eframe::App for ShellApp {
             } else {
                 self.leaving = None;
                 self.over_app = None;
-                match self.foreground.clone().filter(|_| to_app) {
+                let front = self.front().filter(|f| to_app && self.can_show(f));
+                match front {
                     Some(id) => {
                         let _ = compositor::shell_off_app(&mut SystemRunner, self.appliance);
-                        self.show_app(&id);
+                        self.show_app(&ctx, &id);
                     }
                     None => {
                         lock(&self.watch).blank = None;
@@ -6290,7 +6278,7 @@ impl eframe::App for ShellApp {
 }
 
 fn main() -> eframe::Result {
-    catostv::run_app(SHELL_APP_ID, "CatosTV", ShellApp::new)
+    catostv::run_app(desk::SHELL, "CatosTV", ShellApp::new)
 }
 
 /// How long a just-launched Android app gets to show its window before
@@ -6405,8 +6393,13 @@ fn wait_for_blank(watch: &Arc<Mutex<Watch>>, ui: &egui::Context) {
     }
 }
 
-/// CatosTV's own window (its Wayland app id).
-const SHELL_APP_ID: &str = "catostv-shell";
+fn known(apps: &[desk::App], id: &str) -> desk::App {
+    let app = apps.iter().find(|a| a.id == id);
+    app.cloned().unwrap_or_else(|| desk::App {
+        id: id.into(),
+        ..desk::App::default()
+    })
+}
 
 fn is_android_window(pattern: &str) -> bool {
     pattern.to_ascii_lowercase().starts_with("waydroid")

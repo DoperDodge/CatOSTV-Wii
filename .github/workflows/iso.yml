@@ -32,7 +32,7 @@ jobs:
         run: |
           pacman-key --init
           pacman-key --populate archlinux
-          pacman -Syu --noconfirm --needed base-devel git rustup libevdev archiso grub reflector ttf-dejavu freetype2
+          pacman -Syu --noconfirm --needed base-devel git rustup libevdev archiso grub reflector ttf-dejavu freetype2 jdk-openjdk
       - uses: actions/checkout@v4
       - name: Build (as an ordinary user, as build-iso.sh wants it)
         run: |

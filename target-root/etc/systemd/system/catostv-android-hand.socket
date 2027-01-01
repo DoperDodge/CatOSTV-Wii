@@ -1,0 +1,20 @@
+# CatosTV: the Wii hands inside Android. catostv-inputd connects while a hand
+# may be used there; each connection is one run of
+# /usr/local/lib/catostv/android-hand, and ends with it. Here while Android's
+# container runs (waydroid-container.service.d/catostv-hand.conf).
+
+[Unit]
+Description=CatosTV: the Wii hands inside Android
+BindsTo=waydroid-container.service
+After=waydroid-container.service
+
+[Socket]
+ListenStream=/run/catostv-android-hand.sock
+SocketUser=catostv
+SocketMode=0600
+Accept=yes
+MaxConnections=2
+# One that ends at once (Android is still starting) is asked for again every
+# five seconds.
+TriggerLimitIntervalSec=0
+RemoveOnStop=yes

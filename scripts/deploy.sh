@@ -89,9 +89,11 @@ ssh "$USER_AT" "rm -rf $STAGE && mkdir -p $STAGE/bin"
 rsync -az --info=progress2 "${BINS[@]/#/target/release/}" "$USER_AT:$STAGE/bin/"
 if (( OVERLAY )); then
   rsync -az --delete target-root/ "$USER_AT:$STAGE/root/"
-  # CatTube, the YouTube app, from its own release (cattube.lock).
+  # CatTube, the YouTube app, from its own release (cattube.lock), and the
+  # part of the Wii hands that runs inside Android.
   CT="$(mktemp -d)"
   scripts/fetch-cattube.sh "$CT"
+  scripts/build-android-hand.sh "$CT"
   rsync -az "$CT/" "$USER_AT:$STAGE/root/"
   rm -rf "$CT"
 fi

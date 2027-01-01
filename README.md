@@ -129,7 +129,7 @@ updates use it) and publish what `scripts/make-update.sh` makes.
 On Arch Linux:
 
 ```sh
-sudo pacman -S --needed base-devel git rustup libevdev archiso grub reflector ttf-dejavu freetype2
+sudo pacman -S --needed base-devel git rustup libevdev archiso grub reflector ttf-dejavu freetype2 jdk-openjdk
 rustup default stable
 git clone https://github.com/DoperDodge/CatOSTV-Wii.git
 cd CatOSTV-Wii

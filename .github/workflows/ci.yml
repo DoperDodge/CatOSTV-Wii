@@ -20,6 +20,10 @@ jobs:
           test -x "$RUNNER_TEMP/catostv-install-root/usr/local/bin/cattube"
           test -f "$RUNNER_TEMP/catostv-install-root/usr/local/share/cattube/cattube-osd.lua"
           test -f "$RUNNER_TEMP/catostv-install-root/usr/local/share/cattube/cattube-input.conf"
+      - name: Build the Wii hands' helper for Android
+        run: |
+          ./scripts/build-android-hand.sh "$RUNNER_TEMP/catostv-install-root"
+          test -s "$RUNNER_TEMP/catostv-install-root/usr/local/share/catostv/android-hand.jar"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace

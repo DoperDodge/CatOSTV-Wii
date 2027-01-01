@@ -69,6 +69,7 @@ pub mod lifecycle;
 pub mod providers;
 
 pub mod android;
+pub mod android_hand;
 pub mod catos_apps;
 pub mod cattube;
 pub mod debug;
@@ -275,6 +276,31 @@ mod repo_consistency {
             .is_file()
         );
         assert!(repo_file("scripts/build-iso.sh").contains("scripts/configure-live-initramfs.py"));
+    }
+
+    #[test]
+    fn the_hands_helper_for_android_is_built_and_found() {
+        for script in ["build-iso.sh", "deploy.sh", "make-update.sh"] {
+            let script = repo_file(&format!("scripts/{script}"));
+            assert!(script.contains("scripts/build-android-hand.sh"));
+        }
+        let jar = "/usr/local/share/catostv/android-hand.jar";
+        assert!(repo_file("scripts/build-android-hand.sh").contains(jar));
+        let program = repo_file("target-root/usr/local/lib/catostv/android-hand");
+        assert!(program.contains(jar));
+        assert!(repo_file("android/hand/Hand.java").contains("package catostv;"));
+        assert!(program.trim_end().ends_with("catostv.Hand"));
+        // Connecting starts it, and nothing has to be switched on for that.
+        let units = "target-root/etc/systemd/system";
+        let socket = repo_file(&format!("{units}/catostv-android-hand.socket"));
+        let at = format!("ListenStream={}\n", crate::android_hand::SOCKET);
+        assert!(socket.contains(&at) && socket.contains("SocketUser=catostv\nSocketMode=0600"));
+        let service = repo_file(&format!("{units}/catostv-android-hand@.service"));
+        assert!(service.contains("/usr/local/lib/catostv/android-hand\n"));
+        let wants = repo_file(&format!(
+            "{units}/waydroid-container.service.d/catostv-hand.conf"
+        ));
+        assert!(wants.contains("Wants=catostv-android-hand.socket"));
     }
 
     #[test]

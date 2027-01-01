@@ -1,0 +1,11 @@
+# CatosTV: one connection of catostv-android-hand.socket.
+
+[Unit]
+Description=CatosTV: a helper for the Wii hands inside Android
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/bin/bash /usr/local/lib/catostv/android-hand
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal

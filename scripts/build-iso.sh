@@ -18,6 +18,7 @@ need cargo
 need mkarchiso
 need sudo
 need grub-mkstandalone   # package grub: the live USB's boot menu (uefi.grub)
+need javac               # package jdk-openjdk: scripts/build-android-hand.sh
 
 if [[ $EUID -eq 0 ]]; then
   echo "Run this script as your normal user. It uses sudo only for mkarchiso." >&2
@@ -200,6 +201,8 @@ mkdir -p "$A/usr/share/catostv"
 cp -a "$ROOT/target-root" "$A/usr/share/catostv/install-root"
 # CatTube, the YouTube app, from its own release (cattube.lock).
 "$ROOT/scripts/fetch-cattube.sh" "$A/usr/share/catostv/install-root"
+# The part of the Wii hands that runs inside Android.
+"$ROOT/scripts/build-android-hand.sh" "$A/usr/share/catostv/install-root"
 # Use yesterday's complete Arch Archive snapshot when the installer
 # cannot get the signed release date from the update server.
 date -u -d yesterday +%Y/%m/%d >"$A/usr/share/catostv/archive-date"

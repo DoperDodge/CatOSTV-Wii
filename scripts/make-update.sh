@@ -53,6 +53,8 @@ git ls-files -z target-root | while IFS= read -r -d '' f; do
 done
 # CatTube, the YouTube app, from its own release (cattube.lock).
 scripts/fetch-cattube.sh "$STAGE/root"
+# The part of the Wii hands that runs inside Android.
+scripts/build-android-hand.sh "$STAGE/root"
 # What this version needs installed (updater and installer add what's missing).
 target/release/catostv-diag packages > "$STAGE/root/usr/share/catostv/packages.txt"
 # The commit in the name: CDNs cache packages forever (publish-update.sh),

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# CatosTV: the part of the Wii hands that runs inside Android (run as root by
+# catostv-android-hand@.service, because only root may enter Android's
+# container). Its input and output are the connection of catostv-inputd
+# (catostv-android-hand.socket), which it ends with.
+#
+# What is started there is android-hand.jar (android/hand in the repository),
+# as Android's own user "shell", the one that adb uses: it may look at the app
+# in front and give things the focus, and nothing in CatosTV is within its
+# reach. It takes no arguments and nothing from the connection but the lines
+# that Hand.java describes.
+set -euo pipefail
+JAR=/data/local/tmp/catostv-hand.jar
+ANDROID=(-P /var/lib/waydroid/lxc -n waydroid)
+PATHS=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin
+
+INIT="$(lxc-info "${ANDROID[@]}" -pH)"
+[[ "$INIT" =~ ^[0-9]+$ ]] || { echo "Android is not running" >&2; exit 1; }
+install -m 644 /usr/local/share/catostv/android-hand.jar "/proc/$INIT/root$JAR"
+
+# Java programs need what Android's init says about it (BOOTCLASSPATH and the
+# like). Zygote, which starts all the apps, has it; without one Android has
+# not started yet.
+ENVIRONMENT=()
+while IFS= read -r line; do
+  ENVIRONMENT+=(-v "$line")
+done < <(lxc-attach "${ANDROID[@]}" --clear-env -v PATH="$PATHS" -- \
+  /system/bin/sh -c 'tr "\0" "\n" < /proc/$(pidof zygote64)/environ' </dev/null 2>/dev/null \
+  | grep -E '^(ANDROID_[A-Z0-9_]*|BOOTCLASSPATH|DEX2OATBOOTCLASSPATH|SYSTEMSERVERCLASSPATH|STANDALONE_SYSTEMSERVER_JARS|EXTERNAL_STORAGE)=')
+((${#ENVIRONMENT[@]})) || { echo "Android has not started yet" >&2; exit 1; }
+
+exec lxc-attach "${ANDROID[@]}" --uid 2000 --gid 2000 --clear-env \
+  "${ENVIRONMENT[@]}" -v PATH="$PATHS" -v CLASSPATH="$JAR" -- \
+  /system/bin/app_process /system/bin catostv.Hand

@@ -54,7 +54,7 @@ pub struct Process {
     pub part: Part,
     /// CPU time so far (ticks), and memory (bytes).
     pub ticks: u64,
-    pub rss: u64,
+    pub memory: u64,
 }
 
 /// Parent, CPU ticks (user + system) from `/proc/<pid>/stat`. The command
@@ -69,9 +69,11 @@ pub fn parse_stat(stat: &str) -> Option<(u32, u64)> {
     Some((f.get(1)?.parse().ok()?, utime + stime))
 }
 
-/// Resident pages from `/proc/<pid>/statm` (second field).
+/// The pages a process has for itself, from `/proc/<pid>/statm`: the resident
+/// ones (second field) without files and what else it shares (third).
 pub fn parse_statm_pages(statm: &str) -> Option<u64> {
-    statm.split_whitespace().nth(1)?.parse().ok()
+    let field = |n| statm.split_whitespace().nth(n)?.parse::<u64>().ok();
+    Some(field(1)?.saturating_sub(field(2)?))
 }
 
 /// The app that carries this process along, or an Android package named by its
@@ -153,7 +155,7 @@ pub fn processes(proc: &Path, known: &Known) -> Vec<Process> {
             pid,
             part,
             ticks,
-            rss: pages.unwrap_or_default() * PAGE,
+            memory: pages.unwrap_or_default() * PAGE,
         });
     }
     if !known.own.is_empty() {
@@ -244,7 +246,9 @@ mod tests {
             "1409 (org.smart tube) (x)) S 103 103 0 0 -1 4194624 1 0 0 0 6179 2192 0 0 10 -10 120";
         assert_eq!(parse_stat(s), Some((103, 6179 + 2192)));
         assert_eq!(parse_stat("garbage"), None);
-        assert_eq!(parse_statm_pages("123456 2048 300 1 0 9000 0"), Some(2048));
+        // 300 of 2048 pages are shared with others.
+        assert_eq!(parse_statm_pages("123456 2048 300 1 0 9000 0"), Some(1748));
+        assert_eq!(parse_statm_pages("9 2"), None);
     }
 
     #[test]
@@ -298,7 +302,7 @@ mod tests {
             .into_iter()
             .find(|p| p.pid == 52)
             .unwrap();
-        assert_eq!((java.ticks, java.rss), (10, 2 * PAGE));
+        assert_eq!((java.ticks, java.memory), (10, PAGE));
         assert!(processes(&proc.0.path().join("none"), &known).is_empty());
     }
 

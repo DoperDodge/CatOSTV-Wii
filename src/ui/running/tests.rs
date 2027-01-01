@@ -106,7 +106,10 @@ impl World {
                 ..window(0, "Plex", Some(PLEX))
             },
         ];
-        let uses = |cpu, mb: u64| AppUsage { cpu, rss: mb << 20 };
+        let uses = |cpu, mb: u64| AppUsage {
+            cpu,
+            memory: mb << 20,
+        };
         let usage = Usage {
             parts: [
                 (Part::Own(4711), uses(41.0, 3300)),

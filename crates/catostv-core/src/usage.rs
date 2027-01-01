@@ -14,8 +14,9 @@ use std::path::Path;
 pub struct AppUsage {
     /// Percent of the whole machine (all cores) since the last sample.
     pub cpu: f32,
-    /// Resident memory in bytes.
-    pub rss: u64,
+    /// Memory of its own in bytes, as task managers count it: without files
+    /// and what it shares.
+    pub memory: u64,
 }
 
 /// The whole system and everything in it.
@@ -29,13 +30,14 @@ pub struct Usage {
 }
 
 impl Usage {
-    /// CatosTV and the system: what the others leave. (What two programs
-    /// share counts for both of them, so it can be a little more.)
+    /// CatosTV and the system: what the others leave.
     pub fn system(&self) -> AppUsage {
         let parts = || self.parts.values();
         AppUsage {
             cpu: (self.cpu - parts().map(|u| u.cpu).sum::<f32>()).max(0.0),
-            rss: self.mem_used.saturating_sub(parts().map(|u| u.rss).sum()),
+            memory: self
+                .mem_used
+                .saturating_sub(parts().map(|u| u.memory).sum()),
         }
     }
 }
@@ -65,6 +67,23 @@ pub fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
     Some((total.saturating_sub(avail), total))
 }
 
+/// What all of Android has for itself (`memory.stat` of its control group).
+/// Its processes start as copies of one, and each counts what they share.
+fn android(groups: &Path) -> Option<u64> {
+    let dir = std::fs::read_dir(groups).ok()?.flatten();
+    let its = dir.filter(|d| {
+        let name = d.file_name();
+        name.to_string_lossy().starts_with("lxc.payload.waydroid")
+    });
+    let stats = its.filter_map(|d| std::fs::read_to_string(d.path().join("memory.stat")).ok());
+    let bytes = |stat: String| {
+        let own = stat.lines().filter_map(|l| l.split_once(' '));
+        let own = own.filter(|(key, _)| ["anon", "shmem", "kernel"].contains(key));
+        own.filter_map(|(_, n)| n.parse::<u64>().ok()).sum::<u64>()
+    };
+    stats.map(bytes).reduce(|a, b| a + b)
+}
+
 /// Share of `delta_total` machine ticks that `delta_app` used, in percent.
 pub fn percent(delta_app: u64, delta_total: u64) -> f32 {
     if delta_total == 0 {
@@ -89,10 +108,10 @@ impl Sampler {
     /// Read `/proc` once. The first call reports 0 % CPU (no previous
     /// sample); memory is right from the start.
     pub fn sample(&mut self, known: &Known) -> Usage {
-        self.sample_in(Path::new("/proc"), known)
+        self.sample_in(Path::new("/proc"), Path::new("/sys/fs/cgroup"), known)
     }
 
-    fn sample_in(&mut self, proc: &Path, known: &Known) -> Usage {
+    fn sample_in(&mut self, proc: &Path, groups: &Path, known: &Known) -> Usage {
         let mut usage = Usage::default();
         let text = |file: &str| std::fs::read_to_string(proc.join(file)).ok();
         let cpu = text("stat").and_then(|s| parse_cpu_total(&s));
@@ -107,7 +126,7 @@ impl Sampler {
         let mut now = HashMap::new();
         let mut ticks: HashMap<Part, u64> = HashMap::new();
         for p in processes(proc, known) {
-            usage.parts.entry(p.part.clone()).or_default().rss += p.rss;
+            usage.parts.entry(p.part.clone()).or_default().memory += p.memory;
             // Only time spent since the last sample; a new process counts
             // from now.
             let before = self.prev.get(&p.pid).filter(|(part, _)| *part == p.part);
@@ -117,6 +136,16 @@ impl Sampler {
         }
         for (part, ticks) in ticks {
             usage.parts.entry(part).or_default().cpu = percent(ticks, passed);
+        }
+        if usage.parts.contains_key(&Part::Android)
+            && let Some(all) = android(groups)
+        {
+            let apps = known.packages.iter().map(|(id, _)| Part::App(id.clone()));
+            let apps = apps
+                .filter_map(|app| usage.parts.get(&app))
+                .map(|u| u.memory);
+            let rest = all.saturating_sub(apps.sum());
+            usage.parts.entry(Part::Android).or_default().memory = rest;
         }
         self.prev = now;
         self.prev_cpu = cpu;
@@ -169,19 +198,69 @@ mod tests {
         write("meminfo", "MemTotal: 1000 kB\nMemAvailable: 400 kB\n");
         write("42/environ", "CATOSTV_APP_ID=kodi\0");
         write("42/stat", "42 (kodi) S 1 1 0 0 -1 0 0 0 0 0 10 0 0");
-        write("42/statm", "100 25 0");
+        write("42/statm", "100 30 5");
         let mut s = Sampler::new();
         let kodi = Part::App("kodi".into());
-        let first = s.sample_in(dir.path(), &Known::default());
-        let (cpu, rss) = (0.0, 25 * 4096);
-        assert_eq!(first.parts[&kodi], AppUsage { cpu, rss });
+        let nothing = Path::new("/nothing");
+        let first = s.sample_in(dir.path(), nothing, &Known::default());
+        let (cpu, memory) = (0.0, 25 * 4096);
+        assert_eq!(first.parts[&kodi], AppUsage { cpu, memory });
         assert_eq!((first.mem_used, first.mem_total), (600 * 1024, 1000 * 1024));
         // 100 more machine ticks: 30 of them kodi's, 20 somebody else's.
         write("stat", "cpu  150 0 0 950 0 0 0 0\n");
         write("42/stat", "42 (kodi) S 1 1 0 0 -1 0 0 0 0 0 40 0 0");
-        let second = s.sample_in(dir.path(), &Known::default());
+        let second = s.sample_in(dir.path(), nothing, &Known::default());
         assert_eq!((second.cpu, second.parts[&kodi].cpu.round()), (50.0, 30.0));
         let rest = second.system();
-        assert_eq!((rest.cpu.round(), rest.rss), (20.0, 500 * 1024));
+        assert_eq!((rest.cpu.round(), rest.memory), (20.0, 500 * 1024));
+    }
+
+    #[test]
+    fn what_androids_programs_share_counts_once() {
+        let dir = TempDir::new("usage-android");
+        let write = |file: &str, text: &str| {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        // They all start as copies of one, and say so much each.
+        for (pid, name) in [(80, "zygote"), (81, "system_server"), (82, "org.smarttube")] {
+            write(
+                &format!("proc/{pid}/stat"),
+                &format!("{pid} ({name}) S 1 1 0 0 -1 0 0 0 0 0 1 0 0"),
+            );
+            write(&format!("proc/{pid}/statm"), "9000 5120 2560");
+            write(&format!("proc/{pid}/cmdline"), name);
+            write(&format!("proc/{pid}/cgroup"), "0::/lxc.payload.waydroid\n");
+        }
+        let known = Known {
+            packages: vec![("tube".into(), "org.smarttube".into())],
+            own: vec![],
+        };
+        let android = |groups: &str| {
+            let usage = Sampler::new().sample_in(
+                &dir.path().join("proc"),
+                &dir.path().join(groups),
+                &known,
+            );
+            let of = |part: &Part| usage.parts[part].memory >> 20;
+            (of(&Part::App("tube".into())), of(&Part::Android))
+        };
+        assert_eq!(android("nothing"), (10, 20));
+        // All of it together has 15 MB, files that can be read again aside.
+        let mb = |n: u64| n << 20;
+        let stat = format!(
+            "anon {}\nfile {}\nkernel {}\nshmem {}\n",
+            mb(12),
+            mb(900),
+            mb(2),
+            mb(1)
+        );
+        write("groups/lxc.payload.waydroid/memory.stat", &stat);
+        write("groups/user.slice/memory.stat", &stat);
+        assert_eq!(android("groups"), (10, 5));
+        // What one app says can be more than all of it.
+        write("few/lxc.payload.waydroid/memory.stat", "anon 1000\n");
+        assert_eq!(android("few"), (10, 0));
     }
 }

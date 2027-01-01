@@ -92,7 +92,7 @@ fn world() -> Fixture {
         // A game that ended just now.
         (Part::Own(99), 4),
     ]
-    .map(|(part, rss)| (part, AppUsage { cpu: 1.0, rss }))
+    .map(|(part, memory)| (part, AppUsage { cpu: 1.0, memory }))
     .into();
     f
 }
@@ -127,8 +127,8 @@ fn pick(s: &mut Shell, f: &Fixture, name: &str) {
 fn everything_that_runs_is_there_once() {
     let f = world();
     let all = programs(&f.ctx());
-    let rss = |p: &Program| p.uses.map(|u| u.rss);
-    let list: Vec<(&str, Option<u64>)> = all.iter().map(|p| (&p.name[..], rss(p))).collect();
+    let memory = |p: &Program| p.uses.map(|u| u.memory);
+    let list: Vec<(&str, Option<u64>)> = all.iter().map(|p| (&p.name[..], memory(p))).collect();
     assert_eq!(
         list,
         [

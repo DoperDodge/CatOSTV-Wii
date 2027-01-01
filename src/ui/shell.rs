@@ -1342,7 +1342,7 @@ pub(super) fn stranger(name: &str, icon: &str, from: Option<&AppView>) -> AppVie
 pub(super) fn uses(u: AppUsage) -> String {
     tr("CPU %1%   ·   %2")
         .replace("%1", &format!("{:.0}", u.cpu.max(0.0)))
-        .replace("%2", &bytes_short(u.rss))
+        .replace("%2", &bytes_short(u.memory))
 }
 
 /// Recents: what is open, as cards in a row you slide through.

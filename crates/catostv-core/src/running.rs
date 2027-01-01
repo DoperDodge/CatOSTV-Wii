@@ -128,7 +128,7 @@ pub fn programs(ctx: &ShellContext) -> Vec<Program> {
             same.parts.push(part.clone());
             let sum = same.uses.get_or_insert_default();
             sum.cpu += uses.cpu;
-            sum.rss += uses.rss;
+            sum.memory += uses.memory;
             continue;
         }
         rest.push(Program {
@@ -276,13 +276,13 @@ mod tests {
                 parts: parts
                     .iter()
                     .zip(1..)
-                    .map(|(p, rss)| (p.clone(), AppUsage { cpu: 0.0, rss }))
+                    .map(|(p, memory)| (p.clone(), AppUsage { cpu: 0.0, memory }))
                     .collect(),
                 ..Usage::default()
             },
             ..Running::default()
         };
-        let uses = |c: Card| Some(running.uses(&c, &home())?.rss);
+        let uses = |c: Card| Some(running.uses(&c, &home())?.memory);
         assert_eq!(
             uses(card(Some(0), "modrinth", "ModrinthApp", None)),
             Some(1)

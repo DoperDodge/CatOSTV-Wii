@@ -34,6 +34,9 @@ import java.util.Set;
  * pressed there; CatosTV then presses OK. Everything else (websites, games, apps for a phone) gets
  * a real finger from CatosTV.
  *
+ * <p>It also tells when a press led to a text box, for CatosTV's keyboard: that one works with a
+ * hand, Android TV's own does not.
+ *
  * <p>It is started by CatosTV while a hand is used in Android
  * (/usr/local/lib/catostv/android-hand), as the user "shell", and ends with its input. It knows
  * places and nothing else: no text of an app is read, kept or passed on.
@@ -48,6 +51,7 @@ import java.util.Set;
  *   hold N X Y X2 Y2   A is held down at X Y, and the hand has moved on: take hold of the list
  *   drag N X Y  it is here now (after "held N list")
  *   drop N      A is let go of
+ *   touch N X Y   a finger touches the screen there, without any help
  * </pre>
  *
  * Out:
@@ -63,6 +67,9 @@ import java.util.Set;
  *   aimed N touch   nothing: use a finger
  *   held N list     the list moves with the hand
  *   held N finger   there is none: use a finger
+ *   box LEFT TOP RIGHT BOTTOM         a press led to this text box: it wants a keyboard
+ *   box LEFT TOP RIGHT BOTTOM lines   the same, and it takes several lines
+ *   nobox           nobody writes there any more
  * </pre>
  */
 public final class Hand implements UiAutomation.OnAccessibilityEventListener {
@@ -84,6 +91,9 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
     /** A list that stands still for so long (milliseconds) has come to rest. */
     private static final long RESTS = 200;
 
+    /** A text box that gets the focus so long after a press (milliseconds) gets it by that press. */
+    private static final long WRITES = 3000;
+
     /** What a list of Android TV's toolkit says it is. */
     private static final String LIST = "android.widget.GridView";
 
@@ -92,7 +102,8 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
                     | AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
                     | AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
                     | AccessibilityEvent.TYPE_VIEW_SCROLLED
-                    | AccessibilityEvent.TYPE_VIEW_FOCUSED;
+                    | AccessibilityEvent.TYPE_VIEW_FOCUSED
+                    | AccessibilityEvent.TYPE_VIEW_CLICKED;
 
     /** Something to press. */
     private static final class Spot {
@@ -206,6 +217,21 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
         }
     }
 
+    /** A press, which may lead to a text box. */
+    private static final class Press {
+        final float[] at;
+
+        /** The text box that had the focus already. */
+        final AccessibilityNodeInfo before;
+
+        final long until = SystemClock.uptimeMillis() + WRITES;
+
+        Press(float[] at, AccessibilityNodeInfo before) {
+            this.at = at;
+            this.before = before;
+        }
+    }
+
     private final UiAutomation ui;
     private final PackageManager packages;
     private final Handler handler;
@@ -228,6 +254,15 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
     private final Map<Integer, Rect> aimed = new HashMap<>();
 
     private final Map<Integer, Grip> grips = new HashMap<>();
+
+    /** The last press, until it has led to a text box. */
+    private Press press;
+
+    /** The text box that CatosTV's keyboard writes in. */
+    private AccessibilityNodeInfo box;
+
+    /** Somebody will have another look at it. */
+    private boolean asks;
 
     /** Packages, and whether they are made for a finger. */
     private final Map<String, Boolean> forFingers = new HashMap<>();
@@ -291,10 +326,18 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
+        boolean clicked = event.getEventType() == AccessibilityEvent.TYPE_VIEW_CLICKED;
+        AccessibilityNodeInfo source = clicked ? event.getSource() : null;
         handler.post(
                 () -> {
+                    if (source != null && source.isEditable()) {
+                        // By OK on any remote.
+                        press = new Press(null, null);
+                        box = null;
+                    }
                     stale = true;
                     look();
+                    write();
                 });
     }
 
@@ -315,7 +358,11 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
                     break;
                 case "aim":
                     hands.put(n, place(words));
+                    press(place(words));
                     say("aimed " + n + " " + aim(n));
+                    break;
+                case "touch":
+                    press(place(words));
                     break;
                 case "click":
                     AccessibilityNodeInfo node = aims.remove(n);
@@ -410,6 +457,82 @@ public final class Hand implements UiAutomation.OnAccessibilityEventListener {
         for (int i = window == null ? -1 : window.spots.size() - 1; i >= 0; i--) {
             if (contains(window.spots.get(i).at, hand)) {
                 return window.spots.get(i);
+            }
+        }
+        return null;
+    }
+
+    /** A is pressed there. What was written in so far counts only if this leads to it again. */
+    private void press(float[] at) {
+        press = new Press(at, focused());
+        box = null;
+        write();
+    }
+
+    /** Say which text box wants the keyboard, if that is another one now. */
+    private void write() {
+        long now = SystemClock.uptimeMillis();
+        if (press != null && now > press.until) {
+            press = null;
+        }
+        if (press == null && box == null || asks) {
+            return;
+        }
+        // (Not every app says that the focus is somewhere else.)
+        asks = true;
+        handler.postDelayed(
+                () -> {
+                    asks = false;
+                    write();
+                },
+                EVERY);
+        AccessibilityNodeInfo focus = focused();
+        if (focus == null) {
+            if (box != null) {
+                say("nobox");
+            }
+            box = null;
+            return;
+        }
+        Rect at = new Rect();
+        focus.getBoundsInScreen(at);
+        if (focus.equals(box)
+                || press != null
+                        && press.at != null
+                        && focus.equals(press.before)
+                        && !contains(at, press.at)) {
+            return;
+        }
+        box = focus;
+        press = null;
+        say(
+                "box"
+                        + share(at.left, screen.width())
+                        + share(at.top, screen.height())
+                        + share(at.right, screen.width())
+                        + share(at.bottom, screen.height())
+                        + (focus.isMultiLine() ? " lines" : ""));
+    }
+
+    /** The text box that has the focus. */
+    private AccessibilityNodeInfo focused() {
+        AccessibilityNodeInfo focus = ui.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+        return focus == null ? null : writable(focus, new HashSet<>());
+    }
+
+    /** That, or what in it has the focus: a web page is one thing for Android. */
+    private static AccessibilityNodeInfo writable(AccessibilityNodeInfo node, Set<Object> seen) {
+        if (seen.size() >= MOST || !seen.add(node) || !node.isVisibleToUser()) {
+            return null;
+        }
+        if (node.isFocused() && node.isEditable()) {
+            return node;
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            AccessibilityNodeInfo found = child == null ? null : writable(child, seen);
+            if (found != null) {
+                return found;
             }
         }
         return null;

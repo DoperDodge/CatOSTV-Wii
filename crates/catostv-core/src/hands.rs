@@ -2,8 +2,10 @@
 //! hand is and how it looks. One datagram is the whole state of a hand, so
 //! one that gets lost is made up for by the next; while a hand is shown it is
 //! told again at least every [`AGAIN`], and a hand nobody speaks of for
-//! [`FORGOTTEN`] goes by itself (the service ended). By the shell: whether there
-//! is something to press under the hand on its pages.
+//! [`FORGOTTEN`] goes by itself (the service ended). And what its keyboard has to
+//! know: clicks of mouse mode, text boxes in Android. By the shell: whether
+//! there is something to press under the hand on its pages, and when the
+//! keyboard is to open or close.
 
 use crate::ipc;
 use crate::wiimote::seat::Id;
@@ -46,6 +48,14 @@ pub enum News {
     Gone(Id),
     /// The hand that leads is on something to press, or on nothing.
     On(bool),
+    /// Mouse mode clicked: that may lead to a text box.
+    Click,
+    /// A press in Android led to this text box (left, top, right, bottom:
+    /// shares of the display; `true`: it takes several lines), or nobody
+    /// writes there any more.
+    Text(Option<([f64; 4], bool)>),
+    /// The keyboard is to open or to close; `None`: the other way round.
+    Keyboard(Option<bool>),
 }
 
 impl News {
@@ -53,6 +63,18 @@ impl News {
         match self {
             Self::Gone(id) => format!("gone {id}"),
             Self::On(something) => format!("on {}", u8::from(*something)),
+            Self::Click => "click".into(),
+            Self::Text(None) => "text".into(),
+            Self::Text(Some((sides, lines))) => {
+                let lines = if *lines { " lines" } else { "" };
+                format!("text{}{lines}", shares(sides))
+            }
+            Self::Keyboard(on) => match on {
+                Some(true) => "keyboard on",
+                Some(false) => "keyboard off",
+                None => "keyboard toggle",
+            }
+            .into(),
             Self::Hand(h) => {
                 let display = if h.display.is_empty() {
                     "-"
@@ -65,9 +87,7 @@ impl News {
                         how.push(letter);
                     }
                 }
-                let frame: String = (h.frame.iter().flatten())
-                    .map(|side| format!(" {side:.4}"))
-                    .collect();
+                let frame = h.frame.as_ref().map(shares).unwrap_or_default();
                 format!(
                     "hand {} {display} {:.5} {:.5} {} {how}{frame}",
                     h.id, h.x, h.y, h.roll
@@ -77,41 +97,48 @@ impl News {
     }
 
     pub fn parse(text: &str) -> Option<Self> {
-        let mut words = text.split_ascii_whitespace();
-        let kind = words.next()?;
-        // Whose hand, mostly.
-        let id: Id = words.next()?.parse().ok()?;
+        let words: Vec<&str> = text.split_ascii_whitespace().collect();
         let share = |w: &str| w.parse().ok().filter(|v| (0.0..=1.0).contains(v));
-        let news = match kind {
-            "gone" => Self::Gone(id),
-            "on" if id < 2 => Self::On(id == 1),
-            "hand" => {
-                let display = words.next()?;
-                let (x, y) = (share(words.next()?)?, share(words.next()?)?);
-                let roll = words.next()?.parse().ok()?;
-                let how = words.next()?;
-                let sides: Vec<f64> = words.by_ref().map(share).collect::<Option<_>>()?;
-                let frame = match sides[..] {
-                    [] => None,
-                    [l, t, r, b] if l < r && t < b => Some([l, t, r, b]),
-                    _ => return None,
-                };
-                Self::Hand(Hand {
-                    id,
-                    display: if display == "-" { "" } else { display }.into(),
-                    x,
-                    y,
-                    roll: Some(roll).filter(|r| (-180..=180).contains(r))?,
-                    pressed: how.contains('p'),
-                    holds: how.contains('h'),
-                    opens: how.contains('o'),
-                    frame,
-                })
+        let frame = |words: &[&str]| {
+            let sides: Vec<f64> = words.iter().map(|w| share(w)).collect::<Option<_>>()?;
+            match sides[..] {
+                [l, t, r, b] if l < r && t < b => Some([l, t, r, b]),
+                _ => None,
             }
-            _ => return None,
         };
-        words.next().is_none().then_some(news)
+        Some(match words[..] {
+            ["gone", id] => Self::Gone(id.parse().ok()?),
+            ["on", "0"] => Self::On(false),
+            ["on", "1"] => Self::On(true),
+            ["click"] => Self::Click,
+            ["text"] => Self::Text(None),
+            ["text", ref sides @ .., "lines"] => Self::Text(Some((frame(sides)?, true))),
+            ["text", ref sides @ ..] => Self::Text(Some((frame(sides)?, false))),
+            ["keyboard", "on"] => Self::Keyboard(Some(true)),
+            ["keyboard", "off"] => Self::Keyboard(Some(false)),
+            ["keyboard", "toggle"] => Self::Keyboard(None),
+            ["hand", id, display, x, y, roll, how, ref sides @ ..] => Self::Hand(Hand {
+                id: id.parse().ok()?,
+                display: if display == "-" { "" } else { display }.into(),
+                x: share(x)?,
+                y: share(y)?,
+                roll: (roll.parse().ok()).filter(|r| (-180..=180).contains(r))?,
+                pressed: how.contains('p'),
+                holds: how.contains('h'),
+                opens: how.contains('o'),
+                frame: match sides {
+                    [] => None,
+                    sides => Some(frame(sides)?),
+                },
+            }),
+            _ => return None,
+        })
     }
+}
+
+/// Shares of a display, each after a space.
+fn shares(sides: &[f64; 4]) -> String {
+    sides.iter().map(|side| format!(" {side:.4}")).collect()
 }
 
 /// Where `catostv-overlay` listens.
@@ -162,6 +189,13 @@ mod tests {
             News::Gone(4),
             News::On(true),
             News::On(false),
+            News::Click,
+            News::Text(None),
+            News::Text(Some(([0.25, 0.0, 0.5, 1.0], false))),
+            News::Text(Some(([0.25, 0.0, 0.5, 1.0], true))),
+            News::Keyboard(None),
+            News::Keyboard(Some(true)),
+            News::Keyboard(Some(false)),
         ] {
             assert_eq!(News::parse(&news.encode()), Some(news));
         }
@@ -180,6 +214,12 @@ mod tests {
             "on",
             "on 2",
             "on 1 1",
+            "click 1",
+            "text 0.1",
+            "text lines",
+            "text 0.5 0.1 0.2 0.3",
+            "keyboard",
+            "keyboard up",
             "hand 1 A 0.5 0.5 0",
             "hand 1 A 0.5 1.5 0 -",
             "hand 1 A 0.5 NaN 0 -",

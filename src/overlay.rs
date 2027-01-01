@@ -339,6 +339,7 @@ impl Stage {
                 }
             }
             News::On(something) => self.on = something,
+            News::Click | News::Text(_) | News::Keyboard(_) => {}
         }
         self.due = true;
     }

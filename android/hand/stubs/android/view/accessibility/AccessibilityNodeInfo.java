@@ -31,6 +31,10 @@ public class AccessibilityNodeInfo {
 
     public native boolean isScrollable();
 
+    public native boolean isEditable();
+
+    public native boolean isMultiLine();
+
     public native AccessibilityNodeInfo findFocus(int kind);
 
     public native boolean performAction(int action);

@@ -285,12 +285,31 @@ mod repo_consistency {
             let script = repo_file(&format!("scripts/{script}"));
             assert!(script.contains("scripts/build-android-hand.sh"));
         }
-        let jar = "/usr/local/share/catostv/android-hand.jar";
-        assert!(repo_file("scripts/build-android-hand.sh").contains(jar));
+        let share = "/usr/local/share/catostv";
+        let build = repo_file("scripts/build-android-hand.sh");
+        assert!(build.contains(&format!("{share}/android-hand.jar")));
         let program = repo_file("target-root/usr/local/lib/catostv/android-hand");
-        assert!(program.contains(jar));
+        let inside = repo_file(&format!("target-root{share}/android-hand.sh"));
+        assert!(program.contains(&format!("\nSHARE={share}\n")));
+        for kind in ["jar", "sh"] {
+            assert!(program.contains(&format!(
+                "\"$SHARE/android-hand.{kind}\" \"/proc/$INIT/root$TMP/catostv-hand.{kind}\"\n"
+            )));
+        }
+        for script in [&program, &inside] {
+            assert!(script.contains("\nTMP=/data/local/tmp\n"));
+        }
+        assert!(program.trim_end().ends_with("\"$TMP/catostv-hand.sh\""));
         assert!(repo_file("android/hand/Hand.java").contains("package catostv;"));
-        assert!(program.trim_end().ends_with("catostv.Hand"));
+        let java = "CLASSPATH=$TMP/catostv-hand.jar app_process /system/bin catostv.Hand\n";
+        assert!(inside.contains(java));
+        // Its output is the line to catostv-inputd: the helper alone speaks.
+        for line in inside.lines().filter(|l| !l.starts_with('#')) {
+            let speaks = ["ime disable", "ime enable", "ime set"];
+            if speaks.iter().any(|s| line.contains(s)) {
+                assert!(line.ends_with(">/dev/null"), "{line}");
+            }
+        }
         // Connecting starts it, and nothing has to be switched on for that.
         let units = "target-root/etc/systemd/system";
         let socket = repo_file(&format!("{units}/catostv-android-hand.socket"));

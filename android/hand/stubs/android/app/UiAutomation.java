@@ -20,4 +20,6 @@ public final class UiAutomation {
     public native void setOnAccessibilityEventListener(OnAccessibilityEventListener listener);
 
     public native java.util.List<android.view.accessibility.AccessibilityWindowInfo> getWindows();
+
+    public native android.view.accessibility.AccessibilityNodeInfo findFocus(int kind);
 }

@@ -318,6 +318,9 @@ impl Tv {
                         self.draw(&news);
                     }
                 }
+                // (An app behind another one has no keyboard.)
+                Do::Box(text) if self.android || text.is_none() => self.draw(&News::Text(text)),
+                Do::Box(_) => {}
             }
         }
     }

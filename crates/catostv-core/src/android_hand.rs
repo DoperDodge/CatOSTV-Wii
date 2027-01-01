@@ -8,7 +8,8 @@
 //! finger does becomes what a remote would do: a press is OK, a long one is
 //! OK held down, and a list that is taken hold of moves along. Where there is
 //! nothing to help with (websites, games, apps for a phone), or while the
-//! helper isn't there, a finger stays a finger.
+//! helper isn't there, a finger stays a finger. It also tells when a press led
+//! to a text box, for the keyboard.
 //!
 //! [`Reach`] is where that is decided. The engine's fingers and the helper's
 //! lines go in with a time in seconds, [`Do`]s come out; there are no devices
@@ -48,6 +49,9 @@ pub enum Do {
     Ok(Id, bool),
     /// A frame around what the hand is on, or none.
     Frame(Id, Option<Spot>),
+    /// A press led to this text box (`true`: it takes several lines), or
+    /// nobody writes there any more.
+    Box(Option<(Spot, bool)>),
 }
 
 /// What a hand is on.
@@ -109,6 +113,8 @@ pub struct Reach {
     /// The helper listens.
     ready: bool,
     hands: BTreeMap<Id, Hand>,
+    /// It spoke of a text box.
+    text: bool,
 }
 
 fn place(word: &str, n: Id, at: (f64, f64)) -> Do {
@@ -239,6 +245,17 @@ impl Reach {
             }
             return out;
         }
+        if let ["box", sides @ .., "lines"] | ["box", sides @ ..] = words.as_slice() {
+            if let Some(at) = spot(sides) {
+                self.text = true;
+                out.push(Do::Box(Some((at, words.ends_with(&["lines"])))));
+            }
+            return out;
+        }
+        if words == ["nobox"] {
+            self.no_text(&mut out);
+            return out;
+        }
         let Some((n, h)) = (words.get(1))
             .and_then(|w| w.parse().ok())
             .and_then(|n| Some((n, self.hands.get_mut(&n)?)))
@@ -304,10 +321,17 @@ impl Reach {
         out
     }
 
+    fn no_text(&mut self, out: &mut Vec<Do>) {
+        if std::mem::take(&mut self.text) {
+            out.push(Do::Box(None));
+        }
+    }
+
     /// The helper is gone. What was held stays held, by a finger.
     pub fn gone(&mut self, now: f64) -> Vec<Do> {
         let mut out = Vec::new();
         self.ready = false;
+        self.no_text(&mut out);
         for (&n, h) in &mut self.hands {
             h.told = None;
             if let Under::Spot(_) = std::mem::replace(&mut h.under, Under::Finger) {
@@ -332,9 +356,11 @@ impl Reach {
     /// Android is not in front any more: nothing stays pressed there.
     pub fn leave(&mut self, now: f64) -> Vec<Do> {
         let hands: Vec<Id> = self.hands.keys().copied().collect();
-        (hands.into_iter())
+        let mut out: Vec<Do> = (hands.into_iter())
             .flat_map(|n| self.hand(n, None, now))
-            .collect()
+            .collect();
+        self.no_text(&mut out);
+        out
     }
 
     /// Time passes.
@@ -422,6 +448,9 @@ fn begin(
             from: at,
             since: now,
         });
+    }
+    if ready {
+        out.push(place("touch", n, at));
     }
     out.push(Do::Finger(n, Some(at)));
     Some(Press::Finger)
@@ -591,9 +620,37 @@ mod tests {
     fn a_page_and_an_app_for_a_phone_get_the_finger_at_once() {
         let mut r = on_a_card();
         assert_eq!(r.heard("spot 1 finger", 0.5), [Do::Frame(1, None)]);
-        for at in [Some(AT), Some((0.5, 0.5)), None] {
+        // The helper only hears of it: a finger can lead to a text box too.
+        assert_eq!(
+            r.finger(1, Some(AT), 1.0),
+            [say("touch 1 0.3450 0.3300"), Do::Finger(1, Some(AT))]
+        );
+        for at in [Some((0.5, 0.5)), None] {
             assert_eq!(r.finger(1, at, 1.0), [Do::Finger(1, at)]);
         }
+    }
+
+    #[test]
+    fn a_text_box_is_told_until_nobody_writes_there() {
+        const BOX: Spot = [0.05, 0.28, 0.45, 0.36];
+        let written = |lines| [Do::Box(Some((BOX, lines)))];
+        let mut r = on_a_card();
+        assert_eq!(r.heard("box 0.05 0.28 0.45 0.36", 1.0), written(false));
+        assert_eq!(r.heard("box 0.05 0.28 0.45 0.36 lines", 1.1), written(true));
+        assert_eq!(r.heard("nobox", 1.2), [Do::Box(None)]);
+        for nonsense in ["box", "box 0.05 0.28 0.45", "box 0.5 0.28 0.45 0.36"] {
+            assert_eq!(r.heard(nonsense, 1.3), [], "{nonsense}");
+        }
+        // Without the helper, or without Android, there is nobody who could
+        // tell when that is over.
+        assert!(!r.gone(1.4).contains(&Do::Box(None)));
+        r.heard("ready", 2.0);
+        r.heard("box 0.05 0.28 0.45 0.36", 2.1);
+        assert!(r.gone(2.2).contains(&Do::Box(None)));
+        r.heard("ready", 3.0);
+        r.heard("box 0.05 0.28 0.45 0.36", 3.1);
+        assert!(r.leave(3.2).contains(&Do::Box(None)));
+        assert!(!r.leave(3.3).contains(&Do::Box(None)));
     }
 
     #[test]
@@ -755,7 +812,10 @@ mod tests {
         assert_eq!(r.hand(2, Some(other), 0.2), [say("at 2 0.8000 0.8000")]);
         r.heard("spot 2 finger", 0.3);
         r.finger(1, Some(AT), 1.0);
-        assert_eq!(r.finger(2, Some(other), 1.0), [Do::Finger(2, Some(other))]);
+        assert_eq!(
+            r.finger(2, Some(other), 1.0),
+            [say("touch 2 0.8000 0.8000"), Do::Finger(2, Some(other))]
+        );
         r.finger(1, None, 1.1);
         assert_eq!(
             r.heard("aimed 1 ok", 1.2),

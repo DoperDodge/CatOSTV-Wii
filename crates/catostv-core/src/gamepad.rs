@@ -34,6 +34,12 @@
 /// other apps get the controller as it is.
 pub const REMOTE_APPS: [&str; 3] = ["cattube", "catfyn-player", "catostv-files-player"];
 
+/// Windows whose selection follows the pointer, as on CatosTV's own pages: the
+/// wheel moves it, and a click counts wherever the button is let go of. A
+/// finger that drags would open what it ends on. (CatTube's videos play in a
+/// window of their own.)
+pub const FOLLOWING: [&str; 1] = ["io.github.coderastic.CatTube"];
+
 /// `$XDG_RUNTIME_DIR/catostv-pad-keys`: `on` while one of [`REMOTE_APPS`]
 /// is in front (written by the shell, read by `catostv-inputd`).
 pub fn keys_path() -> std::path::PathBuf {

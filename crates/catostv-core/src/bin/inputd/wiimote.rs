@@ -93,9 +93,10 @@ enum Changed {
 }
 
 /// The files the shell and Android's watcher write (`look`).
-const SCREEN_FILES: [&str; 5] = [
+const SCREEN_FILES: [&str; 6] = [
     "catostv-front",
     "catostv-front-app",
+    "catostv-front-window",
     "catostv-pointer",
     "catostv-pad-keys",
     "android-top",

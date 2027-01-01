@@ -23,7 +23,7 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const CEC_KEYBOARD: &str = "CatosTV TV remote";
@@ -207,18 +207,39 @@ pub fn front_app_path() -> PathBuf {
 }
 
 pub fn front_app() -> Option<String> {
-    let id = std::fs::read_to_string(front_app_path()).ok()?;
-    let id = id.trim();
-    (!id.is_empty()).then(|| id.to_string())
+    name_in(&front_app_path())
 }
 
 /// Write it (before [`set_front`], so that nobody sees the new state with
 /// the old app).
 pub fn set_front_app(id: Option<&str>) {
-    let path = front_app_path();
+    write_name(&front_app_path(), id);
+}
+
+/// The window of it that has the focus, by the compositor's app id: one app
+/// can have several. Written like the app.
+pub fn front_window_path() -> PathBuf {
+    crate::env::runtime_dir().join("catostv-front-window")
+}
+
+pub fn front_window() -> Option<String> {
+    name_in(&front_window_path())
+}
+
+pub fn set_front_window(app_id: Option<&str>) {
+    write_name(&front_window_path(), app_id);
+}
+
+fn name_in(path: &Path) -> Option<String> {
+    let name = std::fs::read_to_string(path).ok()?;
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+fn write_name(path: &Path, name: Option<&str>) {
     let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, id.unwrap_or("")).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    if std::fs::write(&tmp, name.unwrap_or("")).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
     }
 }
 

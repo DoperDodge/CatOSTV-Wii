@@ -437,6 +437,8 @@ pub fn look() -> Screen {
         app,
         mouse: front == Front::App && cursor::is_on(),
         ours: front == Front::App && gamepad::keys_on(),
+        follows: front == Front::App
+            && uinput::front_window().is_some_and(|w| gamepad::FOLLOWING.contains(&w.as_str())),
         ..Screen::default()
     }
 }

@@ -74,6 +74,8 @@ pub struct Screen {
     pub mouse: bool,
     /// It is one of CatosTV's own remote apps (`gamepad::REMOTE_APPS`).
     pub ours: bool,
+    /// Its window is one of `gamepad::FOLLOWING`.
+    pub follows: bool,
     /// Width divided by height of the display the hand is on.
     pub aspect: f64,
 }
@@ -85,6 +87,7 @@ impl Default for Screen {
             app: None,
             mouse: false,
             ours: false,
+            follows: false,
             aspect: 16.0 / 9.0,
         }
     }
@@ -997,13 +1000,7 @@ impl Engine {
                     out,
                 )
             }
-            Action::Select => {
-                self.tracker.grip(now);
-                Holding::Ok {
-                    since: now,
-                    by_hand: self.pose.map(|p| (p.x, p.y)),
-                }
-            }
+            Action::Select => self.ok(now),
             Action::Back => {
                 out.push(Out::Shell(ShellCommand::NavBack));
                 Holding::Nothing
@@ -1055,6 +1052,7 @@ impl Engine {
             Action::Click | Action::RightClick | Action::MiddleClick if self.pose.is_none() => {
                 Holding::Nothing
             }
+            Action::Select if self.pose.is_some() && self.screen.follows => self.ok(now),
             Action::Select if self.pose.is_some() => self.touch(now, out),
             Action::Click if android => self.touch(now, out),
             // Like every remote in mouse mode.
@@ -1097,6 +1095,16 @@ impl Engine {
                 Holding::Pad(*b)
             }
             other => self.press_key(other.app_key(), out),
+        }
+    }
+
+    /// A press, a long one, or taking hold of the page: on pages whose
+    /// selection follows the pointer that shows later.
+    fn ok(&mut self, now: f64) -> Holding {
+        self.tracker.grip(now);
+        Holding::Ok {
+            since: now,
+            by_hand: self.pose.map(|p| (p.x, p.y)),
         }
     }
 
@@ -1651,7 +1659,7 @@ impl Engine {
                         since,
                         by_hand: Some(from),
                     } if across(at, *from) > PRESS_MOVED => {
-                        // No press any more: CatosTV's pages scroll.
+                        // No press any more: the page scrolls.
                         out.push(Out::Drag {
                             dx: at.0 - from.0,
                             dy: at.1 - from.1,
@@ -1736,7 +1744,6 @@ impl Engine {
                     *next = now + WHEEL_EVERY;
                 }
                 Holding::Ok { since, .. } if now - *since >= LONG_PRESS_SECS => {
-                    out.push(Out::Shell(ShellCommand::NavMenu));
                     h.what = Holding::Nothing;
                     longer = true;
                 }
@@ -1744,6 +1751,11 @@ impl Engine {
             }
         }
         if longer {
+            if self.screen.front == Front::Shell {
+                out.push(Out::Shell(ShellCommand::NavMenu));
+            } else if let Holding::Key(code) = self.press_key(Action::Options.app_key(), &mut out) {
+                out.push(Out::Key { code, down: false });
+            }
             self.show_look(&mut out);
         }
         let dt = (now - self.last_tick).clamp(0.0, 0.05);
@@ -2171,6 +2183,42 @@ mod tests {
         rig.wait(LONG_PRESS_SECS + 0.5);
         rig.up(Button::A);
         assert_eq!(rig.did(), vec![cmd(ShellCommand::NavMenu)]);
+    }
+
+    #[test]
+    fn cattubes_pages_are_worked_like_home() {
+        // They have a selection that follows the pointer, and no idea of
+        // fingers.
+        let screen = Screen {
+            follows: true,
+            ..in_app("cattube", false)
+        };
+        let mut rig = Rig::new(Config::default(), screen);
+        rig.point(0.5, 0.5);
+        rig.all();
+        rig.down(Button::A);
+        rig.wait(0.1);
+        assert_eq!(rig.did(), vec![], "it may become something else");
+        rig.up(Button::A);
+        assert_eq!(rig.did(), click(MouseButton::Left));
+        // Held it is the options of what it points at.
+        rig.down(Button::A);
+        rig.run(LONG_PRESS_SECS + 0.1);
+        rig.up(Button::A);
+        assert_eq!(rig.did(), key(uinput::KEY_F2));
+        // Held and moved the page comes along.
+        rig.down(Button::A);
+        rig.point(0.5, 0.3);
+        rig.up(Button::A);
+        let did = rig.did();
+        let (last, moves) = did.split_last().unwrap();
+        assert_eq!(*last, Out::DragEnd);
+        assert!(!moves.is_empty() && moves.iter().all(|o| matches!(o, Out::Drag { .. })));
+        // The D-pad and OK are keys there, as ever.
+        rig.tap(Button::Down);
+        rig.tap(Button::A);
+        let keys = [key(uinput::KEY_DOWN), key(uinput::KEY_ENTER)].concat();
+        assert_eq!(rig.did(), [vec![Out::Park], keys].concat());
     }
 
     #[test]

@@ -345,6 +345,7 @@ fn spawn_app_watcher(
         let mut pad_keys: Option<bool> = None;
         // The app a Wii Remote's profile is chosen by, as last written.
         let mut profile_app: Option<Option<String>> = None;
+        let mut told_window: Option<Option<String>> = None;
         // The Android app on screen has been seen in front since it was
         // opened (so Android's home screen showing afterwards means the user
         // backed out of it, not that it is still starting).
@@ -567,6 +568,13 @@ fn spawn_app_watcher(
             if appliance && profile_app.as_ref() != Some(&app) {
                 uinput::set_front_app(app.as_deref());
                 profile_app = Some(app);
+            }
+            let window = last_window
+                .clone()
+                .filter(|_| now_front == uinput::Front::App);
+            if appliance && told_window.as_ref() != Some(&window) {
+                uinput::set_front_window(window.as_deref());
+                told_window = Some(window);
             }
             if front != Some(now_front) && appliance {
                 uinput::set_front(now_front);

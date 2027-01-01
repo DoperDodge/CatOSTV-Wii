@@ -6,6 +6,7 @@ use crate::display::DisplayPrefs;
 use crate::prefs::UiPrefs;
 use crate::settings::{AppView, SystemSnapshot};
 
+mod programs_flow;
 mod recents_flow;
 mod services_flow;
 mod wii_flow;
@@ -1911,8 +1912,9 @@ fn settings_apps_search_filters_the_list() {
     open_settings(&mut s, &f, Category::Apps);
     let rows = s.settings_rows(&f.ctx());
     assert_eq!(rows[0].id, crate::settings::RowId::AppSearch);
-    // (The fixture has no Flatpak, so no "Update store apps" row.)
-    assert_eq!(rows.len(), 2 + f.apps.len());
+    // (The fixture has no Flatpak, so no "Update store apps" row.) Below the
+    // apps: what runs, and the hidden ones.
+    assert_eq!(rows.len(), 1 + f.apps.len() + 2);
     press(&mut s, &f, &[Ok]);
     assert!(matches!(s.overlay(), Some(Overlay::AppsSearch { .. })));
     press(&mut s, &f, &[Char('z'), Char('e')]);
@@ -1990,15 +1992,18 @@ fn store_downloads_log_and_installed_override() {
 }
 
 #[test]
-fn empty_recents_keeps_focus_in_the_top_bar() {
-    // Down on an empty Recents page used to leave focus on nothing.
+fn on_an_empty_recents_page_the_focus_is_to_be_seen() {
     let f = Fixture::new();
     let mut s = Shell::new();
     press(&mut s, &f, &[Up, Right, Ok]);
     assert_eq!(s.page, Page::Recents);
-    press(&mut s, &f, &[Down]);
+    s.clamp(&f.ctx());
+    assert_eq!((s.top_focus, s.recents.on), (false, InRecents::Programs));
+    press(&mut s, &f, &[Down, Left, Right]);
+    assert_eq!(s.recents.on, InRecents::Programs);
+    // The tabs are one step away.
+    press(&mut s, &f, &[Up]);
     assert!(s.top_focus);
-    // The tabs still work at once.
     press(&mut s, &f, &[Right]);
     assert_eq!(s.top_index, top_index_of(Page::Recents) + 1);
 }

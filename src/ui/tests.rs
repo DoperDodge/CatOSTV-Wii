@@ -4,6 +4,7 @@ use super::preview::{Stage, view};
 use super::shell::{self as screen, hit_test};
 use crate::scroll::By;
 use catostv_core::apps::{AppEntry, AppSource};
+use catostv_core::desk;
 use catostv_core::display::DisplayPrefs;
 use catostv_core::files::{self, Files};
 use catostv_core::fin::{Fin, HomeData, Media, Row, Screen};
@@ -11,6 +12,7 @@ use catostv_core::input::Action::{self, Down, Left, OkLong, Right};
 use catostv_core::installer::Scan;
 use catostv_core::jellyfin::{Account, Item};
 use catostv_core::prefs::UiPrefs;
+use catostv_core::running::Running;
 use catostv_core::settings::{AppView, Category, ShellContext, SystemSnapshot};
 use catostv_core::shell::{Effect, Page, STORE_CATS, Shell, StoreCat, Target};
 use eframe::egui::{Rect, pos2};
@@ -22,6 +24,7 @@ struct World {
     prefs: UiPrefs,
     display: DisplayPrefs,
     media: Media,
+    running: Running,
     stage: Stage,
     hits: Vec<(Rect, Target)>,
 }
@@ -44,9 +47,14 @@ impl World {
             installed: true,
             running: i.is_multiple_of(5),
         };
+        let apps: Vec<AppView> = (0..30).map(app).collect();
         Self {
             shell: Shell::new(),
-            apps: (0..30).map(app).collect(),
+            running: Running {
+                cards: desk::cards(&[], &[], &[], &apps),
+                ..Running::default()
+            },
+            apps,
             sys: SystemSnapshot {
                 appliance: true,
                 flatpak_available: true,
@@ -69,7 +77,7 @@ impl World {
             prefs: &self.prefs,
             display: &self.display,
             media: &self.media,
-            running: &catostv_core::running::NOTHING,
+            running: &self.running,
         };
         let r = f(&mut shell, &ctx);
         shell.clamp(&ctx);
@@ -89,7 +97,7 @@ impl World {
             prefs: &self.prefs,
             display: &self.display,
             media: &self.media,
-            running: &catostv_core::running::NOTHING,
+            running: &self.running,
         };
         self.hits = self.stage.play(secs, |c, now| {
             let mut c = c.clone();

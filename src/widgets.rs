@@ -792,6 +792,21 @@ pub fn row_spinner<H: Copy>(c: &Canvas<H>, rect: Rect, row: &ListRow, now: f64) 
     spinner(c, x, y + h / 2.0, 9.0, now);
 }
 
+/// The circle with a row's icon: how far its middle is from the row's left
+/// end, and its radius.
+pub fn row_circle(row_h: f32) -> (f32, f32) {
+    let r = (row_h * 0.32).min(20.0);
+    (20.0 + r, r)
+}
+
+/// An app's own icon on that circle.
+pub fn row_app_icon<H: Copy>(c: &Canvas<H>, images: &Images, app: &AppView, row: Rect) {
+    let (x, y) = c.to_design(row.min);
+    let (_, h) = c.dsize(row);
+    let (middle, r) = row_circle(h);
+    app_icon(c, images, app, x + middle, y + h / 2.0, r * 1.31, 255);
+}
+
 pub fn list_row<H: Copy>(c: &Canvas<H>, rect: Rect, row: &ListRow, t: f32) {
     list_row_focus(c, rect, row, t, true);
 }
@@ -839,10 +854,10 @@ fn list_row_focus<H: Copy>(c: &Canvas<H>, rect: Rect, row: &ListRow, t: f32, own
     };
     let mut tx = x + 22.0;
     if let Some(icon) = row.icon {
-        let r = (h * 0.32).min(20.0);
+        let (middle, r) = row_circle(h);
         icon_badge(
             c,
-            x + 20.0 + r,
+            x + middle,
             y + h / 2.0,
             r,
             icon,

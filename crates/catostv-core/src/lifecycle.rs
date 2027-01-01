@@ -284,6 +284,17 @@ impl AppManager {
         true
     }
 
+    /// End an app at once. Returns false if it was not running.
+    pub fn stop(&mut self, id: &str) -> bool {
+        let Some(t) = self.tracked.get_mut(id) else {
+            return false;
+        };
+        t.closing_since.get_or_insert_with(Instant::now);
+        t.killed = true;
+        let _ = signal_group(t.pgid, SIGKILL);
+        true
+    }
+
     /// Reap children, detect exits, escalate slow closes. Returns what
     /// changed since the last call.
     pub fn poll(&mut self) -> Vec<LifecycleEvent> {
@@ -566,6 +577,23 @@ mod tests {
                 id: "stubborn".into()
             }]
         );
+    }
+
+    #[test]
+    fn a_stubborn_app_can_be_ended_at_once() {
+        let mut m = AppManager::new(None);
+        let script = "trap \"\" TERM; while :; do sleep 0.1; done";
+        m.launch(&app("stubborn", &format!("sh -c '{script}'")))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(m.stop("stubborn"));
+        assert!(!m.is_running("stubborn"));
+        let id = "stubborn".into();
+        assert_eq!(
+            poll_until(&mut m, CLOSE_GRACE.as_secs() - 2),
+            [LifecycleEvent::Closed { id }]
+        );
+        assert!(!m.stop("stubborn"));
     }
 
     #[test]

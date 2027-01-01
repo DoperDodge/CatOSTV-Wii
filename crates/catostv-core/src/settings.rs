@@ -292,6 +292,7 @@ pub enum RowId {
     App(usize),
     /// Settings → Apps: filter the list.
     AppSearch,
+    RunningPrograms,
     HiddenApps,
     AndroidState,
     AndroidSettings,
@@ -805,6 +806,13 @@ pub fn rows_for(cat: Category, ctx: &ShellContext, apps_filter: &str) -> Vec<Row
                     }),
             );
             if needle.is_empty() {
+                v.push(row(
+                    RowId::RunningPrograms,
+                    "Running programs",
+                    "",
+                    "",
+                    RowKind::Action,
+                ));
                 v.push(row(
                     RowId::HiddenApps,
                     "Hidden apps",

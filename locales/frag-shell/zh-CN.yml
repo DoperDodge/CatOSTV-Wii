@@ -35,11 +35,26 @@
 # ------- 最近任务
 "CPU %1%   ·   Memory %2 of %3": "CPU %1%   ·   内存 %2 / %3"
 "CPU %1%   ·   %2": "CPU %1%   ·   %2"
-"No background apps": "没有后台应用"
+"Nothing is open": "没有打开的应用"
 "Close all": "全部关闭"
 "Close %1?": "关闭 %1？"
 "%1 was opened from it and closes too.": "%1 由它打开，也会一起关闭。"
 "These were opened from it and close too: %1": "以下程序由它打开，也会一起关闭：%1"
+
+# ------- 正在运行的程序
+"All programs": "所有程序"
+"Running programs": "正在运行的程序"
+"CatosTV and the system": "CatosTV 和系统"
+"In the background": "后台运行"
+"With the apps it keeps ready": "包括它保持就绪的应用"
+"Their names are behind the PIN": "输入 PIN 码后才显示名称"
+"Opened from %1": "由 %1 打开"
+"Runs without a window": "正在运行，没有窗口"
+"Switch to it": "切换到它"
+"Stop at once": "立即停止"
+"Stop it and %1": "停止它和 %1"
+"It is still open. It may be asking something first.": "它还没有关闭，可能正在询问什么。"
+"Stopped at once, it can't save anything.": "立即停止时，它无法保存任何内容。"
 
 # ------- 应用商店
 "Installing %1%": "正在安装 %1%"

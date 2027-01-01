@@ -35,6 +35,7 @@ use catostv_core::net::{self, WifiNetwork};
 use catostv_core::playback::Source;
 use catostv_core::prefs::{self, UiPrefs};
 use catostv_core::process::{Cmd, Runner, SystemRunner, find_executable};
+use catostv_core::programs::{self, Part};
 use catostv_core::providers::website;
 use catostv_core::running::{self, Running};
 use catostv_core::settings::{AppView, RemoteInfo, ShellContext, SystemSnapshot};
@@ -339,6 +340,10 @@ const REOPENS: Duration = Duration::from_secs(1);
 /// With nothing else to be seen, a window may take this long to make room for
 /// the next one (a game that changes its resolution).
 const GONE: Duration = Duration::from_millis(200);
+
+/// A window that is still there this long after it was asked to close may be
+/// asking something itself, or hang.
+const STILL_THERE: Duration = Duration::from_secs(5);
 
 /// How long an Android app may take to come to the front after CatosTV
 /// opened it before Android's launcher or an older app showing instead
@@ -1052,10 +1057,12 @@ struct ShellApp {
     update_notice: String,
     /// Recents previews: (capture, blurred copy).
     thumbs: HashMap<Place, (String, String)>,
-    /// What is open. What it uses is measured while Recents is shown.
+    /// What is open. What it uses is measured while it is to be seen.
     running: Running,
     sampler: Arc<Mutex<Sampler>>,
     usage_at: Option<Instant>,
+    /// Windows that were asked to close.
+    asked: Vec<(u64, Instant)>,
     shell: Shell,
     mapper: InputMapper,
     pointer: Pointer,
@@ -1444,6 +1451,7 @@ impl ShellApp {
             running: Running::default(),
             sampler: Default::default(),
             usage_at: None,
+            asked: Vec::new(),
             mapper: InputMapper::new(),
             pointer: Pointer::new(),
             hits: Vec::new(),
@@ -1786,7 +1794,7 @@ impl ShellApp {
             .map(|entry| AppView {
                 entry: entry.clone(),
                 installed: entry.is_installed(),
-                running: self.mgr().is_running(&entry.id),
+                running: self.is_running(entry),
             })
             .collect();
         self.tell_apps();
@@ -1969,6 +1977,14 @@ impl ShellApp {
         }
         media
     }
+    fn is_running(&self, app: &AppEntry) -> bool {
+        self.mgr().is_running(&app.id)
+            || (app.command == catostv_core::apps::FIN_COMMAND
+                && self.mgr().is_running(catfyn::PLAYER_ID))
+            || matches!(&app.source, AppSource::Android { package }
+                if self.android_running.contains(package))
+    }
+
     fn views(&self) -> Vec<AppView> {
         self.apps
             .iter()
@@ -1976,11 +1992,7 @@ impl ShellApp {
             .map(|(entry, &installed)| AppView {
                 entry: entry.clone(),
                 installed,
-                running: self.mgr().is_running(&entry.id)
-                    || (entry.command == catostv_core::apps::FIN_COMMAND
-                        && self.mgr().is_running(catfyn::PLAYER_ID))
-                    || matches!(&entry.source, AppSource::Android { package }
-                        if self.android_running.contains(package)),
+                running: self.is_running(entry),
             })
             .collect()
     }
@@ -1988,6 +2000,11 @@ impl ShellApp {
     /// The apps as they are now, and with them what is open.
     fn look_around(&mut self) -> Vec<AppView> {
         let views = self.views();
+        let hidden = self.hidden_apps.iter().map(|app| self.is_running(app));
+        let hidden: Vec<bool> = hidden.collect();
+        for (app, running) in self.sys.hidden_apps.iter_mut().zip(hidden) {
+            app.running = running;
+        }
         self.running.cards = {
             let w = lock(&self.watch);
             desk::cards(&w.open, &w.used, &w.apps, &views)
@@ -2940,6 +2957,37 @@ impl ShellApp {
         });
     }
 
+    fn close_app(&mut self, app: &AppEntry) {
+        if app.is_builtin() {
+            self.mgr().close(catfyn::PLAYER_ID);
+        } else if let AppSource::Android { package } = &app.source {
+            self.android_running.retain(|p| p != package);
+            let package = package.clone();
+            self.job(move |r| android::stop_cmd(&package).and_then(|c| r.run_ok(&c).map(|_| ())));
+        } else {
+            self.mgr().close(&app.id);
+        }
+    }
+
+    /// End these at once.
+    fn stop_all(&self, parts: Vec<Part>) {
+        for part in &parts {
+            if let Part::App(id) = part {
+                self.mgr().stop(id);
+            }
+        }
+        let known = running::known(&self.running.cards, &self.views());
+        let sampler = self.sampler.clone();
+        self.jobs.spawn(move || {
+            for part in &parts {
+                if !programs::stop(part, &known) {
+                    eprintln!("catostv-shell: {part:?} does not stop");
+                }
+            }
+            Msg::Usage(lock(&sampler).sample(&known))
+        });
+    }
+
     fn apply(&mut self, ctx: &egui::Context, effect: Effect) {
         if catostv_core::hidden_apps::blocks_shortcut(&self.hidden_apps, &effect) {
             self.show_toast(ctx, "Open this app from Hidden apps in Settings");
@@ -3054,6 +3102,7 @@ impl ShellApp {
                 self.show_window(id, app);
             }
             Effect::CloseWindow(id) => {
+                self.asked.push((id, Instant::now()));
                 let screen = self.screen.clone();
                 self.jobs.spawn(move || {
                     lock(&screen).act(id, Act::Close);
@@ -3061,23 +3110,36 @@ impl ShellApp {
                 });
             }
             Effect::Close(i) => {
-                let Some(app) = self.apps.get(i).cloned() else {
-                    return;
-                };
-                if app.is_builtin() {
-                    self.mgr().close(catfyn::PLAYER_ID);
-                    return;
+                if let Some(app) = self.apps.get(i).cloned() {
+                    self.close_app(&app);
                 }
-                if let AppSource::Android { package } = &app.source {
-                    self.android_running.retain(|p| p != package);
-                    let package = package.clone();
-                    self.job(move |r| {
-                        android::stop_cmd(&package).and_then(|c| r.run_ok(&c).map(|_| ()))
-                    });
-                    return;
-                }
-                self.mgr().close(&app.id);
             }
+            Effect::CloseHiddenApp(id) => {
+                let app = self.hidden_apps.iter().find(|a| a.id == id);
+                if let Some(app) = app.cloned() {
+                    self.close_app(&app);
+                }
+            }
+            Effect::StopApp(i) => {
+                let id = match self.apps.get(i) {
+                    Some(app) if app.is_builtin() => catfyn::PLAYER_ID.into(),
+                    Some(app) => app.id.clone(),
+                    None => return,
+                };
+                self.stop_all(vec![Part::App(id)]);
+            }
+            Effect::CloseProgram(mut parts) => {
+                // (Some of it may have been started here.)
+                parts.retain(|p| !matches!(p, Part::App(id) if self.mgr().close(id)));
+                let known = running::known(&self.running.cards, &self.views());
+                self.jobs.spawn(move || {
+                    for part in &parts {
+                        programs::close(part, &known);
+                    }
+                    Msg::Nothing
+                });
+            }
+            Effect::StopProgram(parts) => self.stop_all(parts),
             Effect::Restart(i) => {
                 let Some(app) = self.apps.get(i).cloned() else {
                     return;
@@ -6161,6 +6223,10 @@ impl eframe::App for ShellApp {
             media: &media,
         };
         self.shell.clamp(&sctx);
+        let due = |(_, at): &mut (u64, Instant)| at.elapsed() >= STILL_THERE;
+        for (window, _) in self.asked.extract_if(.., due) {
+            self.shell.still_open(window, &sctx);
+        }
         let mut c = Canvas::new(ui, self.display.safe_area_pct);
         c.by = self.by;
         let now = Instant::now();
@@ -6195,8 +6261,8 @@ impl eframe::App for ShellApp {
         let confirm_left = self
             .confirm_deadline
             .map(|d| d.saturating_duration_since(now).as_secs() + 1);
-        // CPU and memory for Recents: every 2 s while it is shown.
-        if self.shell.page == Page::Recents
+        // CPU and memory: every 2 s while they are to be seen.
+        if self.shell.shows_usage()
             && self
                 .usage_at
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))

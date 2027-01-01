@@ -29,6 +29,7 @@ use catostv_core::usage::{AppUsage, bytes_short};
 use eframe::egui::{Align2, Color32, Rect};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Range;
 
 pub(super) type C = Canvas<Target>;
 
@@ -1304,21 +1305,28 @@ fn move_hint(c: &C, right: f32, cy: f32) {
 
 // ------------------------------------------------------------------ recents
 
+/// How wide the two buttons under the cards are.
+const RECENT_BUTTON: f32 = 250.0;
+
 /// What a card shows of its app. A window that belongs to none has the colour
 /// of the one it was opened from.
-fn face<'a>(card: &Card, apps: &'a [AppView]) -> Cow<'a, AppView> {
+pub(super) fn face<'a>(card: &Card, apps: &'a [AppView]) -> Cow<'a, AppView> {
     if let Some(app) = card.entry.and_then(|i| apps.get(i)) {
         return Cow::Borrowed(app);
     }
     let from = card.from.and_then(|i| apps.get(i));
-    Cow::Owned(AppView {
+    let icon = Source::from_window(&card.class).map_or("window", Source::icon);
+    Cow::Owned(stranger(&card.name, icon, from))
+}
+
+/// Something that is not on Home, in the colour of the app it was opened from.
+pub(super) fn stranger(name: &str, icon: &str, from: Option<&AppView>) -> AppView {
+    AppView {
         entry: AppEntry {
-            id: card.app.clone(),
-            name: card.name.clone(),
+            id: name.into(),
+            name: name.into(),
             subtitle: String::new(),
-            icon: Source::from_window(&card.class)
-                .map_or("window", Source::icon)
-                .into(),
+            icon: icon.into(),
             accent: from.map_or_else(|| "sky".into(), |a| a.entry.accent.clone()),
             command: String::new(),
             singleton: true,
@@ -1327,11 +1335,11 @@ fn face<'a>(card: &Card, apps: &'a [AppView]) -> Cow<'a, AppView> {
         },
         installed: true,
         running: true,
-    })
+    }
 }
 
 /// "CPU 3%   ·   840 MB"
-fn uses(u: AppUsage) -> String {
+pub(super) fn uses(u: AppUsage) -> String {
     tr("CPU %1%   ·   %2")
         .replace("%1", &format!("{:.0}", u.cpu.max(0.0)))
         .replace("%2", &bytes_short(u.rss))
@@ -1344,7 +1352,7 @@ fn uses(u: AppUsage) -> String {
 /// the page behind. One not seen yet shows its icon on a glow of its own
 /// colour instead. Under each card: name, CPU and memory; the
 /// whole system's use sits by the title. An X above each card, "Close all"
-/// under the row.
+/// and "All programs" under the row.
 fn draw_recents(c: &C, v: &ShellView) {
     let s = v.shell;
     let ctx = v.ctx;
@@ -1352,6 +1360,36 @@ fn draw_recents(c: &C, v: &ShellView) {
     let n = cards.len();
     let active = s.overlay().is_none() && !s.top_focus;
     let card_i = s.recents.card.min(n.saturating_sub(1));
+    let pill = |x: f32, icon: &str, label: &str, on: InRecents, target: Target| {
+        let t = focus_t(c, ("recent-button", on), active && s.recents.on == on);
+        let (w, h) = (RECENT_BUTTON, 64.0);
+        let rect = c.r(x, 604.0, w, h);
+        c.fill(rect, h / 2.0, theme::rgba(theme::BG_TOP, 160));
+        let tint = match on {
+            InRecents::CloseAll => theme::DANGER,
+            _ => theme::accent_rgb(),
+        };
+        c.fill(rect, h / 2.0, theme::rgba(tint, (40.0 + 150.0 * t) as u8));
+        c.frost_edge(rect, h / 2.0, 1.0);
+        c.top_highlight(rect, h / 2.0, theme::rgba(theme::WHITE, (130.0 * t) as u8));
+        let label = c.fit(&tr(label), w - 70.0, 19.0, Weight::Semibold);
+        let x = x + (w - c.text_width(&label, 19.0, Weight::Semibold) - 30.0) / 2.0;
+        icons::draw(c, icon, x + 9.0, 636.0, 15.0, theme::text());
+        c.text(
+            x + 30.0,
+            636.0,
+            Align2::LEFT_CENTER,
+            &label,
+            19.0,
+            theme::text(),
+            Weight::Semibold,
+        );
+        c.hit(rect, target);
+    };
+    let programs = |x: f32| {
+        let on = InRecents::Programs;
+        pill(x, "chip", "All programs", on, Target::RecentPrograms);
+    };
     let thumb = |card: &Card| {
         v.thumbs
             .get(&card.place)
@@ -1418,11 +1456,12 @@ fn draw_recents(c: &C, v: &ShellView) {
             640.0,
             cy + 98.0,
             Align2::CENTER_CENTER,
-            &tr("No background apps"),
+            &tr("Nothing is open"),
             22.0,
             theme::text2(),
             Weight::Medium,
         );
+        programs(640.0 - RECENT_BUTTON / 2.0);
         return;
     }
 
@@ -1553,38 +1592,10 @@ fn draw_recents(c: &C, v: &ShellView) {
         );
     }
 
-    // "Close all": a big frosted pill centred under the row.
-    {
-        let t = focus_t(
-            c,
-            "recent-all",
-            active && s.recents.on == InRecents::CloseAll,
-        );
-        let (bw, bh) = (260.0, 64.0);
-        let rect = c.r(640.0 - bw / 2.0, 604.0, bw, bh);
-        c.fill(rect, bh / 2.0, theme::rgba(theme::BG_TOP, 160));
-        c.fill(
-            rect,
-            bh / 2.0,
-            theme::rgba(theme::DANGER, (40.0 + 150.0 * t) as u8),
-        );
-        c.frost_edge(rect, bh / 2.0, 1.0);
-        c.top_highlight(rect, bh / 2.0, theme::rgba(theme::WHITE, (130.0 * t) as u8));
-        let label = tr("Close all");
-        let lw = c.text_width(&label, 19.0, Weight::Semibold);
-        let x = 640.0 - (lw + 30.0) / 2.0;
-        icons::draw(c, "close", x + 9.0, 636.0, 15.0, theme::text());
-        c.text(
-            x + 30.0,
-            636.0,
-            Align2::LEFT_CENTER,
-            &label,
-            19.0,
-            theme::text(),
-            Weight::Semibold,
-        );
-        c.hit(rect, Target::RecentCloseAll);
-    }
+    // Under the row, centred together.
+    let (on, x) = (InRecents::CloseAll, 640.0 - RECENT_BUTTON - 12.0);
+    pill(x, "close", "Close all", on, Target::RecentCloseAll);
+    programs(640.0 + 12.0);
 
     // Where you are in the row: small dots under it.
     if n > 1 {
@@ -2373,6 +2384,7 @@ fn row_icon(id: settings::RowId) -> Option<&'static str> {
         R::Language => "globe",
         R::App(_) => return None,
         R::AppSearch => "search",
+        R::RunningPrograms => "chip",
         R::HiddenApps => "lock",
         R::AndroidState | R::AndroidSetup | R::AndroidVariant | R::AndroidCertify => "android",
         R::AndroidRetry => "refresh",
@@ -2675,18 +2687,11 @@ fn draw_settings(c: &C, v: &ShellView) {
         };
         widgets::list_row_under_highlight(&list, rect, &look, t);
         if row.id == RowId::Wii(WiiRow::Look) {
-            super::wii::hand_badge(&list, 368.0 + 20.0 + 19.84, y + row_h / 2.0, t);
+            let (middle, _) = widgets::row_circle(row_h);
+            super::wii::hand_badge(&list, 368.0 + middle, y + row_h / 2.0, t);
         }
         if let Some(a) = app {
-            widgets::app_icon(
-                &list,
-                v.images,
-                a,
-                368.0 + 20.0 + 19.84,
-                y + row_h / 2.0,
-                26.0,
-                255,
-            );
+            widgets::row_app_icon(&list, v.images, a, rect);
         }
         if row.busy {
             widgets::row_spinner(&list, rect, &look, v.now);
@@ -3054,6 +3059,8 @@ fn qs_panel(c: &C, icon: &str, title: &str) -> f32 {
     112.0
 }
 
+/// The rows of a dialog. Says which of them are to be seen: the first one of
+/// these is at `y`, and each is 60 further down.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn modal_list(
     c: &C,
@@ -3064,7 +3071,7 @@ pub(super) fn modal_list(
     rows: &[ListRow],
     index: usize,
     visible: usize,
-) {
+) -> Range<usize> {
     let to = c.scroll_even((id, "rows"), index, rows.len(), 60.0, visible);
     let first = (to / 60.0).round() as usize;
     // One highlight gliding between rows, like Settings.
@@ -3072,12 +3079,14 @@ pub(super) fn modal_list(
         let at = c.anim((id, "highlight"), (index - first) as f32 * 60.0);
         widgets::focus_pill(c, c.r(x, y + at, w, 52.0), widgets::ROW_RADIUS, 1.0);
     }
-    for (k, row) in rows.iter().enumerate().skip(first).take(visible) {
+    let seen = first..rows.len().min(first + visible);
+    for k in seen.clone() {
         let t = focus_t(c, (id, k), index == k);
         let rect = c.r(x, y + (k - first) as f32 * 60.0, w, 52.0);
-        widgets::list_row_under_highlight(c, rect, row, t);
+        widgets::list_row_under_highlight(c, rect, &rows[k], t);
         c.hit(rect, Target::Item(k));
     }
+    seen
 }
 
 pub(super) fn status_line(c: &C, x: f32, y: f32, text: &str) {
@@ -3991,7 +4000,7 @@ pub(super) fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
                 c.hit(rect, Target::Item(k));
             }
         }
-        Overlay::CloseWith { card, index } => super::running::close_with(c, card, *index),
+        Overlay::Running(dialog) => super::running::draw(c, v, dialog),
         Overlay::PadCapture { action } => {
             let m = widgets::modal(c, 560.0, 240.0);
             c.hit(m, Target::Item(usize::MAX));
@@ -4922,6 +4931,7 @@ fn draw_hidden(c: &C, v: &ShellView, overlay: &Overlay) {
                 theme::text2(),
                 Weight::Regular,
             );
+            let l_running = tr("Running");
             let mut rows: Vec<ListRow> = v
                 .ctx
                 .sys
@@ -4929,6 +4939,7 @@ fn draw_hidden(c: &C, v: &ShellView, overlay: &Overlay) {
                 .iter()
                 .map(|app| ListRow {
                     icon: Some(&app.entry.icon),
+                    value: if app.running { &l_running } else { "" },
                     ..ListRow::simple(&app.entry.name)
                 })
                 .collect();
@@ -4954,6 +4965,7 @@ fn draw_hidden(c: &C, v: &ShellView, overlay: &Overlay) {
             );
         }
         Overlay::HiddenAppOptions { id, index } => {
+            let options = shell::hidden::hidden_options(id, v.ctx);
             let l_hidden = tr("Hidden app");
             let name = v
                 .ctx
@@ -4962,18 +4974,13 @@ fn draw_hidden(c: &C, v: &ShellView, overlay: &Overlay) {
                 .iter()
                 .find(|app| app.entry.id == *id)
                 .map_or(l_hidden.as_str(), |app| app.entry.name.as_str());
-            let panel = widgets::modal(c, 480.0, 330.0);
+            let h = 150.0 + options.len() as f32 * 60.0;
+            let panel = widgets::modal(c, 480.0, h);
             let (x, y) = c.to_design(panel.min);
             c.hit(panel, Target::Item(usize::MAX));
             let top = modal_header(c, x, y, Some("lock"), name, 480.0);
-            let l_open = tr("Open");
-            let l_unhide = tr("Unhide");
-            let l_back = tr("Back");
-            let rows = [
-                ListRow::simple(&l_open),
-                ListRow::simple(&l_unhide),
-                ListRow::simple(&l_back),
-            ];
+            let labels: Vec<String> = options.iter().map(|o| tr(o.label())).collect();
+            let rows: Vec<ListRow> = labels.iter().map(|l| ListRow::simple(l)).collect();
             modal_list(
                 c,
                 "hidden-app-options",
@@ -4982,7 +4989,7 @@ fn draw_hidden(c: &C, v: &ShellView, overlay: &Overlay) {
                 400.0,
                 &rows,
                 *index,
-                3,
+                rows.len(),
             );
         }
         _ => {}

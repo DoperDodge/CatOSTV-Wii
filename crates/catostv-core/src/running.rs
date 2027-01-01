@@ -1,9 +1,12 @@
-//! What is open and what it uses, for Recents.
+//! What is open, what runs besides, and what it uses, for Recents and the page
+//! "Running programs".
 
+use crate::android;
 use crate::apps::AppSource;
-use crate::desk::Card;
+use crate::desk::{Card, Place};
+use crate::playback::Source;
 use crate::programs::{Known, Part, app_in_unit};
-use crate::settings::AppView;
+use crate::settings::{AppView, ShellContext};
 use crate::usage::{AppUsage, Usage};
 
 #[derive(Debug, Clone, Default)]
@@ -32,16 +35,12 @@ impl Running {
         if let Some(own) = card.pid.and_then(|pid| part(Part::Own(pid))) {
             return Some(own);
         }
-        let entry = card.entry.map(|i| &home[i].entry);
-        let flatpak = match entry.map(|e| &e.source) {
-            Some(AppSource::Flatpak { app_id }) => Some(app_id),
-            _ => None,
-        };
+        let app = card.entry.map(|i| &home[i]);
         let names = [
             Some(&card.app),
-            entry.map(|e| &e.id),
+            app.map(|a| &a.entry.id),
             Some(&card.class),
-            flatpak,
+            app.and_then(flatpak),
         ];
         let names = || names.into_iter().flatten().filter(|n| !n.is_empty());
         names()
@@ -59,6 +58,134 @@ impl Running {
     pub fn uses(&self, card: &Card, home: &[AppView]) -> Option<AppUsage> {
         self.usage.parts.get(self.part_of(card, home)?).copied()
     }
+}
+
+fn flatpak(app: &AppView) -> Option<&String> {
+    match &app.entry.source {
+        AppSource::Flatpak { app_id } => Some(app_id),
+        _ => None,
+    }
+}
+
+/// Something that runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program {
+    /// Stays the same as long as it runs.
+    pub key: String,
+    pub kind: Kind,
+    /// Its place on Home.
+    pub entry: Option<usize>,
+    pub name: String,
+    /// What it is ended by. Empty: nobody knows its processes.
+    pub parts: Vec<Part>,
+    /// `None` as well where an earlier window of it says it already.
+    pub uses: Option<AppUsage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    /// It has a card in Recents.
+    Open(Card),
+    /// It has no window, and is not on Home or has lost its window.
+    Background,
+    /// Android, with its apps that are not open.
+    Android,
+    /// The hidden apps that run. Which ones, nobody says.
+    Hidden,
+    /// CatosTV and the system.
+    System,
+}
+
+/// Everything that runs: what Recents shows, and then the rest.
+pub fn programs(ctx: &ShellContext) -> Vec<Program> {
+    let running = ctx.running;
+    let usage = &running.usage;
+    let mut all: Vec<Program> = Vec::new();
+    for card in &running.cards {
+        let part = running.part_of(card, ctx.apps);
+        let said = part.is_some_and(|p| all.iter().any(|o| o.parts.contains(p)));
+        all.push(Program {
+            key: match &card.place {
+                Place::Window(id) => format!("window {id}"),
+                Place::App(app) => format!("app {app}"),
+            },
+            kind: Kind::Open(card.clone()),
+            entry: card.entry,
+            name: card.name.clone(),
+            parts: part.cloned().into_iter().collect(),
+            uses: part.filter(|_| !said).map(|p| usage.parts[p]),
+        });
+    }
+    let mut rest: Vec<Program> = Vec::new();
+    for (part, uses) in &usage.parts {
+        if all.iter().any(|p| p.parts.contains(part)) {
+            continue;
+        }
+        let Some((kind, entry, name)) = without_card(part, ctx) else {
+            continue;
+        };
+        if let Some(same) = rest.iter_mut().find(|p| p.kind == kind && p.name == name) {
+            same.parts.push(part.clone());
+            let sum = same.uses.get_or_insert_default();
+            sum.cpu += uses.cpu;
+            sum.rss += uses.rss;
+            continue;
+        }
+        rest.push(Program {
+            key: format!("{kind:?} {name}"),
+            kind,
+            entry,
+            name,
+            parts: vec![part.clone()],
+            uses: Some(*uses),
+        });
+    }
+    rest.sort_by_key(|p| (p.kind != Kind::Background, p.name.to_lowercase()));
+    all.extend(rest);
+    if usage.mem_total > 0 {
+        all.push(Program {
+            key: "system".into(),
+            kind: Kind::System,
+            entry: None,
+            name: "CatosTV and the system".into(),
+            parts: vec![],
+            uses: Some(usage.system()),
+        });
+    }
+    all
+}
+
+/// What this is that Recents doesn't show, its place on Home, and its name.
+fn without_card(part: &Part, ctx: &ShellContext) -> Option<(Kind, Option<usize>, String)> {
+    let is_android = (Kind::Android, None, "Android".to_string());
+    let id = match part {
+        Part::Android => return Some(is_android),
+        Part::App(id) if id == android::SESSION_APP_ID => return Some(is_android),
+        // Its window has just gone. The next time it is its launcher's.
+        Part::Own(_) => return None,
+        Part::App(id) => id.clone(),
+        Part::Unit(unit) => app_in_unit(unit),
+    };
+    let is = |v: &&AppView| v.entry.id == id || flatpak(v) == Some(&id);
+    if ctx.sys.hidden_apps.iter().any(|v| is(&v)) {
+        return Some((Kind::Hidden, None, "Hidden apps".into()));
+    }
+    let entry = ctx.apps.iter().position(|app| is(&app));
+    let name = match entry.map(|i| &ctx.apps[i]) {
+        // Android keeps some ready that are not open.
+        Some(app) if matches!(app.entry.source, AppSource::Android { .. }) => {
+            return Some(is_android);
+        }
+        Some(app) => Some(app.entry.name.clone()),
+        None => {
+            let store = ctx.sys.flatpaks.iter().find(|a| a.id == id);
+            store.map(|a| a.name.clone())
+        }
+    };
+    let name = name
+        .or_else(|| Some(Source::from_window(&id)?.label().to_string()))
+        .unwrap_or(id);
+    Some((Kind::Background, entry, name))
 }
 
 /// What the processes are told apart by. (A window of its own doesn't make a

@@ -42,10 +42,12 @@ use crate::net::WifiNetwork;
 use crate::osk::{Edge, Osk, OskEvent};
 use crate::power::PowerAction;
 use crate::prefs;
+use crate::programs::Part;
 use crate::settings::{self, Category, RowId, RowKind, ShellContext};
 use recents::InRecents;
 
-mod hidden;
+pub mod hidden;
+pub mod programs;
 pub mod recents;
 pub mod services;
 pub mod wii;
@@ -1062,12 +1064,8 @@ pub enum Overlay {
         id: String,
         index: usize,
     },
-    /// "Close Modrinth App?": what was opened from it ends with it. Cancel
-    /// (0) / Close (1).
-    CloseWith {
-        card: crate::desk::Card,
-        index: usize,
-    },
+    /// What runs, and closing it.
+    Running(programs::Dialog),
     KeyGuide,
     /// APKs found on USB drives; `len` is "Search again".
     ApkList {
@@ -1081,6 +1079,7 @@ impl Overlay {
         match self {
             Overlay::HiddenPin(entry) => Some(&mut entry.index),
             Overlay::HiddenApps { index } | Overlay::HiddenAppOptions { index, .. } => Some(index),
+            Overlay::Running(dialog) => Some(dialog.index_mut()),
             Overlay::KeyMapper(
                 KeyStep::Actions { index, .. }
                 | KeyStep::System { index, .. }
@@ -1109,7 +1108,6 @@ impl Overlay {
             | Overlay::Service { index, .. }
             | Overlay::StoreChoice { index }
             | Overlay::RepairConfirm { index }
-            | Overlay::CloseWith { index, .. }
             | Overlay::ApkList { index }
             | Overlay::KdeDevice { index, .. }
             | Overlay::QuickNetwork { index }
@@ -1170,6 +1168,7 @@ pub enum Target {
     RecentClose(usize),
     /// … and "Close all".
     RecentCloseAll,
+    RecentPrograms,
     /// Item `i` of the top overlay's list or button row.
     Item(usize),
     /// A place on the bar of the volume in Quick settings, 0 to 100. The
@@ -1238,12 +1237,18 @@ pub enum Effect {
     ShowWindow(u64),
     /// Its program may ask something first, and stay.
     CloseWindow(u64),
+    /// End an app at once, with all that it has started.
+    StopApp(usize),
+    /// Ask something that CatosTV has not started to end, or end it at once.
+    CloseProgram(Vec<Part>),
+    StopProgram(Vec<Part>),
     /// Close, then launch again once it has exited.
     Restart(usize),
     /// Remove a Flatpak / Android app (index into `ctx.apps`).
     Uninstall(usize),
     HideApp(String),
     UnhideApp(String),
+    CloseHiddenApp(String),
     LaunchHiddenApp(String),
     CheckHiddenPin {
         ticket: u64,
@@ -1814,7 +1819,7 @@ impl Shell {
         match o {
             Overlay::HiddenPin(_) => crate::hidden_apps::Entry::KEYS.len(),
             Overlay::HiddenApps { .. } => ctx.sys.hidden_apps.len() + 2,
-            Overlay::HiddenAppOptions { .. } => 3,
+            Overlay::HiddenAppOptions { id, .. } => hidden::hidden_options(id, ctx).len(),
             // Capture steps: one Cancel button.
             Overlay::KeyMapper(KeyStep::Capture { .. } | KeyStep::Confirm { .. }) => 1,
             Overlay::KeyMapper(KeyStep::Actions { code, .. }) => {
@@ -1856,9 +1861,8 @@ impl Shell {
             // While a folder loads, keep the row index (Back restores it).
             Overlay::ApkList { .. } if matches!(self.apks, Scan::Busy) => usize::MAX,
             Overlay::ApkList { .. } => self.apks.items().len().max(1),
-            Overlay::StoreChoice { .. }
-            | Overlay::RepairConfirm { .. }
-            | Overlay::CloseWith { .. } => 2,
+            Overlay::StoreChoice { .. } | Overlay::RepairConfirm { .. } => 2,
+            Overlay::Running(dialog) => self.running_len(dialog, ctx),
             Overlay::WifiPassword { .. }
             | Overlay::DebugPassword { .. }
             | Overlay::EthField { .. }
@@ -2027,12 +2031,7 @@ impl Shell {
         }
         self.search_index = self.search_index.min(n_hits.saturating_sub(1));
         self.recents.follow(&ctx.running.cards);
-        // Nothing to focus on an empty Recents page: focus stays in
-        // the top bar, so Down never leaves you on a blank page.
-        if ctx.running.cards.is_empty() && self.page == Page::Recents && !self.top_focus {
-            self.top_focus = true;
-            self.top_index = top_index_of(Page::Recents);
-        }
+        self.clamp_programs(ctx);
         let n_store = self.store_len(ctx);
         self.store_index = self.store_index.min(n_store.saturating_sub(1));
         if n_store == 0 {
@@ -2633,6 +2632,11 @@ impl Shell {
             {
                 self.top_focus = false;
                 self.recents.on = InRecents::CloseAll;
+                true
+            }
+            Target::RecentPrograms if self.page == Page::Recents => {
+                self.top_focus = false;
+                self.recents.on = InRecents::Programs;
                 true
             }
             Target::Grid(i) if self.page == Page::Apps && i < ctx.apps.len() => {
@@ -3502,6 +3506,10 @@ impl Shell {
                     .push(Overlay::AppsSearch { osk: Box::new(osk) });
                 vec![]
             }
+            RowId::RunningPrograms => {
+                self.open_programs();
+                vec![]
+            }
             RowId::HiddenApps => {
                 self.request_hidden_apps(crate::hidden_apps::Goal::Browse, ctx);
                 vec![]
@@ -3593,8 +3601,8 @@ impl Shell {
         if matches!(self.overlay(), Some(Overlay::Service { .. })) {
             return self.handle_service(action, ctx);
         }
-        if matches!(self.overlay(), Some(Overlay::CloseWith { .. })) {
-            return self.handle_close_with(action, ctx);
+        if matches!(self.overlay(), Some(Overlay::Running(_))) {
+            return self.handle_running(action, ctx);
         }
         let len = match self.overlays.last() {
             Some(o) => self.overlay_len(o, ctx),
@@ -3645,7 +3653,7 @@ impl Shell {
             | Overlay::HiddenApps { .. }
             | Overlay::HiddenAppOptions { .. }
             | Overlay::Service { .. }
-            | Overlay::CloseWith { .. }
+            | Overlay::Running(_)
             | Overlay::Wii(_) => vec![],
             Overlay::Quick { index } => {
                 let off = if self.quick_over_app {

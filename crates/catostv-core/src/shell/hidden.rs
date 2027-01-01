@@ -1,5 +1,36 @@
 use super::*;
 use crate::hidden_apps::{Entry, Goal, Request, Stage};
+use crate::settings::AppView;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HiddenOption {
+    Open,
+    Close,
+    Unhide,
+    Back,
+}
+
+impl HiddenOption {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Open => "Open",
+            Self::Close => "Close",
+            Self::Unhide => "Unhide",
+            Self::Back => "Back",
+        }
+    }
+}
+
+/// What can be done with a hidden app.
+pub fn hidden_options(id: &str, ctx: &ShellContext) -> Vec<HiddenOption> {
+    let running = |app: &AppView| app.entry.id == id && app.running;
+    let close = ctx.sys.hidden_apps.iter().any(running);
+    let mut options = vec![HiddenOption::Open, HiddenOption::Unhide, HiddenOption::Back];
+    if close {
+        options.insert(1, HiddenOption::Close);
+    }
+    options
+}
 
 impl Shell {
     pub fn request_hidden_apps(&mut self, goal: Goal, ctx: &ShellContext) {
@@ -80,23 +111,25 @@ impl Shell {
                 vec![]
             }
             Some(Overlay::HiddenAppOptions { id, index }) => {
+                let options = hidden_options(id, ctx);
                 match action {
                     Action::Up => *index = index.saturating_sub(1),
-                    Action::Down => *index = (*index + 1).min(2),
+                    Action::Down => *index = step(*index, 1, options.len()),
                     Action::Ok | Action::OkLong => {
                         let id = id.clone();
-                        let choice = *index;
+                        let choice = options.get(*index).copied();
                         self.overlays.pop();
                         if !ctx.sys.hidden_apps.iter().any(|app| app.entry.id == id) {
                             return vec![];
                         }
                         return match choice {
-                            0 => {
+                            Some(HiddenOption::Open) => {
                                 self.overlays.clear();
                                 vec![Effect::LaunchHiddenApp(id)]
                             }
-                            1 => vec![Effect::UnhideApp(id)],
-                            _ => vec![],
+                            Some(HiddenOption::Close) => vec![Effect::CloseHiddenApp(id)],
+                            Some(HiddenOption::Unhide) => vec![Effect::UnhideApp(id)],
+                            Some(HiddenOption::Back) | None => vec![],
                         };
                     }
                     _ => {}

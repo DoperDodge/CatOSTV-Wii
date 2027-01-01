@@ -13,9 +13,9 @@ use catostv_core::fin;
 use catostv_core::input::Action::{self, *};
 use catostv_core::prefs::UiPrefs;
 use catostv_core::programs::Part;
-use catostv_core::running::Running;
+use catostv_core::running::{Running, programs};
 use catostv_core::settings::{AppView, ShellContext, SystemSnapshot};
-use catostv_core::shell::{Page, Shell, Target};
+use catostv_core::shell::{Overlay, Page, Shell, Target};
 use catostv_core::usage::{AppUsage, Usage};
 use std::collections::BTreeSet;
 
@@ -29,6 +29,8 @@ struct World {
     running: Running,
 }
 
+/// The one game of this world.
+const GAME: &str = "Minecraft* 1.21.4 - Singleplayer";
 const MODRINTH: usize = 0;
 const FIREFOX: usize = 1;
 const PLEX: usize = 2;
@@ -72,7 +74,6 @@ impl World {
             from: None,
             with: vec![],
         };
-        let game = "Minecraft* 1.21.4 - Singleplayer";
         let page = |id, title: &str| Card {
             title: Some(title.into()),
             app: "firefox".into(),
@@ -82,10 +83,10 @@ impl World {
             Card {
                 pid: Some(4711),
                 from: Some(MODRINTH),
-                ..window(2, game, None)
+                ..window(2, GAME, None)
             },
             Card {
-                with: vec![game.into()],
+                with: vec![GAME.into()],
                 app: "modrinth".into(),
                 ..window(1, "Modrinth App", Some(MODRINTH))
             },
@@ -94,6 +95,11 @@ impl World {
                 "Weather forecast for the whole of next week - Mozilla Firefox",
             ),
             page(4, "News"),
+            // A game whose process nobody knows.
+            Card {
+                from: Some(MODRINTH),
+                ..window(5, "Shader browser", None)
+            },
             Card {
                 place: Place::App("plex".into()),
                 app: "plex".into(),
@@ -106,16 +112,28 @@ impl World {
                 (Part::Own(4711), uses(41.0, 3300)),
                 (Part::App("modrinth".into()), uses(0.4, 410)),
                 (Part::App("firefox".into()), uses(6.0, 1240)),
+                (
+                    Part::Unit("app-flatpak-org.videolan.VLC-9.scope".into()),
+                    uses(0.0, 96),
+                ),
+                (Part::App("secret".into()), uses(2.0, 210)),
+                (Part::Android, uses(3.0, 1900)),
             ]
             .into(),
             cpu: 55.0,
             mem_used: 6 << 30,
             mem_total: 16 << 30,
         };
+        let mut secret = apps[MODRINTH].clone();
+        secret.entry.id = "secret".into();
+        let sys = SystemSnapshot {
+            hidden_apps: vec![secret],
+            ..SystemSnapshot::default()
+        };
         Self {
             shell: Shell::speaking(crate::i18n::tr),
             apps,
-            sys: SystemSnapshot::default(),
+            sys,
             prefs: UiPrefs::default(),
             display: DisplayPrefs::default(),
             media: fin::Media::default(),
@@ -127,6 +145,19 @@ impl World {
     fn idle(mut self) -> Self {
         self.running.cards.clear();
         self
+    }
+
+    /// The page with everything that runs.
+    fn programs(self, actions: &[Action]) -> Self {
+        self.recents(&[Down, Right, Ok]).go(actions)
+    }
+
+    /// … and what can be done with this one.
+    fn program(self, name: &str) -> Self {
+        let all = programs(&self.ctx());
+        let at = all.iter().position(|p| p.name == name);
+        let at = at.unwrap_or_else(|| panic!("no {name}"));
+        self.programs(&vec![Down; at]).go(&[Ok])
     }
 
     fn ctx(&self) -> ShellContext<'_> {
@@ -174,6 +205,31 @@ fn scenes(mut show: impl FnMut(&str, World)) {
         .map(Into::into)
         .into();
     show("close-with-many", one.recents(&[Right, Up, Ok, Right]));
+    show("programs", World::new().programs(&[]));
+    show("programs-last", World::new().programs(&[Down; 12]));
+    for (name, program) in [
+        ("program-game", GAME),
+        ("program-launcher", "Modrinth App"),
+        ("program-unknown", "Shader browser"),
+        ("program-android-app", "Plex"),
+        ("program-background", "org.videolan.VLC"),
+        ("program-android", "Android"),
+    ] {
+        show(name, World::new().program(program));
+    }
+    one = World::new().recents(&[]);
+    let mut shell = std::mem::take(&mut one.shell);
+    shell.still_open(1, &one.ctx());
+    one.shell = shell;
+    show("program-still-open", one);
+    one = World::new();
+    one.sys.hidden_apps[0].running = true;
+    one.shell.overlays.push(Overlay::HiddenApps { index: 0 });
+    show("hidden-apps", one.go(&[]));
+    one = World::new();
+    one.sys.hidden_apps[0].running = true;
+    one.shell.overlays.push(Overlay::HiddenApps { index: 0 });
+    show("hidden-app-options", one.go(&[Options, Down]));
 }
 
 fn draw(locale: &'static str) -> (Vec<String>, BTreeSet<String>) {
@@ -189,12 +245,13 @@ fn draw(locale: &'static str) -> (Vec<String>, BTreeSet<String>) {
             let hits = play(&w);
             stage.picture(&format!("{locale}-{name}"));
             let Some(dialog) = w.shell.overlay() else {
-                for t in [
-                    Target::RecentCard(w.shell.recents.card),
-                    Target::RecentCloseAll,
+                let open = !w.running.cards.is_empty();
+                for (t, want) in [
+                    (Target::RecentCard(w.shell.recents.card), open),
+                    (Target::RecentCloseAll, open),
+                    (Target::RecentPrograms, true),
                 ] {
-                    let seen = hits.iter().any(|(_, h)| *h == t);
-                    if seen == w.running.cards.is_empty() {
+                    if hits.iter().any(|(_, h)| *h == t) != want {
                         wrong.push(format!("{locale}, {name}: {t:?}"));
                     }
                 }
@@ -206,7 +263,9 @@ fn draw(locale: &'static str) -> (Vec<String>, BTreeSet<String>) {
                     screen::draw_overlay(c, v, dialog);
                 });
             });
-            let faults = stage.faults(&hits, 2);
+            // (A list that is scrolled down has left its first rows behind.)
+            let buttons = if name == "programs-last" { 0 } else { 2 };
+            let faults = stage.faults(&hits, buttons);
             wrong.extend(faults.into_iter().map(|f| format!("{locale}, {name}: {f}")));
         });
     });

@@ -1,5 +1,6 @@
 //! Recents: switching to and closing what is open.
 
+use super::super::programs::Dialog;
 use super::*;
 use crate::desk::{self, Desk, Now};
 use crate::windows::Window;
@@ -106,10 +107,12 @@ fn recents_resume_close_and_close_all() {
         s.pointer(Target::RecentClose(0), true, &f.ctx()),
         vec![Effect::Close(1)]
     );
-    // Nothing running: Up reaches the top bar, nothing else happens.
+    // Nothing open: what runs besides is still there.
     run(&mut f, &[]);
     s.top_focus = false;
     assert!(press(&mut s, &f, &[Ok]).is_empty());
+    assert!(matches!(s.overlay(), Some(Overlay::Running(_))));
+    press(&mut s, &f, &[Back]);
     // When nothing is running (e.g. after clearing apps from recents),
     // ESC / Back takes us back to Home.
     assert_eq!(s.page, Page::Recents);
@@ -158,7 +161,7 @@ fn a_launcher_that_takes_its_game_along_is_asked_about() {
     let (mut f, mut look) = with_windows();
     let mut s = open(&f);
     assert!(press(&mut s, &f, &[Right, Up, Ok]).is_empty());
-    let Some(Overlay::CloseWith { card, index: 0 }) = s.overlay() else {
+    let Some(Overlay::Running(Dialog::CloseWith { card, index: 0 })) = s.overlay() else {
         panic!("{:?}", s.overlay());
     };
     assert_eq!(card.with, ["Half-Life 2"]);
@@ -175,6 +178,23 @@ fn a_launcher_that_takes_its_game_along_is_asked_about() {
     s.recents = Default::default();
     assert_eq!(middle(&s, &f), "Steam");
     assert_eq!(press(&mut s, &f, &[Up, Ok]), [Effect::Close(STEAM)]);
+}
+
+#[test]
+fn the_buttons_under_the_cards_lie_side_by_side() {
+    let (f, _) = with_windows();
+    let mut s = open(&f);
+    press(&mut s, &f, &[Down, Right]);
+    assert_eq!(s.recents.on, InRecents::Programs);
+    press(&mut s, &f, &[Right, Left]);
+    assert_eq!(s.recents.on, InRecents::CloseAll);
+    press(&mut s, &f, &[Right, Up]);
+    assert_eq!(s.recents.on, InRecents::Card);
+    assert!(press(&mut s, &f, &[Down, Right, Ok]).is_empty());
+    assert!(matches!(
+        s.overlay(),
+        Some(Overlay::Running(Dialog::Programs { .. }))
+    ));
 }
 
 #[test]

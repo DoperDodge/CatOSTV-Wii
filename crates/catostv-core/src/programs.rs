@@ -181,9 +181,17 @@ pub fn close(part: &Part, known: &Known) -> bool {
     !all.is_empty()
 }
 
-/// End all of it at once. What it starts meanwhile goes with it. `false`:
-/// something of it is still there.
+/// End all of it at once, an app with everything that it has started. What it
+/// starts meanwhile goes with it. `false`: something of it is still there.
 pub fn stop(part: &Part, known: &Known) -> bool {
+    let own = match part {
+        Part::App(_) => vec![],
+        _ => known.own.clone(),
+    };
+    let known = &Known {
+        packages: known.packages.clone(),
+        own,
+    };
     for _ in 0..10 {
         let all = pids(Path::new("/proc"), part, known);
         if all.is_empty() {
@@ -357,5 +365,31 @@ mod tests {
         assert!(other.try_wait().unwrap().is_none(), "the other one runs on");
         let _ = other.kill();
         let _ = other.wait();
+    }
+
+    /// An app that is stopped takes the game along that has a card of its own.
+    #[test]
+    fn a_launcher_is_stopped_with_its_game() {
+        let id = format!("launcher-test-{}", std::process::id());
+        let mut launcher = start(&id, "exec sleep 30");
+        let mut game = start(&id, "exec sleep 30");
+        let known = Known {
+            own: vec![game.id()],
+            ..Known::default()
+        };
+        let (app, own) = (Part::App(id), Part::Own(game.id()));
+        let there = |part: &Part| !pids(Path::new("/proc"), part, &known).is_empty();
+        assert!((0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            there(&app) && there(&own)
+        }));
+        let wait = [&mut launcher, &mut game];
+        std::thread::scope(|s| {
+            for child in wait {
+                s.spawn(|| child.wait());
+            }
+            assert!(stop(&app, &known));
+        });
+        assert!(!there(&own));
     }
 }

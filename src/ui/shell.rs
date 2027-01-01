@@ -2168,7 +2168,7 @@ fn draw_search(c: &C, v: &ShellView) {
     c.glass(panel, 30.0);
     widgets::keys(
         c,
-        &s.search_osk,
+        s.search_osk.keys(),
         76.0,
         208.0,
         552.0,

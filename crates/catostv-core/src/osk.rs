@@ -1,8 +1,10 @@
 //! Reusable remote-controlled on-screen keyboard (OSK).
 //!
-//! Used by the installer Wi-Fi password page, shell Wi-Fi settings and Search.
-//! The model is pure state; the GUI draws [`Osk::rows`] and highlights
-//! [`Osk::focus`].
+//! Used by the installer Wi-Fi password page, shell Wi-Fi settings and Search,
+//! and over websites and apps ([`crate::app_keyboard`]), which have their text
+//! themselves: [`Keys`] are the keys alone, [`Osk`] is them with a text field.
+//! The model is pure state; the GUI draws [`Keys::rows`] and highlights
+//! [`Keys::focus`].
 //!
 //! Rules:
 //! * D-pad moves between keys; Up/Down picks the key whose centre is closest
@@ -31,6 +33,11 @@ pub enum KeyKind {
     Space,
     Erase,
     Done,
+    /// Only over the apps: to the next box (Tab), Return, and the keyboard to
+    /// the other end of the screen.
+    Next,
+    Enter,
+    Move,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +49,13 @@ pub struct KeyCap {
 }
 
 pub const ROW_UNITS: u8 = 10;
+pub const ROWS: usize = 5;
+/// Between the keys, and how high they are (the shell's design units).
+pub const GAP: f32 = 7.0;
+pub const KEY_H: f32 = 44.0;
+
+/// A key's row and column.
+pub type At = (usize, usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Edge {
@@ -65,11 +79,215 @@ pub enum OskEvent {
     Unhandled,
 }
 
+/// The keys, and which of them has the focus.
 #[derive(Debug, Clone)]
-pub struct Osk {
+pub struct Keys {
     page: Page,
     row: usize,
     col: usize,
+    /// Over the apps: the last row has what a real keyboard is used for there.
+    apps: bool,
+    /// Label for the Done key ("Connect", "Search", ...).
+    done_label: String,
+}
+
+impl Keys {
+    pub fn new(done_label: impl Into<String>) -> Self {
+        Self {
+            page: Page::Lower,
+            row: 1,
+            col: 0,
+            apps: false,
+            done_label: done_label.into(),
+        }
+    }
+
+    /// For typing into other programs.
+    pub fn for_apps() -> Self {
+        Self {
+            apps: true,
+            ..Self::new("Done")
+        }
+    }
+
+    pub fn page(&self) -> Page {
+        self.page
+    }
+
+    /// `(row, column)` of the focused key within [`Self::rows`].
+    pub fn focus(&self) -> At {
+        (self.row, self.col)
+    }
+
+    /// Move focus to a key (pointer hover/click). Out-of-range positions
+    /// are clamped, so a stale hit-test can never panic.
+    pub fn set_focus(&mut self, row: usize, col: usize) {
+        let rows = self.rows();
+        self.row = row.min(rows.len() - 1);
+        self.col = col.min(rows[self.row].len() - 1);
+    }
+
+    pub fn focused_key(&self) -> KeyCap {
+        self.rows()[self.row][self.col].clone()
+    }
+
+    pub fn rows(&self) -> Vec<Vec<KeyCap>> {
+        let chars = |s: &str| -> Vec<KeyCap> {
+            s.chars()
+                .map(|c| KeyCap {
+                    kind: KeyKind::Char(c),
+                    label: c.to_string(),
+                    width: 1,
+                })
+                .collect()
+        };
+        let (r1, r2, r3, r4) = match self.page {
+            Page::Lower => ("1234567890", "qwertyuiop", "asdfghjkl@", "zxcvbnm-_."),
+            Page::Upper => ("1234567890", "QWERTYUIOP", "ASDFGHJKL@", "ZXCVBNM-_."),
+            Page::Symbols => ("1234567890", "!@#$%^&*()", "-_=+[]{};:", "'\",./?\\|~`"),
+        };
+        let shift = match self.page {
+            Page::Lower => "ABC",
+            Page::Upper | Page::Symbols => "abc",
+        };
+        let symbols = if self.page == Page::Symbols {
+            "ABC"
+        } else {
+            "#+="
+        };
+        let done = self.done_label.as_str();
+        let special: &[(KeyKind, &str, u8)] = if self.apps {
+            &[
+                (KeyKind::Shift, shift, 1),
+                (KeyKind::Symbols, symbols, 1),
+                (KeyKind::Space, "space", 3),
+                (KeyKind::Erase, "delete", 1),
+                (KeyKind::Next, "next", 1),
+                (KeyKind::Enter, "enter", 1),
+                (KeyKind::Move, "move", 1),
+                (KeyKind::Done, done, 1),
+            ]
+        } else {
+            &[
+                (KeyKind::Shift, shift, 2),
+                (KeyKind::Symbols, symbols, 1),
+                (KeyKind::Space, "space", 4),
+                (KeyKind::Erase, "delete", 1),
+                (KeyKind::Done, done, 2),
+            ]
+        };
+        let special = special.iter().map(|&(kind, label, width)| KeyCap {
+            kind,
+            label: label.into(),
+            width,
+        });
+        vec![
+            chars(r1),
+            chars(r2),
+            chars(r3),
+            chars(r4),
+            special.collect(),
+        ]
+    }
+
+    /// Where the keys are when they are `w` wide: left, top, width, height.
+    pub fn places(&self, w: f32) -> Vec<(At, KeyCap, [f32; 4])> {
+        let unit = (w - GAP * (f32::from(ROW_UNITS) - 1.0)) / f32::from(ROW_UNITS);
+        let mut all = Vec::new();
+        for (ri, row) in self.rows().into_iter().enumerate() {
+            let y = ri as f32 * (KEY_H + GAP);
+            let mut x = 0.0;
+            for (ci, key) in row.into_iter().enumerate() {
+                let n = f32::from(key.width);
+                let kw = unit * n + GAP * (n - 1.0);
+                all.push(((ri, ci), key, [x, y, kw, KEY_H]));
+                x += kw + GAP;
+            }
+        }
+        all
+    }
+
+    /// The key there. What lies between two belongs to the nearer one.
+    pub fn at(&self, w: f32, x: f32, y: f32) -> Option<At> {
+        let near = GAP / 2.0;
+        self.places(w)
+            .into_iter()
+            .find(|(_, _, [kx, ky, kw, kh])| {
+                (kx - near..kx + kw + near).contains(&x) && (ky - near..ky + kh + near).contains(&y)
+            })
+            .map(|(at, ..)| at)
+    }
+
+    /// The focus goes to the next key there. `false`: there is none.
+    pub fn step(&mut self, to: Edge) -> bool {
+        let rows = self.rows();
+        match to {
+            Edge::Left if self.col > 0 => self.col -= 1,
+            Edge::Right if self.col + 1 < rows[self.row].len() => self.col += 1,
+            Edge::Up if self.row > 0 => {
+                self.col = nearest_col(&rows[self.row], self.col, &rows[self.row - 1]);
+                self.row -= 1;
+            }
+            Edge::Down if self.row + 1 < rows.len() => {
+                self.col = nearest_col(&rows[self.row], self.col, &rows[self.row + 1]);
+                self.row += 1;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Like [`Self::step`], and from one end to the other.
+    pub fn step_round(&mut self, to: Edge) {
+        if self.step(to) {
+            return;
+        }
+        let rows = self.rows();
+        let last = rows.len() - 1;
+        match to {
+            Edge::Left => self.col = rows[self.row].len() - 1,
+            Edge::Right => self.col = 0,
+            Edge::Up => {
+                self.col = nearest_col(&rows[0], self.col, &rows[last]);
+                self.row = last;
+            }
+            Edge::Down => {
+                self.col = nearest_col(&rows[last], self.col, &rows[0]);
+                self.row = 0;
+            }
+        }
+    }
+
+    /// Capitals, and back.
+    pub fn shift(&mut self) {
+        self.page = match self.page {
+            Page::Lower => Page::Upper,
+            Page::Upper | Page::Symbols => Page::Lower,
+        };
+    }
+
+    /// Press the focused key: says what it was, and turns the page if that is
+    /// what it does.
+    pub fn press(&mut self) -> KeyKind {
+        let kind = self.focused_key().kind;
+        if kind == KeyKind::Shift {
+            self.shift();
+        }
+        self.page = match (kind, self.page) {
+            (KeyKind::Symbols, Page::Symbols) => Page::Upper,
+            (KeyKind::Symbols, _) => Page::Symbols,
+            // One-shot capitals, like a phone keyboard.
+            (KeyKind::Char(_), Page::Upper) => Page::Lower,
+            (_, page) => page,
+        };
+        kind
+    }
+}
+
+/// The keys and the text that is typed with them.
+#[derive(Debug, Clone)]
+pub struct Osk {
+    keys: Keys,
     text: String,
     /// Caret position in characters (0 ..= text length).
     cursor: usize,
@@ -78,23 +296,22 @@ pub struct Osk {
     in_field: bool,
     pub max_len: usize,
     pub masked: bool,
-    /// Label for the Done key ("Connect", "Search", ...).
-    pub done_label: String,
 }
 
 impl Osk {
     pub fn new(masked: bool, done_label: impl Into<String>) -> Self {
         Self {
-            page: Page::Lower,
-            row: 1,
-            col: 0,
+            keys: Keys::new(done_label),
             text: String::new(),
             cursor: 0,
             in_field: false,
             max_len: 63, // WPA2 passphrase maximum
             masked,
-            done_label: done_label.into(),
         }
+    }
+
+    pub fn keys(&self) -> &Keys {
+        &self.keys
     }
 
     pub fn text(&self) -> &str {
@@ -150,7 +367,7 @@ impl Osk {
     }
 
     pub fn page(&self) -> Page {
-        self.page
+        self.keys.page
     }
 
     /// Text as it should be displayed (bullets when masked).
@@ -162,75 +379,20 @@ impl Osk {
         }
     }
 
-    /// `(row, column)` of the focused key within [`Osk::rows`].
-    pub fn focus(&self) -> (usize, usize) {
-        (self.row, self.col)
+    pub fn focus(&self) -> At {
+        self.keys.focus()
     }
 
-    /// Move focus to a key (pointer hover/click). Out-of-range positions
-    /// are clamped, so a stale hit-test can never panic.
     pub fn set_focus(&mut self, row: usize, col: usize) {
-        let rows = self.rows();
-        self.row = row.min(rows.len() - 1);
-        self.col = col.min(rows[self.row].len() - 1);
+        self.keys.set_focus(row, col);
     }
 
     pub fn focused_key(&self) -> KeyCap {
-        self.rows()[self.row][self.col].clone()
+        self.keys.focused_key()
     }
 
     pub fn rows(&self) -> Vec<Vec<KeyCap>> {
-        let chars = |s: &str| -> Vec<KeyCap> {
-            s.chars()
-                .map(|c| KeyCap {
-                    kind: KeyKind::Char(c),
-                    label: c.to_string(),
-                    width: 1,
-                })
-                .collect()
-        };
-        let (r1, r2, r3, r4) = match self.page {
-            Page::Lower => ("1234567890", "qwertyuiop", "asdfghjkl@", "zxcvbnm-_."),
-            Page::Upper => ("1234567890", "QWERTYUIOP", "ASDFGHJKL@", "ZXCVBNM-_."),
-            Page::Symbols => ("1234567890", "!@#$%^&*()", "-_=+[]{};:", "'\",./?\\|~`"),
-        };
-        let shift_label = match self.page {
-            Page::Lower => "ABC",
-            Page::Upper | Page::Symbols => "abc",
-        };
-        let symbols_label = if self.page == Page::Symbols {
-            "ABC"
-        } else {
-            "#+="
-        };
-        let special = vec![
-            KeyCap {
-                kind: KeyKind::Shift,
-                label: shift_label.into(),
-                width: 2,
-            },
-            KeyCap {
-                kind: KeyKind::Symbols,
-                label: symbols_label.into(),
-                width: 1,
-            },
-            KeyCap {
-                kind: KeyKind::Space,
-                label: "space".into(),
-                width: 4,
-            },
-            KeyCap {
-                kind: KeyKind::Erase,
-                label: "delete".into(),
-                width: 1,
-            },
-            KeyCap {
-                kind: KeyKind::Done,
-                label: self.done_label.clone(),
-                width: 2,
-            },
-        ];
-        vec![chars(r1), chars(r2), chars(r3), chars(r4), special]
+        self.keys.rows()
     }
 
     fn done_position(&self) -> (usize, usize) {
@@ -250,7 +412,6 @@ impl Osk {
     }
 
     pub fn handle(&mut self, action: Action) -> OskEvent {
-        let rows = self.rows();
         if self.in_field {
             let n = self.cursor();
             return match action {
@@ -272,81 +433,36 @@ impl Osk {
                 _ => OskEvent::Unhandled,
             };
         }
+        let mut step = |to: Edge| match self.keys.step(to) {
+            true => OskEvent::Moved,
+            false => OskEvent::Edge(to),
+        };
         match action {
-            Action::Left => {
-                if self.col == 0 {
-                    OskEvent::Edge(Edge::Left)
-                } else {
-                    self.col -= 1;
-                    OskEvent::Moved
-                }
-            }
-            Action::Right => {
-                if self.col + 1 >= rows[self.row].len() {
-                    OskEvent::Edge(Edge::Right)
-                } else {
-                    self.col += 1;
-                    OskEvent::Moved
-                }
-            }
-            Action::Up => {
-                if self.row == 0 {
+            Action::Left => step(Edge::Left),
+            Action::Right => step(Edge::Right),
+            Action::Down => step(Edge::Down),
+            Action::Up => match step(Edge::Up) {
+                OskEvent::Edge(_) => {
                     // Into the text, to move the caret.
                     self.in_field = true;
                     OskEvent::Moved
-                } else {
-                    self.col = nearest_col(&rows[self.row], self.col, &rows[self.row - 1]);
-                    self.row -= 1;
-                    OskEvent::Moved
                 }
-            }
-            Action::Down => {
-                if self.row + 1 >= rows.len() {
-                    OskEvent::Edge(Edge::Down)
-                } else {
-                    self.col = nearest_col(&rows[self.row], self.col, &rows[self.row + 1]);
-                    self.row += 1;
-                    OskEvent::Moved
-                }
-            }
+                moved => moved,
+            },
             Action::Char(c) => {
                 let ev = self.push_char(c);
-                (self.row, self.col) = self.done_position();
+                (self.keys.row, self.keys.col) = self.done_position();
                 ev
             }
             Action::Erase => self.erase(),
-            Action::Ok => self.activate(rows[self.row][self.col].kind),
+            Action::Ok => match self.keys.press() {
+                KeyKind::Char(c) => self.push_char(c),
+                KeyKind::Space => self.push_char(' '),
+                KeyKind::Erase => self.erase(),
+                KeyKind::Done => OskEvent::Submitted,
+                _ => OskEvent::Moved,
+            },
             _ => OskEvent::Unhandled,
-        }
-    }
-
-    fn activate(&mut self, kind: KeyKind) -> OskEvent {
-        match kind {
-            KeyKind::Char(c) => {
-                let ev = self.push_char(c);
-                // One-shot capitals, like a phone keyboard.
-                if self.page == Page::Upper {
-                    self.page = Page::Lower;
-                }
-                ev
-            }
-            KeyKind::Space => self.push_char(' '),
-            KeyKind::Erase => self.erase(),
-            KeyKind::Shift => {
-                self.page = match self.page {
-                    Page::Lower => Page::Upper,
-                    Page::Upper | Page::Symbols => Page::Lower,
-                };
-                OskEvent::Moved
-            }
-            KeyKind::Symbols => {
-                self.page = match self.page {
-                    Page::Symbols => Page::Upper,
-                    _ => Page::Symbols,
-                };
-                OskEvent::Moved
-            }
-            KeyKind::Done => OskEvent::Submitted,
         }
     }
 }
@@ -376,13 +492,50 @@ mod tests {
     #[test]
     fn every_row_fills_the_grid() {
         for page in [Page::Lower, Page::Upper, Page::Symbols] {
-            let mut k = Osk::new(false, "Done");
-            k.page = page;
-            for row in k.rows() {
-                let w: u32 = row.iter().map(|c| c.width as u32).sum();
-                assert_eq!(w, ROW_UNITS as u32, "{page:?}");
+            for mut k in [Keys::new("Done"), Keys::for_apps()] {
+                k.page = page;
+                assert_eq!(k.rows().len(), ROWS);
+                for row in k.rows() {
+                    let w: u32 = row.iter().map(|c| c.width as u32).sum();
+                    assert_eq!(w, ROW_UNITS as u32, "{page:?}");
+                }
             }
         }
+    }
+
+    #[test]
+    fn every_place_belongs_to_the_nearest_key() {
+        let k = Keys::for_apps();
+        let w = 948.0;
+        let places = k.places(w);
+        let (_, _, [x, y, kw, kh]) = places.last().unwrap();
+        assert!((x + kw - w).abs() < 0.01, "the last row fills it");
+        assert_eq!(y + kh, ROWS as f32 * (KEY_H + GAP) - GAP);
+        for (at, _, [x, y, kw, kh]) in places {
+            assert_eq!(k.at(w, x + kw / 2.0, y + kh / 2.0), Some(at));
+            let gap = k.at(w, x + kw + 2.0, y + kh + 2.0);
+            assert_eq!(gap, Some(at), "just right of and below it");
+        }
+        assert_eq!(k.at(w, -4.0, 10.0), None);
+        assert_eq!(k.at(w, w + 4.0, 10.0), None);
+        assert_eq!(k.at(w, 10.0, 260.0), None);
+    }
+
+    #[test]
+    fn over_the_apps_the_focus_goes_round() {
+        let mut k = Keys::for_apps();
+        assert_eq!(k.focused_key().label, "q");
+        k.step_round(Edge::Left);
+        assert_eq!(k.focused_key().label, "p");
+        k.step_round(Edge::Right);
+        assert_eq!(k.focused_key().label, "q");
+        k.step_round(Edge::Up);
+        k.step_round(Edge::Up);
+        assert_eq!(k.focused_key().kind, KeyKind::Shift);
+        k.step_round(Edge::Down);
+        assert_eq!(k.focused_key().label, "1");
+        k.step_round(Edge::Down);
+        assert_eq!(k.focused_key().label, "q");
     }
 
     #[test]

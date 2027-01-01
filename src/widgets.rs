@@ -5,11 +5,12 @@
 //! Controls are pills; cards lift as focus moves with a damped spring.
 
 use crate::canvas::Canvas;
+use crate::i18n::tr;
 use crate::icons;
 use crate::images::Images;
 use crate::motion;
 use crate::theme::{self, Weight};
-use catostv_core::osk::{KeyKind, Osk, ROW_UNITS};
+use catostv_core::osk::{self, KeyCap, KeyKind, Keys, Osk};
 use catostv_core::settings::{AppView, RowKind};
 use eframe::egui::{Align2, Color32, Rect};
 
@@ -1174,12 +1175,12 @@ pub fn text_field<H: Copy>(
     }
 }
 
-/// The on-screen keyboard's keys. Pill keys; the focused key is a solid
-/// accent pill. `key_hit` maps a key position to a pointer target.
+/// The on-screen keyboard's keys. `key_hit` maps a key position to a pointer
+/// target.
 #[allow(clippy::too_many_arguments)]
 pub fn keys<H: Copy>(
     c: &Canvas<H>,
-    osk: &Osk,
+    keys: &Keys,
     x: f32,
     y: f32,
     w: f32,
@@ -1187,84 +1188,89 @@ pub fn keys<H: Copy>(
     id: &str,
     key_hit: &dyn Fn(usize, usize) -> H,
 ) {
-    let rows = osk.rows();
-    let (fr, fc) = osk.focus();
-    let gap = 7.0;
-    let unit = (w - gap * (ROW_UNITS as f32 - 1.0)) / ROW_UNITS as f32;
-    let key_h = 44.0;
-    let mut ky = y;
-    for (ri, row) in rows.iter().enumerate() {
-        let mut kx = x;
-        for (ci, key) in row.iter().enumerate() {
-            let kw = unit * key.width as f32 + gap * (key.width as f32 - 1.0);
-            let is_focus = focused && ri == fr && ci == fc;
-            let t = c.anim((id, ri, ci), if is_focus { 1.0 } else { 0.0 });
-            let base = c.r(kx, ky, kw, key_h);
-            c.hit(base, key_hit(ri, ci));
-            let rect = base;
-            let r = key_h / 2.0;
-            let special = !matches!(key.kind, KeyKind::Char(_));
-            let done = key.kind == KeyKind::Done;
-            let fill = if theme::flat() {
-                if done {
-                    theme::primary_container()
-                } else if special {
-                    theme::surface(2)
-                } else {
-                    theme::surface(3)
-                }
-            } else if done {
-                theme::accent_a(70)
-            } else if special {
-                theme::rgba(theme::WHITE, 12)
-            } else {
-                theme::rgba(theme::WHITE, 24)
-            };
-            c.fill(rect, r, fill);
-            focus_pill(c, rect, r, t);
-            let ink = if t > 0.5 {
-                theme::text()
-            } else {
-                theme::text2()
-            };
-            let (cx, cy) = c.to_design(rect.center());
-            if key.kind == KeyKind::Erase {
-                c.closed(
-                    &[
-                        (cx + 11.0, cy - 8.0),
-                        (cx - 4.0, cy - 8.0),
-                        (cx - 12.0, cy),
-                        (cx - 4.0, cy + 8.0),
-                        (cx + 11.0, cy + 8.0),
-                    ],
-                    1.8,
-                    ink,
-                );
-            } else {
-                let size = if special { 14.0 } else { 18.0 };
-                c.text(
-                    cx,
-                    cy,
-                    Align2::CENTER_CENTER,
-                    &key.label,
-                    size,
-                    ink,
-                    if special {
-                        Weight::Semibold
-                    } else {
-                        Weight::Medium
-                    },
-                );
-            }
-            kx += kw + gap;
+    for (at, cap, [kx, ky, kw, kh]) in keys.places(w) {
+        let has = focused && at == keys.focus();
+        let t = c.anim((id, at), if has { 1.0 } else { 0.0 });
+        let rect = c.r(x + kx, y + ky, kw, kh);
+        c.hit(rect, key_hit(at.0, at.1));
+        key(c, rect, &cap, t);
+    }
+}
+
+/// One of them: a pill; the focused one (`t` = 1) is lit.
+pub fn key<H: Copy>(c: &Canvas<H>, rect: Rect, key: &KeyCap, t: f32) {
+    let r = c.dsize(rect).1 / 2.0;
+    let special = !matches!(key.kind, KeyKind::Char(_));
+    let done = key.kind == KeyKind::Done;
+    let fill = if theme::flat() {
+        if done {
+            theme::primary_container()
+        } else if special {
+            theme::surface(2)
+        } else {
+            theme::surface(3)
         }
-        ky += key_h + gap;
+    } else if done {
+        theme::accent_a(70)
+    } else if special {
+        theme::rgba(theme::WHITE, 12)
+    } else {
+        theme::rgba(theme::WHITE, 24)
+    };
+    c.fill(rect, r, fill);
+    focus_pill(c, rect, r, t);
+    let ink = if t > 0.5 {
+        theme::text()
+    } else {
+        theme::text2()
+    };
+    let (cx, cy) = c.to_design(rect.center());
+    let lines = |lines: &[&[(f32, f32)]]| {
+        for line in lines {
+            let line: Vec<_> = line.iter().map(|(x, y)| (cx + x, cy + y)).collect();
+            c.polyline(&line, 1.8, ink);
+        }
+    };
+    match key.kind {
+        KeyKind::Erase => c.closed(
+            &[
+                (cx + 11.0, cy - 8.0),
+                (cx - 4.0, cy - 8.0),
+                (cx - 12.0, cy),
+                (cx - 4.0, cy + 8.0),
+                (cx + 11.0, cy + 8.0),
+            ],
+            1.8,
+            ink,
+        ),
+        KeyKind::Enter => lines(&[
+            &[(11.0, -7.0), (11.0, 2.0), (-11.0, 2.0)],
+            &[(-5.0, -4.0), (-11.0, 2.0), (-5.0, 8.0)],
+        ]),
+        KeyKind::Move => lines(&[
+            &[(0.0, -9.0), (0.0, 9.0)],
+            &[(-5.0, -4.0), (0.0, -9.0), (5.0, -4.0)],
+            &[(-5.0, 4.0), (0.0, 9.0), (5.0, 4.0)],
+        ]),
+        _ => {
+            let (size, weight) = if special {
+                (14.0, Weight::Semibold)
+            } else {
+                (18.0, Weight::Medium)
+            };
+            let label = match key.kind {
+                KeyKind::Space | KeyKind::Next | KeyKind::Done => tr(&key.label),
+                _ => key.label.clone(),
+            };
+            let label = c.fit(&label, c.dsize(rect).0 - 12.0, size, weight);
+            c.text(cx, cy, Align2::CENTER_CENTER, &label, size, ink, weight);
+        }
     }
 }
 
 /// Height of [`keys`].
 pub fn keys_height() -> f32 {
-    5.0 * 44.0 + 4.0 * 7.0
+    osk::ROWS as f32 * (osk::KEY_H + osk::GAP) - osk::GAP
 }
 
 /// On-screen keyboard with its text field (modals: Wi-Fi password, Store
@@ -1282,7 +1288,7 @@ pub fn keyboard<H: Copy>(
     key_hit: &dyn Fn(usize, usize) -> H,
 ) {
     text_field(c, c.r(x, y, w, 54.0), osk, placeholder, focused, false);
-    keys(c, osk, x, y + 68.0, w, focused, id, key_hit);
+    keys(c, osk.keys(), x, y + 68.0, w, focused, id, key_hit);
 }
 
 /// Height used by [`keyboard`].

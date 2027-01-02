@@ -32,7 +32,7 @@ use catostv_core::jellyfin::{self as jf, Item};
 use catostv_core::key_mapper;
 use catostv_core::lifecycle::{AppManager, AppState, LaunchResult, LifecycleEvent};
 use catostv_core::net::{self, WifiNetwork};
-use catostv_core::opening::{Seen, Start, Started, Then};
+use catostv_core::opening::{Seen, Start, Started, Starting, Then};
 use catostv_core::playback::Source;
 use catostv_core::prefs::{self, UiPrefs};
 use catostv_core::process::{Cmd, Runner, SystemRunner, find_executable};
@@ -192,7 +192,7 @@ enum Msg {
     /// An APK install finished (toast text); refresh the app list.
     ApkDone(String),
     /// An app that was just started has closed its window, and runs on.
-    StillOpening(String),
+    StillOpening(String, Instant),
     /// Android's package set changed (Play Store install/uninstall).
     AndroidAppsChanged,
     /// Appstream details for the Store page of app `id`.
@@ -229,10 +229,12 @@ struct Watch {
     open: Vec<desk::Open>,
     used: Vec<Place>,
     /// The app started last: its window may be called anything.
-    starting: Option<Started>,
+    starting: Starting,
     seen: Seen,
     /// Nobody has touched anything for a moment.
     quiet: bool,
+    /// The hand of a Wii Remote is there. It is never quiet then.
+    hand: bool,
     /// Mouse mode was on when the app was last in front (Back in the app
     /// turns it off): what the Control Center's Mouse button shows.
     mouse_live: bool,
@@ -313,8 +315,18 @@ impl Watch {
 
     /// The last window of this app is gone.
     fn after(&self, app: &str) -> Option<Then> {
-        let its = self.starting.as_ref().filter(|s| s.app == app)?;
-        Some(its.last_window_gone(!self.quiet, Instant::now()))
+        let its = self.starting.of(app)?;
+        Some(its.last_window_gone(self.last_press(), Instant::now()))
+    }
+
+    /// So long ago somebody has pressed something, if that was just now. (Of
+    /// keyboards and the like only that is known.)
+    fn last_press(&self) -> Option<Duration> {
+        match (self.quiet, self.hand) {
+            (true, _) => None,
+            (_, true) => hands::last_press().filter(|ago| *ago < JUST_NOW),
+            _ => Some(Duration::ZERO),
+        }
     }
 
     /// Somebody presses something, and the display comes on.
@@ -345,6 +357,9 @@ const BEHIND_APP_AFTER: Duration = Duration::from_millis(200);
 /// An app that has closed its window is opening another one if it runs on for
 /// this long.
 const REOPENS: Duration = Duration::from_secs(1);
+
+/// A press this long ago may be what has closed a window.
+const JUST_NOW: Duration = Duration::from_secs(2);
 
 /// With nothing else to be seen, a window may take this long to make room for
 /// the next one (a game that changes its resolution).
@@ -485,9 +500,18 @@ fn spawn_app_watcher(
                     break;
                 }
             }
-            let events = lock(&manager).poll();
+            let (events, ended) = {
+                let mut manager = lock(&manager);
+                let events = manager.poll();
+                let ids = events.iter().map(|e| e.id().to_string());
+                let ended: Vec<_> = ids.filter(|id| !manager.is_running(id)).collect();
+                (events, ended)
+            };
             let (mut fg, mut android_front, appliance, mut hidden, apps, starting) = {
-                let w = lock(&watch);
+                let mut w = lock(&watch);
+                for id in &ended {
+                    w.starting.ended(id);
+                }
                 (
                     w.foreground.clone(),
                     w.android_front(),
@@ -515,10 +539,8 @@ fn spawn_app_watcher(
                     leaving: !hidden && !keys,
                     apps: &apps,
                     front: fg.as_deref(),
-                    starting: starting
-                        .as_ref()
-                        .filter(|s| s.is_young(Instant::now()))
-                        .map(|s| s.app.as_str()),
+                    starting: starting.last(Instant::now()),
+                    overtaken: starting.overtaken(),
                 };
                 let news = all.as_deref().map(|all| screen.desk.look(all, &now));
                 (all, news.unwrap_or_default())
@@ -547,9 +569,7 @@ fn spawn_app_watcher(
             };
             {
                 let mut w = lock(&watch);
-                if let Some(s) = &mut w.starting {
-                    s.look(&open, Instant::now());
-                }
+                w.starting.look(&open, Instant::now());
                 for o in open.iter().filter(|o| !desk::is_stranger(&o.app)) {
                     if let Err(e) = w.seen.add(&o.app) {
                         eprintln!("catostv: can't remember {}: {e}", o.app);
@@ -683,8 +703,8 @@ fn spawn_app_watcher(
                     let _ = compositor::show_shell_workspace(&mut SystemRunner, true);
                 }
             }
-            if let Some((app, _)) = reopens.take_if(|(_, t)| t.elapsed() >= REOPENS) {
-                let _ = tx.send(Msg::StillOpening(app));
+            if let Some((app, t)) = reopens.take_if(|(_, t)| t.elapsed() >= REOPENS) {
+                let _ = tx.send(Msg::StillOpening(app, t));
                 ctx.request_repaint();
             }
             // An app or a cast has taken the screen while the display was off,
@@ -1236,6 +1256,8 @@ struct ShellApp {
     weather: Option<(catostv_core::screensaver::Weather, Instant)>,
     saver_fetching: bool,
     last_input: Instant,
+    /// A key or a click in CatosTV, no mere movement.
+    last_press: Instant,
     /// Since when the screen is black (the display itself goes off two
     /// seconds later, see `display::PowerSwitch`), and the switch.
     blank_since: Option<Instant>,
@@ -1593,6 +1615,7 @@ impl ShellApp {
             home_bg: None,
             home_bg_fetching: false,
             last_input: Instant::now(),
+            last_press: Instant::now(),
             blank_since: None,
             power: display::PowerSwitch::start(appliance),
             appliance,
@@ -1756,6 +1779,9 @@ impl ShellApp {
                     let _ = compositor::shell_over_app(&mut SystemRunner, true);
                     return;
                 }
+            }
+            if let ShellCommand::WiiHand(here) = cmd {
+                lock(&watch).hand = here;
             }
             let _ = tx.send(Msg::Ipc(cmd, Instant::now()));
             ctx.request_repaint();
@@ -2408,10 +2434,11 @@ impl ShellApp {
             // A blank frame first: what the window shows when it goes
             // behind the app is what flashes up when it next comes over it.
             wait_for_blank(&watch, &ui);
-            if lock(&screen).show(id) {
+            if lock(&screen).bring(id) {
                 return Msg::AppShown;
             }
             lock(&watch).blank = None;
+            let _ = compositor::show_shell_workspace(&mut SystemRunner, true);
             Msg::AppWindowGone(app)
         });
     }
@@ -2621,7 +2648,9 @@ impl ShellApp {
                 let start = self.start_of(&app.id);
                 let mut w = lock(&self.watch);
                 w.foreground = Some(app.id.clone());
-                w.starting = Some(Started::new(&app.id, Instant::now(), start));
+                let new = Started::new(&app.id, Instant::now(), start);
+                let hidden = |id: &str| self.hidden_apps.iter().any(|a| a.id == id);
+                w.starting.add(new, hidden);
             }
             // Tracked but not Running means it is still closing; never
             // call Resume here (Resume falls back to launch → recursion).
@@ -4929,12 +4958,10 @@ impl ShellApp {
                 self.show_toast(ctx, &text);
                 self.refresh_soon();
             }
-            Msg::StillOpening(id) => {
+            Msg::StillOpening(id, since) => {
                 // Its launch screen again, unless somebody has gone on to
                 // something else.
-                if self.launching.is_none()
-                    && self.last_input.elapsed() >= REOPENS
-                    && self.mgr().is_running(&id)
+                if self.launching.is_none() && self.last_press < since && self.mgr().is_running(&id)
                 {
                     self.set_front(Some(id.clone()));
                     self.opens(&id);
@@ -6059,13 +6086,17 @@ impl eframe::App for ShellApp {
                 self.pointer.hide(&ctx);
             }
         }
-        let touched = !actions.is_empty()
+        let pressed = !actions.is_empty()
             || !self.pending_nav.is_empty()
-            || p.moves
             || p.click.is_some()
             || p.back
             || p.wheel != 0
-            || p.drag.is_some()
+            || p.drag.is_some();
+        if pressed {
+            self.last_press = Instant::now();
+        }
+        let touched = pressed
+            || p.moves
             // The display is on again already.
             || p.stirs && self.blank_since.is_some();
         if touched || !focused || self.over_app.is_some() {

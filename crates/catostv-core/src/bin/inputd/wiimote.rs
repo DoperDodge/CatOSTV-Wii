@@ -970,6 +970,7 @@ impl<S: Sink> Service<S> {
             .any(|e| e.ev_type == evdev::EV_KEY && e.value == 1)
         {
             self.look(now);
+            self.sink.pressed();
         }
         let r = &mut self.remotes[i];
         r.heard = now;
@@ -1418,6 +1419,7 @@ mod tests {
     struct Log {
         outs: Vec<(Id, Out)>,
         active: Vec<bool>,
+        presses: usize,
         pads: Vec<(Id, bool)>,
         displays: Vec<String>,
         off: Vec<String>,
@@ -1436,6 +1438,9 @@ mod tests {
     impl Sink for Recorder {
         fn active(&mut self, on: bool) {
             self.0.borrow_mut().active.push(on);
+        }
+        fn pressed(&mut self) {
+            self.0.borrow_mut().presses += 1;
         }
         fn act(&mut self, id: Id, out: Out, display: &str) {
             let mut l = self.0.borrow_mut();
@@ -1726,8 +1731,10 @@ mod tests {
             let l = r.log.borrow();
             l.outs.iter().any(|(_, o)| matches!(o, Out::Move { .. }))
         });
+        assert_eq!(rig.log.borrow().presses, 0, "a hand that only moves");
         rig.button(3, Button::Right, true);
         rig.until("a step", |r| r.did(&Out::Shell(ShellCommand::NavRight)));
+        assert_eq!(rig.log.borrow().presses, 1);
         assert!(rig.did(&Out::Hand(None)), "the D-pad has it now");
         rig.until("battery", |r| {
             r.s.remotes[0].battery_at = 0.0;

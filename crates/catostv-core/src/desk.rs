@@ -233,6 +233,8 @@ pub struct Now<'a> {
     pub front: Option<&'a str>,
     /// An app that was started a moment ago.
     pub starting: Option<&'a str>,
+    /// A hidden one that was started before that, and has no window yet.
+    pub overtaken: Option<&'a str>,
 }
 
 /// What follows from a look at the windows.
@@ -267,6 +269,9 @@ pub struct Desk {
     used: Vec<Place>,
     /// (app, what it calls its windows), where only looking could tell.
     seen: Vec<(String, String)>,
+    /// The apps that have called a window what they should: with them there is
+    /// nothing to guess.
+    named: Vec<String>,
     /// The first look only says what there is.
     looked: bool,
 }
@@ -343,11 +348,17 @@ impl Desk {
     pub fn window_of(&self, app: &App) -> Option<u64> {
         let mine = |o: &&Open| !o.aside && (o.app == app.id || app.owns(&o.window));
         let player = |o: &&Open| o.window.app_id.ends_with("-player");
+        // Its large window, after a picture with another name.
+        let may_be_its = |o: &&Open| {
+            let opened = is_stranger(&o.app) && o.from.as_ref() == Some(&app.id);
+            opened && !o.aside && !self.named.contains(&app.id)
+        };
         let all = || self.ranked().filter(mine);
         all()
             .find(player)
             .or_else(|| all().find(|o| !o.window.minimized))
             .or_else(|| all().next())
+            .or_else(|| self.ranked().find(may_be_its))
             .map(|o| o.window.id)
     }
 
@@ -383,7 +394,7 @@ impl Desk {
         let known: Vec<u32> = self.open.iter().filter_map(|o| o.x11).collect();
         let waits = self.open.iter().filter(|o| o.asked < ASKS);
         let waits: Vec<_> = waits.map(|o| (o.window.id, name(o))).collect();
-        let mut needs = Vec::new();
+        let mut found = Vec::new();
         for o in self.open.iter_mut().filter(|o| o.asked < ASKS) {
             o.asked += 1;
             let same = || waits.iter().filter(|(_, n)| *n == name(o));
@@ -400,12 +411,50 @@ impl Desk {
             if let Some(x) = all().nth(later) {
                 o.asked = ASKS;
                 (o.x11, o.pid) = (Some(x.id), x.pid);
+                found.push((o.window.id, x.clone()));
+            }
+        }
+        let mut needs = Vec::new();
+        for (id, x) in found {
+            if let Some(app) = &x.app {
+                self.was_opened_by(id, app);
+            }
+            if let Some(o) = self.open.iter_mut().find(|o| o.window.id == id) {
                 o.aside = x.kind == Some(x11::Kind::Aside) && !o.first;
-                let fit = fit(&o.window, x);
-                needs.extend(fit.map(|fit| (o.window.id, x.clone(), fit)));
+                needs.extend(fit(&o.window, &x).map(|fit| (id, x, fit)));
             }
         }
         needs
+    }
+
+    /// The process of this window was started by this app. That counts for
+    /// more than what was in front when it came, or a guess.
+    fn was_opened_by(&mut self, id: u64, app: &str) {
+        let Some(o) = self.get(id).cloned() else {
+            return;
+        };
+        let name = &o.window.app_id;
+        let guess = (o.app.clone(), name.clone());
+        let asks = asks(&o.window);
+        let guessed = asks || name.is_empty() || self.seen.contains(&guess);
+        if o.app == app || !is_stranger(&o.app) && !guessed {
+            return;
+        }
+        self.seen.retain(|s| *s != guess);
+        let known = self.seen.iter().map(|(a, _)| a).chain(&self.named);
+        let first = !name.is_empty() && !known.into_iter().any(|a| a == app);
+        if first && !asks {
+            self.seen.push((app.into(), name.clone()));
+        }
+        let open = self.open.iter_mut().chain(&mut self.front);
+        for o in open.filter(|o| o.window.id == id) {
+            o.app = match first || asks {
+                true => app.into(),
+                false => stranger(&o.window),
+            };
+            o.from = Some(app.to_string()).filter(|a| *a != o.app);
+            o.first &= o.from.is_none();
+        }
     }
 
     /// … and this one has got it.
@@ -429,8 +478,16 @@ impl Desk {
     }
 
     /// Of several windows that were opened together only the last one is gone
-    /// to, and to none that nobody has to look at.
+    /// to, and to none that nobody has to look at. (The X server may have said
+    /// something about them meanwhile.)
     pub fn sift(&self, mut news: Vec<Event>) -> Vec<Event> {
+        for e in &mut news {
+            if let Event::Front(o) = e
+                && let Some(now) = self.get(o.window.id)
+            {
+                *o = now.clone();
+            }
+        }
         let mut done = false;
         news.retain(|e| match e {
             Event::Opened(id) => {
@@ -446,7 +503,8 @@ impl Desk {
     /// Look at the windows there are (`all`: the one used last first).
     pub fn look(&mut self, all: &[Window], now: &Now) -> Vec<Event> {
         let mut events = Vec::new();
-        let before = std::mem::take(&mut self.open);
+        let mut before = std::mem::take(&mut self.open);
+        self.go_by_their_names(all, now, &mut before);
         let nameless = |w: &Window| w.app_id.is_empty() && w.title.is_empty();
         let mut new = Vec::new();
         for w in all {
@@ -457,10 +515,18 @@ impl Desk {
             if old.is_none() && self.looked {
                 new.push(w.id);
             }
-            let old = old.filter(|o| o.window.app_id == w.app_id);
-            if old.is_none() && self.must_be_of_the_new_app(w, &before, all, now) {
-                let app = now.starting.unwrap_or_default().to_string();
-                self.seen.push((app, w.app_id.clone()));
+            let renamed = old.is_some_and(|o| o.window.app_id != w.app_id);
+            let owned = self.owner(w, all, now).is_some();
+            if let Some(o) = old.filter(|o| renamed && !owned && !is_stranger(&o.app)) {
+                let other = (o.app.clone(), o.window.app_id.clone());
+                self.seen.retain(|s| *s != other);
+                if !w.app_id.is_empty() && !self.named.contains(&o.app) {
+                    self.seen.push((other.0, w.app_id.clone()));
+                }
+            }
+            if old.is_none() && !owned {
+                let app = self.must_be_of(w, &before, all, now);
+                self.seen.extend(app.map(|app| (app, w.app_id.clone())));
             }
             let mut from = match old {
                 Some(o) => o.from.clone(),
@@ -470,7 +536,10 @@ impl Desk {
             // An app may have been installed meanwhile.
             let app = self.owner(w, all, now);
             let app = app
-                .or_else(|| old.map(|o| o.app.clone()))
+                .or_else(|| match old {
+                    Some(o) if renamed && is_stranger(&o.app) => Some(stranger(w)),
+                    old => old.map(|o| o.app.clone()),
+                })
                 .unwrap_or_else(|| match (&from, now.starting) {
                     (Some(from), _) if asks(w) => from.clone(),
                     // Steam's first window does not even say that it is Steam.
@@ -486,6 +555,8 @@ impl Desk {
                 if let Some(first) = known.find(|o| o.app == app) {
                     from = first.from.clone();
                 }
+                // Its launcher may have closed its window for it.
+                from = from.or_else(|| now.starting.map(str::to_string));
             }
             self.open.push(Open {
                 window: w.clone(),
@@ -498,7 +569,9 @@ impl Desk {
                 x11: old.and_then(|o| o.x11),
                 pid: old.and_then(|o| o.pid),
                 aside: old.is_some_and(|o| o.aside),
-                asked: old.map_or(0, |o| o.asked),
+                asked: old
+                    .filter(|o| !renamed || o.x11.is_some())
+                    .map_or(0, |o| o.asked),
             });
         }
         self.looked = true;
@@ -571,23 +644,40 @@ impl Desk {
         }
     }
 
-    /// Nobody knows what this window is called, and the app that was just
-    /// started has no other one.
-    fn must_be_of_the_new_app(
-        &self,
-        w: &Window,
-        before: &[Open],
-        all: &[Window],
-        now: &Now,
-    ) -> bool {
-        let Some(app) = now.starting else {
-            return false;
+    /// Nobody knows what this window is called: then it is that of an app that
+    /// was just started and has no other one.
+    fn must_be_of(&self, w: &Window, before: &[Open], all: &[Window], now: &Now) -> Option<String> {
+        if asks(w) || w.parent.is_some() || w.app_id.is_empty() {
+            return None;
+        }
+        let waits = |app: &&str| {
+            let named = self.named.iter().any(|a| a == app);
+            !named && !has_one(app, before, all)
         };
-        !has_one(app, before, all)
-            && !asks(w)
-            && w.parent.is_none()
-            && !w.app_id.is_empty()
-            && self.owner(w, all, now).is_none()
+        let started = [now.overtaken, now.starting].into_iter().flatten();
+        started.map(str::to_string).find(|a| waits(&a.as_str()))
+    }
+
+    /// An app that calls a window what it should. If it was just started, what
+    /// was taken for its window was something else: a game that came first.
+    fn go_by_their_names(&mut self, all: &[Window], now: &Now, before: &mut [Open]) {
+        for app in now.apps {
+            if self.named.contains(&app.id) || !all.iter().any(|w| app.owns(w)) {
+                continue;
+            }
+            self.named.push(app.id.clone());
+            if now.starting != Some(&app.id) {
+                continue;
+            }
+            let all = std::mem::take(&mut self.seen).into_iter();
+            let (wrong, right): (Vec<_>, _) = all.partition(|(a, _)| *a == app.id);
+            self.seen = right;
+            for o in before.iter_mut().chain(&mut self.front) {
+                if wrong.contains(&(o.app.clone(), o.window.app_id.clone())) {
+                    (o.app, o.from) = (stranger(&o.window), None);
+                }
+            }
+        }
     }
 
     /// The app whose window this is.
@@ -672,6 +762,7 @@ impl Screen {
             // They all have new numbers then.
             self.desk = Desk {
                 seen: std::mem::take(&mut self.desk.seen),
+                named: std::mem::take(&mut self.desk.named),
                 ..Desk::default()
             };
             self.windows = Windows::open(self.last_id).ok();
@@ -717,6 +808,16 @@ impl Screen {
             _ => {}
         }
         self.act(id, Act::Show)
+    }
+
+    /// Put this window in front, or what was behind it if it has gone since
+    /// it was chosen. `false`: there is neither.
+    pub fn bring(&mut self, id: u64) -> bool {
+        // (It may have gone before anybody has looked.)
+        let front = self.desk.front.as_ref().filter(|o| o.window.id == id);
+        let it = self.desk.get(id).or(front).cloned();
+        let next = it.and_then(|o| self.desk.next(&o));
+        self.show(id) || next.is_some_and(|id| self.show(id))
     }
 
     /// Give an X11 window the size it needs. Its place comes after that
@@ -919,6 +1020,7 @@ mod tests {
         leaving: bool,
         front: Option<String>,
         starting: Option<String>,
+        overtaken: Option<String>,
     }
 
     impl Tv {
@@ -930,6 +1032,7 @@ mod tests {
                 leaving: false,
                 front: Some(front.into()),
                 starting: None,
+                overtaken: None,
             };
             tv.look(all);
             tv
@@ -943,6 +1046,7 @@ mod tests {
                 apps: &self.apps,
                 front: self.front.as_deref(),
                 starting: self.starting.as_deref(),
+                overtaken: self.overtaken.as_deref(),
             };
             let events = self.desk.look(all, &now);
             for e in &events {
@@ -1281,6 +1385,174 @@ mod tests {
         let mut tv = started();
         tv.look(&[window(1, "steam")]);
         assert_eq!((app(&tv).as_str(), tv.desk.seen.len()), ("steam", 0));
+    }
+
+    /// What this window counts as, and where it was opened from.
+    fn whose(tv: &Tv, id: u64) -> (&str, Option<&str>) {
+        let o = tv.desk.get(id).unwrap();
+        (o.app.as_str(), o.from.as_deref())
+    }
+
+    const HALF_LIFE: &str = "window:hl2_linux";
+
+    /// A game was started in Steam. Home, Firefox, and now the game's window
+    /// comes, before that of Firefox.
+    fn overtaken_by_a_game() -> Tv {
+        let mut tv = Tv::new(&[in_front(window(1, "steam"))], "steam");
+        (tv.behind, tv.front) = (false, Some("firefox".into()));
+        tv.starting = tv.front.clone();
+        let all = [window(2, "hl2_linux"), window(1, "steam")];
+        assert_eq!(tv.look(&all), [Event::Opened(2)]);
+        tv
+    }
+
+    #[test]
+    fn a_game_that_overtakes_an_app_is_not_taken_for_it_for_good() {
+        let mut tv = overtaken_by_a_game();
+        assert_eq!(whose(&tv, 2), ("firefox", None));
+        tv.desk.goes_to(2);
+        tv.behind = true;
+        let fox = window(3, "org.mozilla.firefox");
+        let (game, steam) = (window(2, "hl2_linux"), window(1, "steam"));
+        tv.look(&[in_front(fox), game.clone(), steam.clone()]);
+        assert_eq!(whose(&tv, 3), ("firefox", None));
+        assert_eq!(whose(&tv, 2), (HALF_LIFE, None));
+        // The next time it is what it is at once.
+        (tv.starting, tv.front) = (None, Some("steam".into()));
+        tv.look(&[in_front(steam.clone())]);
+        tv.look(&[in_front(window(4, "hl2_linux")), steam]);
+        assert_eq!(whose(&tv, 4), (HALF_LIFE, Some("steam")));
+    }
+
+    #[test]
+    fn a_launcher_that_closes_its_window_is_not_its_game() {
+        let mut tv = Tv::new(&[], "modrinth");
+        tv.starting = tv.front.clone();
+        tv.look(&[in_front(launcher())]);
+        tv.look(&[]);
+        // (CatosTV has shown Home meanwhile.)
+        tv.front = None;
+        tv.look(&[in_front(game())]);
+        assert_eq!(whose(&tv, 2), ("window:minecraft", Some("modrinth")));
+    }
+
+    /// An X11 window whose process was started by this app.
+    fn by(w: &Window, app: &str) -> x11::Window {
+        x11::Window {
+            id: w.id as u32,
+            app: Some(app.into()),
+            ..x11(w, Some(Kind::Normal), [0, 0, 1920, 1080])
+        }
+    }
+
+    #[test]
+    fn the_process_says_what_a_window_belongs_to() {
+        let mut tv = overtaken_by_a_game();
+        let news = vec![Event::Opened(2)];
+        tv.desk.hears(&[by(&window(2, "hl2_linux"), "steam")]);
+        assert_eq!(tv.desk.sift(news.clone()), news);
+        assert_eq!(whose(&tv, 2), (HALF_LIFE, Some("steam")));
+        // Firefox has still to come, with a window of any name.
+        let (game, steam) = (window(2, "hl2_linux"), window(1, "steam"));
+        tv.look(&[window(3, "Navigator"), game, steam]);
+        assert_eq!(whose(&tv, 3), ("firefox", None));
+        tv.desk.hears(&[by(&window(3, "Navigator"), "firefox")]);
+        assert_eq!(whose(&tv, 3), ("firefox", None));
+        // An app that is known by its name stays that: a link opened it.
+        let fox = in_front(window(4, "org.mozilla.firefox"));
+        tv.behind = true;
+        let news = tv.look(std::slice::from_ref(&fox));
+        tv.desk.hears(&[by(&fox, "steam")]);
+        assert_eq!(whose(&tv, 4).0, "firefox");
+        assert_eq!(front_app(&tv.desk.sift(news)), Some("firefox"));
+    }
+
+    #[test]
+    fn a_window_that_comes_late_is_its_apps_if_the_process_says_so() {
+        // It took its time, or stood in the tray. Nobody knows its name.
+        let mut tv = Tv::new(&[in_front(window(1, "steam"))], "steam");
+        let kodi = in_front(window(2, "KodiX"));
+        let news = tv.look(&[kodi.clone(), window(1, "steam")]);
+        tv.desk.hears(&[by(&kodi, "kodi")]);
+        assert_eq!(whose(&tv, 2), ("kodi", None));
+        assert_eq!(front_app(&tv.desk.sift(news)), Some("kodi"));
+        // What asks something asks it for the app that has started it.
+        let asks = in_front(small(3, "zenity"));
+        tv.look(&[asks.clone(), kodi, window(1, "steam")]);
+        tv.desk.hears(&[by(&asks, "steam")]);
+        assert_eq!(whose(&tv, 3), ("steam", None));
+    }
+
+    #[test]
+    fn a_hidden_apps_game_stays_hidden_over_another_app() {
+        let mut tv = Tv::new(&[window(1, "org.gnome.Diary")], "diary");
+        let fox = window(2, "org.mozilla.firefox");
+        tv.front = Some("firefox".into());
+        tv.look(&[in_front(fox.clone()), window(1, "org.gnome.Diary")]);
+        let game = in_front(window(3, "secret-game"));
+        tv.look(&[game.clone(), fox, window(1, "org.gnome.Diary")]);
+        tv.desk.hears(&[by(&game, "diary")]);
+        assert_eq!(whose(&tv, 3).1, Some("diary"));
+        assert_eq!(tv.desk.front_card(&tv.apps), None);
+        let names: Vec<_> = all_cards(&tv.desk).into_iter().map(|c| c.app).collect();
+        assert!(
+            !names.contains(&"window:secret-game".to_string()),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn a_hidden_app_that_is_overtaken_stays_hidden() {
+        let mut tv = Tv::new(&[], "firefox");
+        (tv.starting, tv.overtaken) = (tv.front.clone(), Some("diary".into()));
+        tv.look(&[in_front(window(1, "secret-viewer"))]);
+        assert_eq!(whose(&tv, 1).0, "diary");
+        // Now it has one. The next one is Firefox's.
+        tv.look(&[in_front(window(2, "Navigator")), window(1, "secret-viewer")]);
+        assert_eq!(whose(&tv, 2).0, "firefox");
+    }
+
+    #[test]
+    fn an_app_is_found_by_what_it_has_opened_if_its_own_name_is_not_known() {
+        // A picture first, and its large window while that is still there.
+        let mut tv = Tv::new(&[], "kodi");
+        tv.starting = tv.front.clone();
+        tv.look(&[in_front(window(1, "KodiSplash"))]);
+        tv.look(&[in_front(window(2, "KodiX")), window(1, "KodiSplash")]);
+        assert_eq!(whose(&tv, 2), ("window:kodix", Some("kodi")));
+        tv.look(&[in_front(window(2, "KodiX"))]);
+        assert_eq!(tv.window_of("kodi"), Some(2));
+        // A launcher that stands in the tray while its game runs is not that.
+        let mut tv = Tv::new(&[in_front(launcher())], "modrinth");
+        tv.look(&[in_front(game()), launcher()]);
+        tv.look(&[in_front(game())]);
+        assert_eq!(whose(&tv, 2), ("window:minecraft", Some("modrinth")));
+        assert_eq!(tv.window_of("modrinth"), None);
+    }
+
+    #[test]
+    fn a_window_that_says_its_name_late_stays_what_it_was() {
+        let mut tv = Tv::new(&[], "kodi");
+        tv.starting = tv.front.clone();
+        for name in ["", "electron", "KodiX"] {
+            let w = Window {
+                title: "Kodi".into(),
+                ..in_front(window(1, name))
+            };
+            tv.look(&[w]);
+            assert_eq!(whose(&tv, 1), ("kodi", None), "{name}");
+        }
+        // The next one has that name at once.
+        tv.starting = None;
+        tv.look(&[in_front(window(2, "KodiX")), window(1, "KodiX")]);
+        assert_eq!(whose(&tv, 2).0, "kodi");
+        // And a game stays one.
+        let mut tv = Tv::new(&[in_front(launcher())], "modrinth");
+        for name in ["java", "Minecraft"] {
+            tv.look(&[in_front(window(2, name)), launcher()]);
+            assert_eq!(whose(&tv, 2).1, Some("modrinth"), "{name}");
+        }
+        assert_eq!(whose(&tv, 2).0, "window:minecraft");
     }
 
     #[test]
@@ -1667,7 +1939,7 @@ mod tests {
             ..x11(&steam(1), None, [0, 0, 480, 176])
         };
         let mut tv = Tv::new(&[in_front(steam(1))], "steam");
-        let mut hears = |tv: &mut Tv, all: &[u32]| {
+        let hears = |tv: &mut Tv, all: &[u32]| {
             let all: Vec<_> = all.iter().map(|id| said(*id)).collect();
             let needs = tv.desk.hears(&all);
             let needs = needs.iter().map(|(id, x, _)| (*id, x.id));
@@ -1794,6 +2066,34 @@ mod tests {
         done(&mut tv);
         drop(tv);
         compositor.join().unwrap()
+    }
+
+    #[test]
+    fn a_window_that_goes_meanwhile_leads_to_what_was_behind_it() {
+        const SHOW: u16 = 4;
+        let asked = asked_for(&["steam", "org.mozilla.firefox"], |tv| {
+            let (steam, fox) = (window(1, "steam"), window(2, "org.mozilla.firefox"));
+            let here = [in_front(steam.clone()), fox.clone()];
+            let all = [in_front(window(9, "hl2_linux")), steam, fox];
+            for all in [&here[..], &all[..]] {
+                let apps = apps();
+                let now = Now {
+                    behind: true,
+                    apps: &apps,
+                    front: Some("steam"),
+                    ..Now::default()
+                };
+                tv.desk.look(all, &now);
+            }
+            // Nobody has looked since the game has ended.
+            tv.windows();
+            assert!(tv.bring(9));
+            // Nothing was behind this one.
+            tv.desk.goes_to(2);
+            assert!(tv.bring(2));
+            assert!(!tv.bring(7));
+        });
+        assert_eq!(asked, [(1, SHOW), (2, SHOW)]);
     }
 
     #[test]

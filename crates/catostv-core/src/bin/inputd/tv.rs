@@ -54,6 +54,8 @@ const LOOK_TRIES: u32 = 12;
 pub trait Sink {
     /// The first remote connected, or the last one is gone.
     fn active(&mut self, on: bool);
+    /// A button of a remote goes down.
+    fn pressed(&mut self);
     fn act(&mut self, id: Id, out: Out, display: &str);
     /// Remote `id` is a game controller, or not (any more).
     fn pad(&mut self, id: Id, wanted: bool);
@@ -445,6 +447,10 @@ impl Tv {
 }
 
 impl Sink for Tv {
+    fn pressed(&mut self) {
+        hands::pressed();
+    }
+
     fn active(&mut self, on: bool) {
         if !on {
             self.keys = None;

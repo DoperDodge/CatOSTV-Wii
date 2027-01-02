@@ -77,15 +77,23 @@ pub fn parse_statm_pages(statm: &str) -> Option<u64> {
     Some(field(1)?.saturating_sub(field(2)?))
 }
 
+/// The app that has started this process, by its mark.
+pub fn mark(pid: u32) -> Option<String> {
+    marked(&std::fs::read(format!("/proc/{pid}/environ")).ok()?)
+}
+
+fn marked(environ: &[u8]) -> Option<String> {
+    const KEY: &[u8] = b"CATOSTV_APP_ID=";
+    let mut vars = environ.split(|b| *b == 0);
+    let id = vars.find_map(|var| var.strip_prefix(KEY).filter(|id| !id.is_empty()))?;
+    Some(String::from_utf8_lossy(id).into_owned())
+}
+
 /// The app that carries this process along, or an Android package named by its
 /// first argument.
 fn app_of(environ: &[u8], cmdline: &[u8], packages: &[(String, String)]) -> Option<String> {
-    const KEY: &[u8] = b"CATOSTV_APP_ID=";
-    let marker = environ
-        .split(|b| *b == 0)
-        .find_map(|var| var.strip_prefix(KEY).filter(|id| !id.is_empty()));
-    if let Some(id) = marker {
-        return Some(String::from_utf8_lossy(id).into_owned());
+    if let Some(id) = marked(environ) {
+        return Some(id);
     }
     let argv0 = cmdline.split(|b| *b == 0).next().unwrap_or_default();
     let argv0 = std::str::from_utf8(argv0).ok()?;
@@ -128,6 +136,12 @@ pub fn app_in_unit(unit: &str) -> String {
     id.replace("\\x2d", "-")
 }
 
+/// (A name in it may be cut in the middle of a character.)
+fn text(file: &Path) -> Option<String> {
+    let bytes = std::fs::read(file).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// Everything that belongs to something, with what it uses.
 pub fn processes(proc: &Path, known: &Known) -> Vec<Process> {
     let Ok(dir) = std::fs::read_dir(proc) else {
@@ -142,20 +156,20 @@ pub fn processes(proc: &Path, known: &Known) -> Vec<Process> {
         let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
             continue;
         };
-        let text = |file: &str| std::fs::read_to_string(entry.path().join(file));
         let bytes = |file: &str| std::fs::read(entry.path().join(file)).unwrap_or_default();
-        let Some((parent, ticks)) = text("stat").ok().and_then(|s| parse_stat(&s)) else {
+        let text = |file: &str| text(&entry.path().join(file));
+        let Some((parent, ticks)) = text("stat").and_then(|s| parse_stat(&s)) else {
             continue;
         };
         parents.insert(pid, parent);
         let app = app_of(&bytes("environ"), &bytes("cmdline"), &known.packages);
         let app = app.map(Part::App);
-        let group = text("cgroup").ok().and_then(|s| part_of(&s));
+        let group = text("cgroup").and_then(|s| part_of(&s));
         if let (Some(app), Some(unit @ Part::Unit(_))) = (&app, &group) {
             owners.insert(unit.clone(), app.clone());
         }
         let Some(part) = app.or(group) else { continue };
-        let pages = text("statm").ok().and_then(|s| parse_statm_pages(&s));
+        let pages = text("statm").and_then(|s| parse_statm_pages(&s));
         all.push(Process {
             pid,
             part,
@@ -199,7 +213,7 @@ pub fn runs((pid, started): Id) -> bool {
 
 /// (`None` too if only its parent has still to take note of its end.)
 fn group_and_start(pid: u32) -> Option<(u32, u64)> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let stat = text(Path::new(&format!("/proc/{pid}/stat")))?;
     let f: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
     // After ")": state(0) ppid(1) group(2) … start(19).
     let over = ["Z", "X"].contains(f.first()?);
@@ -345,6 +359,20 @@ mod tests {
         assert!(processes(&proc.0.path().join("none"), &known).is_empty());
     }
 
+    /// The kernel cuts names at 15 bytes, also in the middle of a character.
+    #[test]
+    fn a_name_that_is_cut_hides_no_program() {
+        let proc = Proc(TempDir::new("programs-names"));
+        proc.add(7, 1, "CATOSTV_APP_ID=lutris", "wine", "/init.scope");
+        let stat = [
+            &b"7 (Die Schlacht V\xc3"[..],
+            b") S 1 1 1 0 0 -1 0 0 0 0 7 3 0 0 20 0",
+        ];
+        std::fs::write(proc.0.path().join("7/stat"), stat.concat()).unwrap();
+        let lutris = Part::App("lutris".into());
+        assert_eq!(proc.parts(&Known::default()), [(7, lutris)]);
+    }
+
     #[test]
     fn units_say_which_app_is_in_them() {
         for (unit, app) in [
@@ -397,6 +425,7 @@ mod tests {
             })
         };
         assert!(there(3), "the script and two it has started");
+        assert_eq!(mark(app.id()), Some(id.clone()));
         // The script ends neither when asked nor without its children …
         assert!(close(&part, &known));
         assert!(there(2), "the script, and the next one it has started");

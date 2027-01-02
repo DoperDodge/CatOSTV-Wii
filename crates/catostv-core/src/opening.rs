@@ -62,6 +62,10 @@ pub struct Started {
     start: Start,
     /// It has had a window.
     window: bool,
+    /// One is there, since then.
+    here: Option<Instant>,
+    /// … or was, before the last one went.
+    came: Option<Instant>,
     /// One that fills the TV is there, since then.
     fills: Option<Instant>,
     /// … or has been.
@@ -75,6 +79,8 @@ impl Started {
             at,
             start,
             window: false,
+            here: None,
+            came: None,
             fills: None,
             settled: false,
         }
@@ -84,6 +90,8 @@ impl Started {
     pub fn look(&mut self, open: &[Open], now: Instant) {
         let mut its = open.iter().filter(|o| o.app == self.app).peekable();
         self.window |= its.peek().is_some();
+        self.here = its.peek().map(|_| self.here.unwrap_or(now));
+        self.came = self.here.or(self.came);
         if its.any(|o| o.window.maximized || o.window.fullscreen) {
             let since = *self.fills.get_or_insert(now);
             self.settled |= now.duration_since(since) >= SETTLED;
@@ -98,15 +106,64 @@ impl Started {
         age < YOUNG || !self.window && age < self.start.limit()
     }
 
-    /// Its last window is gone. `by_hand`: somebody has just pressed or moved
+    /// Its last window is gone. `press`: so long ago somebody has pressed
     /// something, and may well have closed it.
-    pub fn last_window_gone(&self, by_hand: bool, now: Instant) -> Then {
+    pub fn last_window_gone(&self, press: Option<Duration>, now: Instant) -> Then {
+        // (Before its window was there it was the press that has started it.)
+        let since = self.came.map(|t| now.saturating_duration_since(t));
+        let by_hand = press.is_some_and(|ago| since.is_none_or(|t| ago <= t));
         match (self.settled, by_hand) {
             (false, false) => Then::Picture,
             (false, true) => Then::HomeFirst,
             (true, false) if self.is_young(now) => Then::HomeFirst,
             (true, _) => Then::Home,
         }
+    }
+}
+
+/// What was started a moment ago. Nobody may know what its window is called.
+#[derive(Debug, Clone, Default)]
+pub struct Starting {
+    last: Option<Started>,
+    /// A hidden app that was started before that and has no window yet: the
+    /// next one may be its, and then nobody must see it in Recents.
+    overtaken: Option<Started>,
+}
+
+impl Starting {
+    pub fn add(&mut self, new: Started, hidden: impl Fn(&str) -> bool) {
+        let before = self.last.take();
+        let waits = before.filter(|b| !b.window && b.app != new.app && hidden(&b.app));
+        self.overtaken = waits.or(self.overtaken.take().filter(|o| o.app != new.app));
+        self.last = Some(new);
+    }
+
+    /// This app runs no more.
+    pub fn ended(&mut self, app: &str) {
+        for s in [&mut self.last, &mut self.overtaken] {
+            s.take_if(|s| s.app == app);
+        }
+    }
+
+    pub fn look(&mut self, open: &[Open], now: Instant) {
+        for s in [&mut self.last, &mut self.overtaken].into_iter().flatten() {
+            s.look(open, now);
+        }
+        self.overtaken.take_if(|o| o.window || !o.is_young(now));
+    }
+
+    pub fn of(&self, app: &str) -> Option<&Started> {
+        self.last.as_ref().filter(|s| s.app == app)
+    }
+
+    /// For [`crate::desk::Now`].
+    pub fn last(&self, now: Instant) -> Option<&str> {
+        let last = self.last.as_ref().filter(|s| s.is_young(now));
+        last.map(|s| s.app.as_str())
+    }
+
+    pub fn overtaken(&self) -> Option<&str> {
+        self.overtaken.as_ref().map(|s| s.app.as_str())
     }
 }
 
@@ -172,6 +229,13 @@ mod tests {
         Duration::from_secs(n)
     }
 
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// Somebody presses something right now.
+    const PRESS: Option<Duration> = Some(Duration::ZERO);
+
     #[test]
     fn the_first_start_of_an_app_may_take_minutes() {
         // 500 MB through a slow line.
@@ -202,9 +266,27 @@ mod tests {
         steam.look(&[window(STEAM, false)], t + secs(500));
         steam.look(&[], t + secs(501));
         let now = t + secs(501);
-        assert_eq!(steam.last_window_gone(false, now), Then::Picture);
+        assert_eq!(steam.last_window_gone(None, now), Then::Picture);
         // Somebody pressed something: closed it, or signed in.
-        assert_eq!(steam.last_window_gone(true, now), Then::HomeFirst);
+        assert_eq!(steam.last_window_gone(PRESS, now), Then::HomeFirst);
+    }
+
+    /// The press that has started the app is not one that closes its picture.
+    #[test]
+    fn only_a_press_since_a_window_came_can_have_closed_it() {
+        let t = Instant::now();
+        let mut kodi = Started::new("kodi", t, Start::Usual);
+        kodi.look(&[], t + ms(500));
+        kodi.look(&[window("kodi", false)], t + ms(1000));
+        kodi.look(&[], t + ms(1700));
+        let gone = |ago| kodi.last_window_gone(Some(ms(ago)), t + ms(1800));
+        assert_eq!(gone(1700), Then::Picture);
+        assert_eq!(gone(300), Then::HomeFirst);
+        // The next one has a while of its own.
+        kodi.look(&[window("kodi", false)], t + ms(2500));
+        let gone = |ago| kodi.last_window_gone(Some(ms(ago)), t + ms(3000));
+        assert_eq!(gone(700), Then::Picture);
+        assert_eq!(gone(200), Then::HomeFirst);
     }
 
     #[test]
@@ -216,11 +298,11 @@ mod tests {
         steam.look(&[], t + secs(20));
         // A launcher that makes room for its game.
         let now = t + secs(20);
-        assert_eq!(steam.last_window_gone(false, now), Then::HomeFirst);
+        assert_eq!(steam.last_window_gone(None, now), Then::HomeFirst);
         // Closed with the X: that is what somebody wanted.
-        assert_eq!(steam.last_window_gone(true, now), Then::Home);
+        assert_eq!(steam.last_window_gone(PRESS, now), Then::Home);
         let now = t + secs(900);
-        assert_eq!(steam.last_window_gone(false, now), Then::Home);
+        assert_eq!(steam.last_window_gone(None, now), Then::Home);
     }
 
     #[test]
@@ -238,5 +320,37 @@ mod tests {
         let again = Seen::load(path);
         assert!(again.has(STEAM) && again.has("firefox") && !again.has("fire"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_hidden_app_is_remembered_until_it_has_a_window() {
+        let t = Instant::now();
+        let hidden = |app: &str| app == "diary";
+        let started = |app: &str| Started::new(app, t, Start::Usual);
+        let mut s = Starting::default();
+        s.add(started("steam"), hidden);
+        s.add(started("diary"), hidden);
+        assert_eq!((s.last(t), s.overtaken()), (Some("diary"), None));
+        s.add(started("firefox"), hidden);
+        assert_eq!((s.last(t), s.overtaken()), (Some("firefox"), Some("diary")));
+        s.look(&[window("firefox", true)], t);
+        assert_eq!(s.overtaken(), Some("diary"));
+        // An app that has ended has no window to wait for.
+        let mut ended = s.clone();
+        ended.ended("firefox");
+        assert_eq!((ended.last(t), ended.overtaken()), (None, Some("diary")));
+        ended.ended("diary");
+        assert_eq!(ended.overtaken(), None);
+        // Nor has one that doesn't come.
+        let mut late = s.clone();
+        late.look(&[], t + YOUNG);
+        assert_eq!((late.last(t + YOUNG), late.overtaken()), (None, None));
+        s.look(&[window("diary", true)], t);
+        assert_eq!(s.overtaken(), None);
+        // Opened once more, it is simply the last one.
+        s.add(started("diary"), hidden);
+        s.add(started("firefox"), hidden);
+        s.add(started("diary"), hidden);
+        assert_eq!((s.last(t), s.overtaken()), (Some("diary"), None));
     }
 }

@@ -13,6 +13,7 @@
 //! Just enough of the X11 protocol for that, without a library.
 
 use crate::error::{Error, Result};
+use crate::programs;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -123,6 +124,8 @@ pub struct Window {
     pub class: String,
     pub title: String,
     pub pid: Option<u32>,
+    /// The app that has started it ([`programs::mark`]).
+    pub app: Option<String>,
     /// The one size it is made for.
     pub fixed: Option<(i32, i32)>,
     /// Older programs don't say.
@@ -139,7 +142,11 @@ pub struct Window {
 /// The windows there are now, the oldest first. Only while the server runs
 /// ([`is_running`]).
 pub fn windows() -> Result<Vec<Window>> {
-    windows_on(connect()?)
+    let mut all = windows_on(connect()?)?;
+    for w in &mut all {
+        w.app = w.pid.and_then(programs::mark);
+    }
+    Ok(all)
 }
 
 /// Move a window, as the program it belongs to would. The compositor has the
@@ -189,6 +196,7 @@ fn windows_on(s: UnixStream) -> Result<Vec<Window>> {
                 class: text(class.split(|b| *b == 0).nth(1).unwrap_or_default()),
                 title: text(title.split(|b| *b == 0).next().unwrap_or_default()),
                 pid: resources.and_then(|r| x.process(r, id).ok().flatten()),
+                app: None,
                 fixed: fixed(&hints),
                 // The one it would like best comes first.
                 kind: kinds.iter().find_map(|k| called(&x.name(*k).ok()?)),
@@ -643,6 +651,7 @@ mod tests {
             class: "steam".into(),
             title: "Steam – Anmelden".into(),
             pid: Some(4711),
+            app: None,
             fixed: Some((700, 440)),
             kind: Some(Kind::Normal),
             belongs: false,

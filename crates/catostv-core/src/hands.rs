@@ -8,10 +8,11 @@
 //! keyboard is to open or close.
 
 use crate::ipc;
+use crate::power::boot_seconds;
 use crate::wiimote::seat::Id;
 use std::io;
 use std::os::unix::net::UnixDatagram;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const AGAIN: Duration = Duration::from_millis(500);
@@ -154,9 +155,57 @@ pub fn tell(news: &News) -> io::Result<()> {
     Ok(())
 }
 
+/// A button of a Wii Remote goes down. Only when that was is kept.
+///
+/// A hand moves all the time. So the compositor can't tell whether somebody
+/// does something while it is there ([`crate::idle`]).
+pub fn pressed() {
+    let _ = press_in(&pressed_path());
+}
+
+/// So long ago a button went down last.
+pub fn last_press() -> Option<Duration> {
+    last_press_in(&pressed_path())
+}
+
+fn pressed_path() -> PathBuf {
+    crate::env::runtime_dir().join("catostv-wii-pressed")
+}
+
+fn press_in(file: &Path) -> Option<()> {
+    let now = boot_seconds()?;
+    std::fs::write(file, format!("{now}\n")).ok()
+}
+
+fn last_press_in(file: &Path) -> Option<Duration> {
+    let then: f64 = std::fs::read_to_string(file).ok()?.trim().parse().ok()?;
+    let ago = boot_seconds()? - then;
+    let known = then >= 0.0 && ago >= 0.0;
+    known.then(|| Duration::from_secs_f64(ago))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn it_is_known_when_a_button_went_down() {
+        let dir = crate::testutil::TempDir::new("pressed");
+        let file = dir.path().join("pressed");
+        assert_eq!(last_press_in(&file), None);
+        std::fs::write(&file, "1.5\n").unwrap();
+        let long = last_press_in(&file).unwrap();
+        press_in(&file).unwrap();
+        let ago = last_press_in(&file).unwrap();
+        assert!(
+            ago < Duration::from_secs(1) && ago < long,
+            "{ago:?} {long:?}"
+        );
+        for odd in ["", "x", "1e99", "-3", "NaN"] {
+            std::fs::write(&file, odd).unwrap();
+            assert_eq!(last_press_in(&file), None, "{odd}");
+        }
+    }
 
     #[test]
     fn what_is_told_is_understood() {

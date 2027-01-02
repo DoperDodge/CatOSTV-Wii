@@ -1,10 +1,18 @@
 One press starts a game, as everywhere on the TV.
 
 diff --git a/Source/Core/DolphinQt/GameList/GameList.cpp b/Source/Core/DolphinQt/GameList/GameList.cpp
-index 483a35b..bf88a53 100644
+index 483a35b..2ad90ec 100644
 --- a/Source/Core/DolphinQt/GameList/GameList.cpp
 +++ b/Source/Core/DolphinQt/GameList/GameList.cpp
-@@ -136,8 +136,9 @@ GameList::GameList(QWidget* parent) : QStackedWidget(parent), m_model(this)
+@@ -32,6 +32,7 @@
+ #include <QInputDialog>
+ #include <QKeyEvent>
+ #include <QLabel>
++#include <QLineEdit>
+ #include <QListView>
+ #include <QMap>
+ #include <QMenu>
+@@ -136,8 +137,9 @@ GameList::GameList(QWidget* parent) : QStackedWidget(parent), m_model(this)
    if (Settings::GetQSettings().contains(QStringLiteral("gridview/scale")))
      m_model.SetScale(Settings::GetQSettings().value(QStringLiteral("gridview/scale")).toFloat());
  
@@ -16,7 +24,7 @@ index 483a35b..bf88a53 100644
    connect(&m_model, &QAbstractItemModel::rowsInserted, this, &GameList::ConsiderViewChange);
    connect(&m_model, &QAbstractItemModel::rowsRemoved, this, &GameList::ConsiderViewChange);
    connect(&m_model, &QAbstractItemModel::rowsInserted, this, &GameList::UpdateGameCount);
-@@ -306,8 +307,9 @@ void GameList::UpdateColumnVisibility()
+@@ -306,8 +308,9 @@ void GameList::UpdateColumnVisibility()
  void GameList::MakeEmptyView()
  {
    const QString refreshing_msg = tr("Refreshing...");
@@ -28,21 +36,56 @@ index 483a35b..bf88a53 100644
  
    m_empty = new QLabel(this);
    m_empty->setText(refreshing_msg);
-@@ -984,12 +986,30 @@ void GameList::ConsiderViewChange()
+@@ -316,12 +319,8 @@ void GameList::MakeEmptyView()
+ 
+   auto event_filter = new DoubleClickEventFilter{m_empty};
+   m_empty->installEventFilter(event_filter);
+-  connect(event_filter, &DoubleClickEventFilter::doubleClicked, [this] {
+-    auto current_dir = QDir::currentPath();
+-    auto dir = DolphinFileDialog::getExistingDirectory(this, tr("Select a Directory"), current_dir);
+-    if (!dir.isEmpty())
+-      Settings::Instance().AddPath(dir);
+-  });
++  connect(event_filter, &DoubleClickEventFilter::doubleClicked, this, &GameList::ChooseFolder);
++  m_empty->setFocusPolicy(Qt::StrongFocus);
+ 
+   QSizePolicy size_policy{m_empty->sizePolicy()};
+   size_policy.setRetainSizeWhenHidden(true);
+@@ -334,6 +333,8 @@ void GameList::MakeEmptyView()
+   connect(&Settings::Instance(), &Settings::GameListRefreshCompleted, this, [this, empty_msg] {
+     m_empty->setText(empty_msg);
+     m_empty->setEnabled(true);
++    if (currentWidget() == m_empty)
++      TakeFocus();
+   });
+ }
+ 
+@@ -984,12 +985,41 @@ void GameList::ConsiderViewChange()
        setCurrentWidget(m_list);
      else
        setCurrentWidget(m_grid);
-+
-+    // CatosTV: the arrow keys go to the games, unless something else has them.
-+    const QWidget* const focused = window()->focusWidget();
-+    if (!focused || !focused->isVisibleTo(window()))
-+      currentWidget()->setFocus();
++    TakeFocus();
    }
    else
    {
      setCurrentWidget(m_empty);
    }
  }
++
++void GameList::TakeFocus()
++{
++  // CatosTV: a remote's arrows and A go to the games, unless somebody is typing.
++  if (qobject_cast<QLineEdit*>(window()->focusWidget()) == nullptr)
++    currentWidget()->setFocus();
++}
++
++void GameList::ChooseFolder()
++{
++  auto current_dir = QDir::currentPath();
++  auto dir = DolphinFileDialog::getExistingDirectory(this, tr("Select a Directory"), current_dir);
++  if (!dir.isEmpty())
++    Settings::Instance().AddPath(dir);
++}
 +
 +void GameList::OnPressed()
 +{
@@ -59,8 +102,19 @@ index 483a35b..bf88a53 100644
  void GameList::keyPressEvent(QKeyEvent* event)
  {
    if (event->key() == Qt::Key_Return && GetSelectedGame() != nullptr)
+@@ -999,6 +1029,10 @@ void GameList::keyPressEvent(QKeyEvent* event)
+     else
+       emit GameSelected();
+   }
++  else if (event->key() == Qt::Key_Return && currentWidget() == m_empty)
++  {
++    ChooseFolder();
++  }
+   else
+   {
+     QStackedWidget::keyPressEvent(event);
 diff --git a/Source/Core/DolphinQt/GameList/GameList.h b/Source/Core/DolphinQt/GameList/GameList.h
-index 0c00811..a879dc4 100644
+index 0c00811..ab97ef5 100644
 --- a/Source/Core/DolphinQt/GameList/GameList.h
 +++ b/Source/Core/DolphinQt/GameList/GameList.h
 @@ -5,6 +5,7 @@
@@ -71,15 +125,17 @@ index 0c00811..a879dc4 100644
  #include <QStackedWidget>
  
  #include "DolphinQt/GameList/GameListModel.h"
-@@ -90,6 +91,7 @@ private:
+@@ -90,6 +91,9 @@ private:
    void ZoomOut();
  
    void OnHeaderViewChanged();
 +  void OnPressed();
++  void ChooseFolder();
++  void TakeFocus();
    void OnSectionResized(int index, int, int);
  
    void MakeListView();
-@@ -113,4 +115,6 @@ private:
+@@ -113,4 +117,6 @@ private:
  
  protected:
    void keyPressEvent(QKeyEvent* event) override;

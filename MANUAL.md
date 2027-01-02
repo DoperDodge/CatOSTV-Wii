@@ -221,7 +221,7 @@ while the app is open, turns it on or off for that app for good. The hand of a
 ## What Store apps may use
 
 Every app from the Store comes with a list of what it may use, made by the people who made
-the app. Hold OK on it and choose **Permissions** to see and change that: the internet, your
+the app. Hold OK on it (on Home, then press Down) and choose **Permissions** to see and change that: the internet, your
 files, USB drives, controllers and other devices, sound, and Bluetooth. OK goes through the
 choices. A change counts from the next start of the app.
 
@@ -404,13 +404,15 @@ taps and clicks, or acts as a game controller.
 you have connected to it. There are no games in CatosTV: copy your own, made from discs you
 own, into **Games** in your home folder (**Files** can do that from a USB drive).
 
-- **In Dolphin's menus** the hand works as everywhere. One press starts a game.
+- **In Dolphin's menus** the hand works as everywhere, and so does the D-pad in the list of
+  games. One press starts a game.
 - **In a Wii game** the remote is the game's: pointer, motion, Nunchuk, Classic
   Controller, speaker and rumble. You don't connect anything again. Player 1 is whoever has the first
   light.
 - **Out of a game**: hold **Home** for a moment. The game waits, and Quick settings open over
   it. **End game** leads back to your games, **Close** ends Dolphin, and **B** goes on
-  playing. A short press on Home opens the Wii's own Home menu, if the game has one.
+  playing. The D-pad and A always work there. The hand is there only in games that use the
+  pointer. A short press on Home opens the Wii's own Home menu, if the game has one.
 - **GameCube games** see a Wii Remote as a controller. Held sideways: **2** is A, **1** is B, **A** is X, the
   trigger is Y, **+** is Start, and the D-pad is the stick (the D-pad itself while **−** is held). With a
   Nunchuk its stick is the stick, **Z** is L and **C** is R. A Classic Controller has everything
@@ -418,7 +420,8 @@ own, into **Games** in your home folder (**Files** can do that from a USB drive)
 - **Where the sensor bar is** comes from **Settings → Wii Remote**.
 
 **If you had the Dolphin from the Store**: it moves in by itself after the update. Saves,
-settings and game folders are copied and compared first, and only then is the old one removed. Its
+settings and game folders are copied and compared first, and only then is the old one removed.
+The **Games** folder is searched as well from then on. The old one's
 own folder stays on the disk as a second copy (`~/.var/app/org.DolphinEmu.dolphin-emu`).
 
 Dolphin is free software (GPL 2 or later). What CatosTV changes in it, and how it is

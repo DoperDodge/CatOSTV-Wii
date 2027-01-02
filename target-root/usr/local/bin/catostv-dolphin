@@ -208,11 +208,19 @@ def first_start():
     pads = config / "GCPadNew.ini"
     if not pads.exists():
         put(pads, {f"GCPad{n + 1}": {k: v.format(n=n) for k, v in PAD.items()} for n in range(4)})
-    folders = ini(config / "Dolphin.ini")
-    if not folders.get("General", "ISOPath0", fallback=None):
+    # Where games are looked for. An empty list speaks of the Games folder.
+    general = ini(config / "Dolphin.ini")
+    n = 0
+    while folder := general.get("General", f"ISOPath{n}", fallback=""):
+        if Path(folder) == GAMES:
+            break
+        n += 1
+    else:
         GAMES.mkdir(exist_ok=True)
-        put(config / "Dolphin.ini", {"General": {
-            "ISOPaths": "1", "ISOPath0": str(GAMES), "RecursiveISOPaths": "True"}}, replace=True)
+        more = {"ISOPaths": str(n + 1), f"ISOPath{n}": str(GAMES)}
+        if n == 0:
+            more["RecursiveISOPaths"] = "True"
+        put(config / "Dolphin.ini", {"General": more}, replace=True)
     write(done, "")
 
 

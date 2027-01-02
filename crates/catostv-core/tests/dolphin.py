@@ -79,7 +79,7 @@ class Dolphin(unittest.TestCase):
         ini = d.ini(d.CONFIG / "dolphin-emu/Dolphin.ini")
         self.assertEqual(ini["Interface"]["ConfirmStop"], "False")
         self.assertEqual(ini["General"]["ISOPath0"], str(d.GAMES))
-        self.assertTrue(d.GAMES.is_dir())
+        self.assertTrue(self.d.GAMES.is_dir())
         remotes = d.ini(d.CONFIG / "dolphin-emu/WiimoteNew.ini")
         self.assertEqual([remotes[f"Wiimote{n}"]["Source"] for n in range(1, 5)], ["2"] * 4)
         pads = d.ini(d.CONFIG / "dolphin-emu/GCPadNew.ini")
@@ -132,6 +132,10 @@ class Dolphin(unittest.TestCase):
         ini = self.d.ini(self.home / config / "Dolphin.ini")
         self.assertEqual(ini["General"]["ISOPath0"], f"{self.home}/Downloads/Wii games")
         self.assertEqual(ini["General"]["ISOPath1"], "/media/stick")
+        # The one that the empty list speaks of.
+        self.assertEqual(ini["General"]["ISOPath2"], str(self.d.GAMES))
+        self.assertEqual(ini["General"]["ISOPaths"], "3")
+        self.assertTrue(self.d.GAMES.is_dir())
         self.assertEqual(ini["General"]["NANDRootPath"], f"{self.home}/{share}/Wii")
         # Own choices stay, but the remotes are the real ones now.
         self.assertEqual(ini["Display"]["Fullscreen"], "False")

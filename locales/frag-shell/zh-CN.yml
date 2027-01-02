@@ -307,6 +307,7 @@
 # ---- 屏幕键盘 ----
 "space": "空格"
 "next": "下一项"
+"tab": "Tab"
 "Performance display": "性能显示"
 "What the processor and the graphics chip do, over every app": "在所有应用上方显示处理器和显卡的占用"
 "Processor": "处理器"

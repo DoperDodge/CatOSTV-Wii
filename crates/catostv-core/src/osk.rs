@@ -38,6 +38,10 @@ pub enum KeyKind {
     Next,
     Enter,
     Move,
+    /// Only in a terminal. Ctrl waits for the letter it is for.
+    Escape,
+    Ctrl,
+    Arrow(Edge),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,14 +83,26 @@ pub enum OskEvent {
     Unhandled,
 }
 
+/// What is typed into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum For {
+    /// A box of CatosTV's own.
+    Field,
+    /// Another program: the last row has what a real keyboard is used for
+    /// there.
+    App,
+    /// A command line: the digits are with the symbols, and give way to what
+    /// is needed all the time.
+    Terminal,
+}
+
 /// The keys, and which of them has the focus.
 #[derive(Debug, Clone)]
 pub struct Keys {
     page: Page,
     row: usize,
     col: usize,
-    /// Over the apps: the last row has what a real keyboard is used for there.
-    apps: bool,
+    used: For,
     /// Label for the Done key ("Connect", "Search", ...).
     done_label: String,
 }
@@ -97,7 +113,7 @@ impl Keys {
             page: Page::Lower,
             row: 1,
             col: 0,
-            apps: false,
+            used: For::Field,
             done_label: done_label.into(),
         }
     }
@@ -105,9 +121,15 @@ impl Keys {
     /// For typing into other programs.
     pub fn for_apps() -> Self {
         Self {
-            apps: true,
+            used: For::App,
             ..Self::new("Done")
         }
+    }
+
+    /// The program in front is a terminal, or is none.
+    pub fn in_terminal(&mut self, terminal: bool) {
+        self.used = if terminal { For::Terminal } else { For::App };
+        self.set_focus(self.row, self.col);
     }
 
     pub fn page(&self) -> Page {
@@ -141,6 +163,23 @@ impl Keys {
                 })
                 .collect()
         };
+        let commands = || {
+            let special = [
+                (KeyKind::Escape, "esc"),
+                (KeyKind::Ctrl, "ctrl"),
+                (KeyKind::Arrow(Edge::Left), "left"),
+                (KeyKind::Arrow(Edge::Down), "down"),
+                (KeyKind::Arrow(Edge::Up), "up"),
+                (KeyKind::Arrow(Edge::Right), "right"),
+            ]
+            .map(|(kind, label)| KeyCap {
+                kind,
+                label: label.into(),
+                width: 1,
+            });
+            let (first, arrows) = special.split_at(2);
+            [first, &chars("/|~*"), arrows].concat()
+        };
         let (r1, r2, r3, r4) = match self.page {
             Page::Lower => ("1234567890", "qwertyuiop", "asdfghjkl@", "zxcvbnm-_."),
             Page::Upper => ("1234567890", "QWERTYUIOP", "ASDFGHJKL@", "ZXCVBNM-_."),
@@ -156,13 +195,17 @@ impl Keys {
             "#+="
         };
         let done = self.done_label.as_str();
-        let special: &[(KeyKind, &str, u8)] = if self.apps {
+        let next = match self.used {
+            For::Terminal => "tab",
+            _ => "next",
+        };
+        let special: &[(KeyKind, &str, u8)] = if self.used != For::Field {
             &[
                 (KeyKind::Shift, shift, 1),
                 (KeyKind::Symbols, symbols, 1),
                 (KeyKind::Space, "space", 3),
                 (KeyKind::Erase, "delete", 1),
-                (KeyKind::Next, "next", 1),
+                (KeyKind::Next, next, 1),
                 (KeyKind::Enter, "enter", 1),
                 (KeyKind::Move, "move", 1),
                 (KeyKind::Done, done, 1),
@@ -181,13 +224,11 @@ impl Keys {
             label: label.into(),
             width,
         });
-        vec![
-            chars(r1),
-            chars(r2),
-            chars(r3),
-            chars(r4),
-            special.collect(),
-        ]
+        let first = match (self.used, self.page) {
+            (For::Terminal, Page::Lower | Page::Upper) => commands(),
+            _ => chars(r1),
+        };
+        vec![first, chars(r2), chars(r3), chars(r4), special.collect()]
     }
 
     /// Where the keys are when they are `w` wide: left, top, width, height.
@@ -488,6 +529,29 @@ fn nearest_col(from: &[KeyCap], from_col: usize, to: &[KeyCap]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminal_has_the_keys_of_a_command_line() {
+        let mut keys = Keys::for_apps();
+        keys.set_focus(4, 7);
+        keys.in_terminal(true);
+        let labels = |keys: &Keys, row: usize| -> Vec<String> {
+            keys.rows()[row].iter().map(|k| k.label.clone()).collect()
+        };
+        let first = "esc ctrl / | ~ * left down up right";
+        assert_eq!(labels(&keys, 0).join(" "), first);
+        assert_eq!(labels(&keys, 4)[4], "tab");
+        keys.shift();
+        assert_eq!(labels(&keys, 0).join(" "), first, "with capitals, too");
+        // The digits are with the symbols.
+        keys.set_focus(4, 1);
+        assert_eq!(keys.press(), KeyKind::Symbols);
+        assert_eq!(labels(&keys, 0).concat(), "1234567890");
+        keys.in_terminal(false);
+        keys.shift();
+        assert_eq!(labels(&keys, 0).concat(), "1234567890");
+        assert_eq!(labels(&keys, 4)[4], "next");
+    }
 
     #[test]
     fn every_row_fills_the_grid() {

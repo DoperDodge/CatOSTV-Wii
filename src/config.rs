@@ -90,7 +90,7 @@ mod tests {
         std::fs::write(&p, "[[app]]\nname = \"Mine\"\ncommand = \"mine\"").unwrap();
         let (apps, warnings) = load_apps(&p);
         let names: Vec<_> = apps.iter().map(|a| a.name.as_str()).collect();
-        assert_eq!(names, ["Mine", "Dolphin Emulator"]);
+        assert_eq!(names, ["Mine", "Dolphin Emulator", "Terminal"]);
         assert!(warnings.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }

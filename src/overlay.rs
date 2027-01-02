@@ -17,7 +17,7 @@ use crate::raster::{Area, Painting, Raster};
 use catostv_core::Result;
 use catostv_core::hands::{self, FORGOTTEN, News};
 use catostv_core::outputs::Output;
-use catostv_core::overlay::{Board, Event, LEFT, Overlay, Picture, Spec, Sprite, TOP};
+use catostv_core::overlay::{BOTTOM, Board, Event, LEFT, Overlay, Picture, Spec, Sprite, TOP};
 use catostv_core::typing::Typing;
 use catostv_core::wiimote::seat::Id;
 use eframe::egui::epaint::ClippedPrimitive;
@@ -339,6 +339,8 @@ pub struct Stage {
     on: bool,
     /// Something is to be shown that is not on the screen yet.
     due: bool,
+    /// What keeps a terminal from under the keyboard, and where.
+    room: Option<(Board, (Output, bool, i32))>,
     /// When something about the hands changes by itself.
     next: Option<f64>,
     /// It looks for the pointer until then.
@@ -357,6 +359,7 @@ impl Stage {
             tables: Vec::new(),
             on: true,
             due: false,
+            room: None,
             next: None,
             seeks: None,
         }
@@ -408,20 +411,21 @@ impl Stage {
         for event in self.overlay.events()? {
             match event {
                 Event::Ready(board) => {
+                    // The surface itself is one pixel nobody sees.
+                    let nothing = Picture {
+                        w: 1,
+                        h: 1,
+                        pixels: &[[0; 4]],
+                        size: (1, 1),
+                        changed: (0, 0, 1, 1),
+                    };
                     if let Some(t) = self.tables.iter_mut().find(|t| t.board == board) {
                         t.ready = true;
-                        // The surface itself is one pixel nobody sees.
-                        self.overlay.draw(
-                            board,
-                            &Picture {
-                                w: 1,
-                                h: 1,
-                                pixels: &[[0; 4]],
-                                size: (1, 1),
-                                changed: (0, 0, 1, 1),
-                            },
-                        )?;
+                        self.overlay.draw(board, &nothing)?;
                         self.due = true;
+                    } else if self.room.as_ref().is_some_and(|r| r.0 == board) {
+                        self.overlay.draw(board, &nothing)?;
+                        self.overlay.show(board)?;
                     }
                 }
                 Event::Beat(board) => {
@@ -432,6 +436,7 @@ impl Stage {
                 Event::Closed(board) => {
                     self.overlay.remove_board(board)?;
                     self.tables.retain(|t| t.board != board);
+                    self.room.take_if(|r| r.0 == board);
                     self.panel.lost(board);
                     self.corner.lost(board);
                     self.due = true;
@@ -477,6 +482,7 @@ impl Stage {
             self.overlay.stop_seeking()?;
         }
         self.panel.work(self.overlay.layout(), now)?;
+        self.make_room()?;
         let waits = |t: &Table| t.beat.is_some_and(|b| now - b < OVERDUE);
         if !self.due || self.tables.iter().any(waits) {
             return Ok(());
@@ -514,6 +520,28 @@ impl Stage {
             .reduce(f64::min);
         self.due |= moving;
         Ok(())
+    }
+
+    /// A terminal ends where its keyboard begins.
+    fn make_room(&mut self) -> Result<()> {
+        let wanted = self.panel.room(self.overlay.layout());
+        if self.room.as_ref().map(|r| &r.1) == wanted.as_ref() {
+            return Ok(());
+        }
+        let before = self.room.take();
+        if let Some((o, top, room)) = wanted {
+            let board = self.overlay.board(&Spec {
+                display: &o.name,
+                name: "catostv-room",
+                size: (1, 1),
+                at: if top { TOP } else { BOTTOM },
+                solid: false,
+                room,
+            })?;
+            self.room = Some((board, (o, top, room)));
+        }
+        // (After the new one, so that the window doesn't grow in between.)
+        before.map_or(Ok(()), |r| self.overlay.remove_board(r.0))
     }
 
     /// The display a hand is on.
@@ -554,6 +582,7 @@ impl Stage {
                 size: (1, 1),
                 at: TOP | LEFT,
                 solid: false,
+                room: 0,
             })?;
             self.tables.push(Table {
                 board,

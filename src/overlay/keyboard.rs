@@ -271,6 +271,17 @@ impl Panel {
         }
     }
 
+    /// The room the program in front is to leave: at which end of which
+    /// display, and how much (logical pixels).
+    pub fn room(&self, layout: &Layout) -> Option<(Output, bool, i32)> {
+        let place = self.rules.place().filter(|_| self.rules.needs_room())?;
+        let o = layout.choose(&place.display)?;
+        let h = f64::from(o.h);
+        let [_, y, _, kh] = place.on(o.w.into(), h, self.inset);
+        let high = if place.top { y + kh } else { h - y };
+        Some((o.clone(), place.top, high.ceil() as i32))
+    }
+
     // ----------------------------------------------------------- work
 
     /// What is due, and everything that has to be done because of the news.
@@ -288,6 +299,7 @@ impl Panel {
             let Some(t) = &mut self.typing else { continue };
             match d {
                 Do::Write(c) => t.write(c)?,
+                Do::WithCtrl(c) => t.with_ctrl(c)?,
                 Do::Press(code) => t.press(number(code, uinput::front()))?,
                 Do::Pass(code, down) => t.pass(code, down)?,
                 Do::Modifiers(state) => t.modifiers(state)?,

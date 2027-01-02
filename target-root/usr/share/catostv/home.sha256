@@ -2,6 +2,7 @@
 bb3a8b37b0bc8bc78cbc4bb81331298941d9471ebac0b6ff84dae6e48bdfecf8  .config/catostv/apps.toml
 d944ea1cede63548d47c00854f313203f930442e042bc8120a7bcce302e2ae97  .config/catostv/apps.toml
 ed776fc47688fe57700add52ddc3c0a34db6d8fda2610a78f035ea04ee607758  .config/catostv/apps.toml
+fd1d8f4f6ae8c4ab65f7c188a4632b276b811637183f416626f623a1a4e0a099  .config/catostv/apps.toml
 32d1293446ba59cc423a03cc6d174661b13644f8814e943707df6bf734f53e94  .config/catostv/catfyn-input.conf
 d5680138e599df7d4f81645ec31a6b19143c4f97a2109daa6181bbbe9c0dba5f  .config/catostv/catfyn-input.conf
 17e1eca21530efb20bde778b4d8fcbe41634c703434a168c1108ff774a084da7  .config/catostv/catfyn-osd.lua

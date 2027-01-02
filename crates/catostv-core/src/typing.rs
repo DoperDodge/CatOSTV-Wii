@@ -27,13 +27,15 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
+pub const KEY_ESC: u16 = 1;
 pub const KEY_BACKSPACE: u16 = 14;
 pub const KEY_TAB: u16 = 15;
 pub const KEY_ENTER: u16 = 28;
 const KEY_KPENTER: u16 = 96;
-const KEY_LEFTSHIFT: u16 = 42;
-/// Shift in `modifiers`: the first of the eight every key map has.
-const SHIFT: u32 = 1;
+/// Shift and Ctrl: the keys, and what they are in `modifiers`: the first and
+/// the third of the eight every key map has.
+const SHIFT: (u16, u32) = (42, 1);
+const CTRL: (u16, u32) = (29, 4);
 
 /// A US keyboard, put together by the compositor from the parts every system
 /// has.
@@ -53,14 +55,21 @@ const METHODS: &str = "zwp_input_method_manager_v2";
 /// new line.
 const HIDDEN: u32 = 0x40;
 const MULTILINE: u32 = 0x200;
+/// `content_purpose`.
+const TERMINAL: u32 = 13;
 
 /// What happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     /// A text box waits for text. Said again when something in it changed or
     /// somebody clicked into it once more. `lines`: of several lines;
-    /// `secret`: for a password.
-    Box { lines: bool, secret: bool },
+    /// `secret`: for a password; `terminal`: it is a command line, and waits
+    /// as long as that is in front.
+    Box {
+        lines: bool,
+        secret: bool,
+        terminal: bool,
+    },
     /// It does not any more.
     NoBox,
     /// A key of another keyboard, while they are held.
@@ -86,6 +95,7 @@ pub struct Typing {
     /// What the input method heard, and what it said of it.
     waits: bool,
     hint: u32,
+    purpose: u32,
     said: bool,
     grab: Option<u32>,
     /// What comes from there is writing ([`Event::Written`]).
@@ -128,6 +138,7 @@ impl Typing {
             method,
             waits: false,
             hint: 0,
+            purpose: 0,
             said: false,
             grab: None,
             written: false,
@@ -146,9 +157,9 @@ impl Typing {
             let word = |i: usize| rd_u32(&args, 4 * i).unwrap_or(0);
             if Some(obj) == self.method {
                 match op {
-                    0 => (self.waits, self.hint) = (true, 0),
+                    0 => (self.waits, self.hint, self.purpose) = (true, 0, 0),
                     1 => self.waits = false,
-                    4 => self.hint = word(0),
+                    4 => (self.hint, self.purpose) = (word(0), word(1)),
                     5 => events.extend(self.say()),
                     // There is another input method already.
                     6 => {
@@ -190,6 +201,7 @@ impl Typing {
             Some(Event::Box {
                 lines: self.hint & MULTILINE != 0,
                 secret: self.hint & HIDDEN != 0,
+                terminal: self.purpose == TERMINAL,
             })
         } else {
             before.then_some(Event::NoBox)
@@ -223,10 +235,10 @@ impl Typing {
 
     /// Press a key and let go of it.
     pub fn press(&mut self, code: u16) -> Result<()> {
-        self.press_with(code, false)
+        self.press_with(code, None)
     }
 
-    fn press_with(&mut self, code: u16, shift: bool) -> Result<()> {
+    fn press_with(&mut self, code: u16, with: Option<(u16, u32)>) -> Result<()> {
         let k = match self.ours {
             Some(k) => k,
             None => {
@@ -242,14 +254,14 @@ impl Typing {
             }
         };
         let hold = |held: u32| [held, 0, 0, 0].map(Arg::U);
-        if shift {
-            self.key(k, KEY_LEFTSHIFT, true)?;
-            self.conn.send(k, 2, &hold(SHIFT))?;
+        if let Some((key, held)) = with {
+            self.key(k, key, true)?;
+            self.conn.send(k, 2, &hold(held))?;
         }
         self.key(k, code, true)?;
         self.key(k, code, false)?;
-        if shift {
-            self.key(k, KEY_LEFTSHIFT, false)?;
+        if let Some((key, _)) = with {
+            self.key(k, key, false)?;
             self.conn.send(k, 2, &hold(0))?;
         }
         Ok(())
@@ -258,7 +270,15 @@ impl Typing {
     /// Type a character. One that a US keyboard does not have is left out.
     pub fn write(&mut self, c: char) -> Result<()> {
         match u8::try_from(c).ok().and_then(ascii_key) {
-            Some((code, shift)) => self.press_with(code, shift),
+            Some((code, shift)) => self.press_with(code, shift.then_some(SHIFT)),
+            None => Ok(()),
+        }
+    }
+
+    /// The character's key together with Ctrl.
+    pub fn with_ctrl(&mut self, c: char) -> Result<()> {
+        match u8::try_from(c).ok().and_then(ascii_key) {
+            Some((code, _)) => self.press_with(code, Some(CTRL)),
             None => Ok(()),
         }
     }
@@ -383,6 +403,7 @@ mod tests {
         t.write('A').unwrap();
         t.write('@').unwrap();
         t.write('ü').unwrap();
+        t.with_ctrl('c').unwrap();
         t.press(KEY_ENTER).unwrap();
         let (down, up) = ([(42, 1), (-1, 1)], [(42, 0), (-1, 0)]);
         let mut want = down.to_vec();
@@ -391,6 +412,7 @@ mod tests {
         want.extend(down);
         want.extend([(3, 1), (3, 0)]);
         want.extend(up);
+        want.extend([(29, 1), (-1, 4), (46, 1), (46, 0), (29, 0), (-1, 0)]);
         want.extend([(28, 1), (28, 0)]);
         assert_eq!(strokes(&tv.asked(), ours), want);
         assert!(tv.fds.is_empty(), "the same keyboard");
@@ -402,6 +424,7 @@ mod tests {
         let plain = Event::Box {
             lines: false,
             secret: false,
+            terminal: false,
         };
         // Nobody is anywhere yet.
         tv.send(method, 5, &[]);
@@ -413,6 +436,7 @@ mod tests {
         let secret = Event::Box {
             lines: false,
             secret: true,
+            terminal: false,
         };
         assert_eq!(t.events().unwrap(), [secret]);
         // Clicked into once more.
@@ -429,8 +453,21 @@ mod tests {
         let lines = Event::Box {
             lines: true,
             secret: false,
+            terminal: false,
         };
         assert_eq!(t.events().unwrap(), [lines, plain]);
+        // A command line; a box right after it is none.
+        tv.send(method, 0, &[]);
+        tv.send(method, 4, &[Arg::U(0), Arg::U(13)]);
+        tv.send(method, 5, &[]);
+        tv.send(method, 0, &[]);
+        tv.send(method, 5, &[]);
+        let terminal = Event::Box {
+            lines: false,
+            secret: false,
+            terminal: true,
+        };
+        assert_eq!(t.events().unwrap(), [terminal, plain]);
         tv.send(method, 1, &[]);
         tv.send(method, 5, &[]);
         tv.send(method, 5, &[]);

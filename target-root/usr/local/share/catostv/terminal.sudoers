@@ -1,0 +1,4 @@
+# sudo in the terminal on the TV, with the password from Settings → Debug →
+# Change password. Put in place with the first password of the user's own: the
+# one that Debug SSH starts with is known to everybody.
+catostv ALL=(ALL:ALL) ALL

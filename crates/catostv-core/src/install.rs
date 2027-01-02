@@ -138,6 +138,8 @@ pub const BASE_PACKAGES: &[&str] = &[
     "noto-fonts-cjk",
     "noto-fonts-emoji",
     "adwaita-cursors",
+    // The terminal (catostv-terminal)
+    "foot",
     // HDMI-CEC remote (cec-client)
     "libcec",
     // cec-ctl: TV volume over CEC once CatosTV's own is full

@@ -242,6 +242,7 @@
 "Off again after every restart": "每次重启后自动关闭"
 "Login": "登录"
 "Change password": "修改密码"
+"For SSH, and for sudo in the terminal": "用于 SSH，以及终端中的 sudo"
 "Restart the interface": "重启界面"
 "Android display relay": "安卓画面中继"
 "Graphics": "显卡"

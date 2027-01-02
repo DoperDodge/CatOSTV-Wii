@@ -17,6 +17,10 @@ if [[ "$mode" == boot ]]; then
   if [[ -e "$ALWAYS" ]]; then
     mode=always
   fi
+  # (For a password that is older than sudo in the terminal; see debug-password.)
+  if [[ -e "$PASSWORD_CHANGED" ]]; then
+    install -m 440 /usr/local/share/catostv/terminal.sudoers /etc/sudoers.d/92-catostv-terminal
+  fi
 fi
 case "$mode" in
   on|always)

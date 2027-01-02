@@ -280,6 +280,8 @@ pub fn validate(specs: Vec<AppSpec>) -> (Vec<AppEntry>, Vec<String>) {
 
 /// Starts CatosTV's own build of Dolphin (`dolphin/` in the repository).
 pub const DOLPHIN: &str = "catostv-dolphin";
+/// The TV's command line.
+pub const TERMINAL: &str = "catostv-terminal";
 
 /// Built-in registry used when `apps.toml` is missing, empty or invalid.
 /// Keep in sync with `target-root/home/catostv/.config/catostv/apps.toml`
@@ -330,6 +332,7 @@ pub fn default_specs() -> Vec<AppSpec> {
             "orange",
             FILES_COMMAND,
         ),
+        spec("Terminal", "Command line", "terminal", "violet", TERMINAL),
         // No browser apps: YouTube-in-a-browser was not
         // a good TV experience; YouTube comes from the Store / Android.
     ]
@@ -342,8 +345,11 @@ pub fn defaults() -> Vec<AppEntry> {
 /// An `apps.toml` with changes of the user's stays as it is when CatosTV is
 /// updated, so what came with the update is not in it.
 pub fn with_new_ones(mut apps: Vec<AppEntry>) -> Vec<AppEntry> {
-    if !apps.iter().any(|a| a.command == DOLPHIN) {
-        apps.extend(defaults().into_iter().filter(|a| a.command == DOLPHIN));
+    for new in defaults() {
+        let came_later = [DOLPHIN, TERMINAL].contains(&new.command.as_str());
+        if came_later && !apps.iter().any(|a| a.command == new.command) {
+            apps.push(new);
+        }
     }
     apps
 }
@@ -581,9 +587,9 @@ mod tests {
     fn defaults_are_valid_and_unique() {
         let (apps, warnings) = validate(default_specs());
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(apps.len(), 6);
+        assert_eq!(apps.len(), 7);
         let ids: std::collections::HashSet<_> = apps.iter().map(|a| a.id.clone()).collect();
-        assert_eq!(ids.len(), 6);
+        assert_eq!(ids.len(), 7);
         // A ready-made file manager.
         assert!(apps.iter().any(|a| a.command == FILES_COMMAND));
         // No browser apps in the drawer.

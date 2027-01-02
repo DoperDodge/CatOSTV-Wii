@@ -10,7 +10,7 @@ use crate::icons;
 use crate::images::Images;
 use crate::motion;
 use crate::theme::{self, Weight};
-use catostv_core::osk::{self, KeyCap, KeyKind, Keys, Osk};
+use catostv_core::osk::{self, Edge, KeyCap, KeyKind, Keys, Osk};
 use catostv_core::settings::{AppView, RowKind};
 use eframe::egui::{Align2, Color32, Rect};
 
@@ -1267,6 +1267,20 @@ pub fn key<H: Copy>(c: &Canvas<H>, rect: Rect, key: &KeyCap, t: f32) {
             &[(-5.0, -4.0), (0.0, -9.0), (5.0, -4.0)],
             &[(-5.0, 4.0), (0.0, 9.0), (5.0, 4.0)],
         ]),
+        KeyKind::Arrow(to) => {
+            let (x, y) = match to {
+                Edge::Left => (-1.0, 0.0),
+                Edge::Right => (1.0, 0.0),
+                Edge::Up => (0.0, -1.0),
+                Edge::Down => (0.0, 1.0),
+            };
+            // Its tip, and the two ends next to that.
+            let side = |s: f32| (4.0 * x + 5.0 * s * y, 4.0 * y + 5.0 * s * x);
+            lines(&[
+                &[(-9.0 * x, -9.0 * y), (9.0 * x, 9.0 * y)],
+                &[side(1.0), (9.0 * x, 9.0 * y), side(-1.0)],
+            ]);
+        }
         _ => {
             let (size, weight) = if special {
                 (14.0, Weight::Semibold)

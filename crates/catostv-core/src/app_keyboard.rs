@@ -16,16 +16,20 @@
 //! Otherwise it goes when nobody waits for text any more, after Return, and
 //! after a press elsewhere in the app, unless a text box comes of that.
 //!
+//! A terminal waits for text all the time, and where it does is often at the
+//! lower end. So every press in it opens the keyboard, a press next to that
+//! doesn't close it, and the terminal makes room ([`Keyboard::needs_room`]).
+//!
 //! While it is open the arrows, OK and Back of every remote work on it. The
 //! keys of a real keyboard go to the program, and the on-screen one leaves.
 //!
 //! What is typed is not kept and not logged.
 
-use crate::cursor::{Dir, Role, role};
+use crate::cursor::{Dir, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_UP, Role, role};
 use crate::hands::Hand;
 use crate::osk::{At, Edge, GAP, KEY_H, KeyKind, Keys, ROWS};
 use crate::overlay::Who;
-use crate::typing::{Event, KEY_BACKSPACE, KEY_ENTER, KEY_TAB};
+use crate::typing::{Event, KEY_BACKSPACE, KEY_ENTER, KEY_ESC, KEY_TAB};
 use crate::wiimote::seat::Id;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -119,6 +123,7 @@ pub enum Whose {
 pub enum Do {
     /// See [`crate::typing::Typing`].
     Write(char),
+    WithCtrl(char),
     Press(u16),
     Pass(u16, bool),
     Modifiers([u32; 4]),
@@ -151,7 +156,7 @@ enum By {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Again {
-    Erase,
+    Press(u16),
     Move(Edge),
 }
 
@@ -168,8 +173,11 @@ pub struct Keyboard {
     open: Option<Place>,
     /// The user opened it: only the user closes it.
     asked: bool,
-    /// The text box takes several lines.
+    /// The text box takes several lines, or is a terminal's.
     lines: bool,
+    terminal: bool,
+    /// Ctrl is pressed: with the next letter.
+    ctrl: bool,
     press: Option<Press>,
     dragged: Option<f64>,
     /// Hands that are in the app: do they press? And those among them that
@@ -208,6 +216,8 @@ impl Keyboard {
             open: None,
             asked: false,
             lines: false,
+            terminal: false,
+            ctrl: false,
             press: None,
             dragged: None,
             hands: BTreeMap::new(),
@@ -235,9 +245,17 @@ impl Keyboard {
         self.open.as_ref()
     }
 
+    /// It is in a terminal: that is to end where the keyboard begins.
+    pub fn needs_room(&self) -> bool {
+        self.open.is_some() && self.terminal
+    }
+
     /// The key is lit: something is on it, presses it, or the arrows are
-    /// there.
+    /// there. Ctrl also while it waits.
     pub fn lit(&self, key: At) -> bool {
+        if self.ctrl && self.keys.rows()[key.0][key.1].kind == KeyKind::Ctrl {
+            return true;
+        }
         let over = self.over.values().chain(self.down.values());
         let arrows = self.arrows || self.over.is_empty();
         over.copied().any(|k| k == key) || arrows && key == self.keys.focus()
@@ -302,7 +320,9 @@ impl Keyboard {
         match &mut self.press {
             Some(p) if p.by == Some(id) => {
                 p.over = Some(now);
-                if self.open.is_some() {
+                if self.terminal {
+                    p.came = Some((now, None));
+                } else if self.open.is_some() {
                     self.closes = Some((now + AFTER, true));
                 }
             }
@@ -320,9 +340,9 @@ impl Keyboard {
             display: None,
             y: None,
             over: Some(now),
-            came: None,
+            came: self.terminal.then_some((now, None)),
         });
-        if self.open.is_some() {
+        if self.open.is_some() && !self.terminal {
             self.closes = Some((now + AFTER, true));
         }
         self.settle(now);
@@ -342,7 +362,7 @@ impl Keyboard {
         match text {
             None => self.no_box(now),
             Some(([_, top, _, bottom], lines)) => {
-                self.lines = lines;
+                self.waits(lines, false);
                 self.closes = None;
                 let came = Some((now, Some((top, bottom))));
                 match &mut self.press {
@@ -383,8 +403,12 @@ impl Keyboard {
     /// News of the programs and of the other keyboards.
     pub fn hear(&mut self, event: Event, now: f64) {
         match event {
-            Event::Box { lines, secret } => {
-                self.lines = lines;
+            Event::Box {
+                lines,
+                secret,
+                terminal,
+            } => {
+                self.waits(lines, terminal);
                 self.closes = None;
                 let leads = if secret { LEADS_SECRET } else { LEADS };
                 if let Some(p) = &mut self.press
@@ -401,7 +425,18 @@ impl Keyboard {
         self.settle(now);
     }
 
+    fn waits(&mut self, lines: bool, terminal: bool) {
+        self.lines = lines || terminal;
+        if self.terminal != terminal {
+            self.terminal = terminal;
+            self.ctrl = false;
+            self.keys.in_terminal(terminal);
+        }
+    }
+
     fn no_box(&mut self, now: f64) {
+        // (The keys stay as they are until it has gone.)
+        self.terminal = false;
         if let Some(p) = &mut self.press {
             p.came = None;
         }
@@ -520,13 +555,23 @@ impl Keyboard {
 
     /// The focused key is pressed.
     fn act(&mut self, by: By, now: f64) {
+        let mut press = |code| {
+            self.todo.push(Do::Press(code));
+            self.again = Some((now + ERASES.0, Again::Press(code), by));
+        };
         match self.keys.press() {
-            KeyKind::Char(c) => self.todo.push(Do::Write(c)),
-            KeyKind::Space => self.todo.push(Do::Write(' ')),
-            KeyKind::Erase => {
-                self.todo.push(Do::Press(KEY_BACKSPACE));
-                self.again = Some((now + ERASES.0, Again::Erase, by));
+            KeyKind::Char(c) if std::mem::take(&mut self.ctrl) => {
+                self.todo.push(Do::WithCtrl(c));
             }
+            KeyKind::Char(c) => self.todo.push(Do::Write(c)),
+            KeyKind::Escape => self.todo.push(Do::Press(KEY_ESC)),
+            KeyKind::Ctrl => self.ctrl = !self.ctrl,
+            KeyKind::Arrow(Edge::Up) => press(KEY_UP),
+            KeyKind::Arrow(Edge::Down) => press(KEY_DOWN),
+            KeyKind::Arrow(Edge::Left) => press(KEY_LEFT),
+            KeyKind::Arrow(Edge::Right) => press(KEY_RIGHT),
+            KeyKind::Space => self.todo.push(Do::Write(' ')),
+            KeyKind::Erase => press(KEY_BACKSPACE),
             KeyKind::Next => self.todo.push(Do::Press(KEY_TAB)),
             KeyKind::Enter => {
                 self.todo.push(Do::Press(KEY_ENTER));
@@ -555,6 +600,8 @@ impl Keyboard {
     fn opens(&mut self, place: Place) {
         if self.open.is_none() {
             self.keys = Keys::for_apps();
+            self.keys.in_terminal(self.terminal);
+            self.ctrl = false;
             self.arrows = false;
             self.asked = false;
         }
@@ -606,8 +653,8 @@ impl Keyboard {
             && now >= t
         {
             let every = match what {
-                Again::Erase => {
-                    self.todo.push(Do::Press(KEY_BACKSPACE));
+                Again::Press(code) => {
+                    self.todo.push(Do::Press(code));
                     ERASES.1
                 }
                 Again::Move(to) => {
@@ -701,20 +748,19 @@ fn parse(text: &str) -> Option<Spot> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cursor::{KEY_BACK, KEY_DOWN, KEY_F2, KEY_LEFT, KEY_OK, KEY_RIGHT};
+    use crate::cursor::{KEY_BACK, KEY_F2, KEY_OK};
 
-    const BOX: Event = Event::Box {
-        lines: false,
-        secret: false,
-    };
-    const PASSWORD: Event = Event::Box {
-        lines: false,
-        secret: true,
-    };
-    const NOTES: Event = Event::Box {
-        lines: true,
-        secret: false,
-    };
+    const fn text_box(lines: bool, secret: bool, terminal: bool) -> Event {
+        Event::Box {
+            lines,
+            secret,
+            terminal,
+        }
+    }
+    const BOX: Event = text_box(false, false, false);
+    const PASSWORD: Event = text_box(false, true, false);
+    const NOTES: Event = text_box(true, false, false);
+    const TERMINAL: Event = text_box(false, false, true);
 
     fn hand(id: Id, y: f64, pressed: bool) -> Hand {
         Hand {
@@ -752,6 +798,10 @@ mod tests {
             self.up(Who::Finger(0));
         }
 
+        fn set_focus_elsewhere(&mut self) {
+            self.keys.set_focus(2, 2);
+        }
+
         fn strikes(&mut self, code: u16, now: f64) {
             for down in [true, false] {
                 self.hear(Event::Key { code, down }, now);
@@ -768,6 +818,48 @@ mod tests {
         assert!(k.is_open());
         assert_eq!(k.take(), [Do::Hold]);
         k
+    }
+
+    #[test]
+    fn a_terminal_waits_all_the_time_and_makes_room() {
+        let mut k = Keyboard::new();
+        k.hear(TERMINAL, 1.0);
+        k.until(5.0);
+        assert!(!k.is_open(), "not by itself");
+        k.tap(0.2, 9.0);
+        k.until(10.0);
+        assert!(k.is_open() && k.needs_room());
+        assert_eq!(k.take(), [Do::Hold]);
+        // Ctrl is for one letter, and is lit until then.
+        let ctrl = (0, 1);
+        k.hits(KeyKind::Ctrl, 11.0);
+        k.set_focus_elsewhere();
+        assert!(k.lit(ctrl) && k.take().is_empty());
+        k.hits(KeyKind::Char('c'), 11.1);
+        k.hits(KeyKind::Char('c'), 11.2);
+        assert_eq!(k.take(), [Do::WithCtrl('c'), Do::Write('c')]);
+        assert!(!k.lit(ctrl));
+        k.hits(KeyKind::Escape, 11.3);
+        k.hits(KeyKind::Arrow(Edge::Up), 11.4);
+        k.hits(KeyKind::Enter, 11.5);
+        let pressed = [KEY_ESC, KEY_UP, KEY_ENTER].map(Do::Press);
+        assert_eq!(k.take(), pressed);
+        // Neither Return nor a press in the terminal closes it.
+        k.tap(0.3, 12.0);
+        k.until(20.0);
+        assert!(k.is_open() && k.needs_room());
+        // Its window is gone: so is the keyboard, and the next box is none.
+        k.hear(Event::NoBox, 21.0);
+        k.until(22.0);
+        assert!(!k.is_open() && !k.needs_room());
+        k.tap(0.3, 23.0);
+        k.until(25.0);
+        assert!(!k.is_open());
+        k.tap(0.3, 30.0);
+        k.hear(BOX, 30.2);
+        k.until(31.0);
+        assert!(k.is_open() && !k.needs_room());
+        assert_eq!(k.keys().rows()[0][0].label, "1");
     }
 
     #[test]

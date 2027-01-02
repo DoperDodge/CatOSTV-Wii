@@ -61,3 +61,11 @@ subtitle = "Drives & downloads"
 icon = "folder"
 accent = "orange"
 command = "catostv:files"
+
+# The TV's command line.
+[[app]]
+name = "Terminal"
+subtitle = "Command line"
+icon = "terminal"
+accent = "violet"
+command = "catostv-terminal"

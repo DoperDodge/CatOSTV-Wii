@@ -17,6 +17,7 @@ doesn't match your TV, please open an issue.
 - [Your phone](#your-phone)
 - [Your TV's remote (HDMI-CEC)](#your-tvs-remote-hdmi-cec)
 - [Updates](#updates)
+- [Terminal](#terminal)
 - [Debug SSH](#debug-ssh)
 - [When something goes wrong](#when-something-goes-wrong)
 
@@ -151,6 +152,8 @@ takes a few seconds to appear after your press, press its box once.
 Some apps never say that they want text, Steam for example. Open the keyboard
 yourself then, with **Keyboard** in Quick settings or with a Wii Remote button
 that has the job *On-screen keyboard*. It stays until you close it.
+
+In the [terminal](#terminal) it has the keys of a command line.
 
 ---
 
@@ -451,6 +454,23 @@ Store app updates and their release notes are in **Store → Updates**, with **C
 updates** and **Update all**.
 
 How it works, and how to make a release: [docs/UPDATES.md](docs/UPDATES.md).
+
+---
+
+## Terminal
+
+**Terminal** on Home is the TV's command line, for a real keyboard or for the
+on-screen one: a press anywhere in it opens that, and the terminal becomes as much
+smaller as the keyboard is high. The first row has **esc**, **ctrl** (for the next
+letter: ctrl, then c) and the arrows; the digits are behind **#+=**. `exit`, or *Close*
+in Quick settings, ends it.
+
+Commands that change the system need `sudo`, and that needs a password of your own:
+**Settings → Debug → Change password**. Until you have set one, `sudo` refuses.
+
+What you install with `pacman` stays through updates. Home doesn't show it, unless you
+add it to `~/.config/catostv/apps.toml`. With a `~/.config/foot/foot.ini` of your own the
+terminal looks as you like it ([foot](https://codeberg.org/dnkl/foot)).
 
 ---
 

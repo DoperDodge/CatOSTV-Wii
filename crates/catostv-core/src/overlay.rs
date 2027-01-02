@@ -76,6 +76,9 @@ pub struct Spec<'a> {
     pub at: u32,
     /// Fingers and pointers land on it; otherwise they go through.
     pub solid: bool,
+    /// How much of the display, from its edge, windows are to leave free
+    /// (logical pixels); none: it lies over them.
+    pub room: i32,
 }
 
 /// A picture: pixels as blue, green, red, alpha, each colour already
@@ -531,8 +534,9 @@ impl Overlay {
         self.conn
             .send(role, 0, &[Arg::U(spec.size.0), Arg::U(spec.size.1)])?;
         self.conn.send(role, 1, &[Arg::U(spec.at)])?;
-        // Over everything, not next to it.
-        self.conn.send(role, 2, &[Arg::I(-1)])?;
+        // (-1: also over what others keep free.)
+        let room = if spec.room > 0 { spec.room } else { -1 };
+        self.conn.send(role, 2, &[Arg::I(room)])?;
         if !spec.solid {
             self.let_through(surface)?;
         }
@@ -877,6 +881,7 @@ mod tests {
         size: (1, 1),
         at: TOP | LEFT,
         solid: false,
+        room: 0,
     };
 
     fn dot(pixels: &[[u8; 4]]) -> Picture<'_> {
@@ -927,6 +932,9 @@ mod tests {
             })
             .unwrap();
         assert!(!tv.asked().iter().any(|a| (a.0, a.1) == (solid.0, 5)));
+        let (at, room) = (BOTTOM, 300);
+        o.board(&Spec { at, room, ..SPEC }).unwrap();
+        assert!(tv.asked().iter().any(|a| (a.1, &a.2[..]) == (2, &[300])));
     }
 
     #[test]

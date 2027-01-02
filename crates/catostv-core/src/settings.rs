@@ -1197,7 +1197,7 @@ fn debug_rows(sys: &SystemSnapshot, performance: bool) -> Vec<Row> {
         row(
             RowId::DebugPassword,
             "Change password",
-            "",
+            "For SSH, and for sudo in the terminal",
             "",
             RowKind::Action,
         ),

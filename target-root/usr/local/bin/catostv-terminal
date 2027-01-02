@@ -1,0 +1,42 @@
+#!/bin/bash
+# The TV's command line: foot, in CatosTV's colours and large enough for a sofa.
+#
+# Programs that change the system need `sudo`, and that needs a password of the
+# user's own (Settings → Debug → Change password, see debug-password): without
+# one the TV's account is locked and sudo refuses.
+set -u
+SHARE=/usr/local/share/catostv
+
+greeting() {
+  local lang=
+  lang=$(sed -n 's/^lang *= *"\{0,1\}\([A-Za-z-]*\).*/\1/p' "${XDG_CONFIG_HOME:-$HOME/.config}/catostv/ui.conf" 2>/dev/null)
+  [[ "$lang" == auto || -z "$lang" ]] && lang=${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}
+  if [[ "$lang" == zh* ]]; then
+    echo "电视的命令行。在这里按一下即可打开键盘；输入 exit 关闭。"
+    echo "sudo 需要您自己的密码：设置 → 调试 → 修改密码。"
+  else
+    echo "The TV's command line. Press anywhere here for the keyboard; type exit to close."
+    echo "sudo needs a password of your own: Settings → Debug → Change password."
+  fi
+  echo
+}
+
+if [[ "${1:-}" == --inside ]]; then
+  greeting
+  exec bash -l
+fi
+
+# As high as the display, in the units windows are measured in.
+height=$(wlr-randr 2>/dev/null | awk '
+  / px.*current/ { split($1, size, "x"); now = size[2] }
+  $1 == "Scale:" && $2 > 0 && now / $2 > most { most = now / $2 }
+  END { print int(most) }')
+(( ${height:-0} > 0 )) || height=720
+
+# Whoever has settings of their own for foot gets those.
+options=()
+if [[ ! -e "${XDG_CONFIG_HOME:-$HOME/.config}/foot/foot.ini" ]]; then
+  options=(--config "$SHARE/foot.ini" --font "Noto Sans Mono:pixelsize=$((height / 32))")
+fi
+cd "$HOME" || exit
+exec foot "${options[@]}" --app-id catostv-terminal --title Terminal "$0" --inside

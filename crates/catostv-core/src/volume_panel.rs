@@ -18,6 +18,20 @@ pub struct VolumePanel {
     pub outputs: Option<usize>,
 }
 
+/// What a hand or a mouse can press on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelPart {
+    Mute,
+    /// A place on the level, 0 to 100.
+    Level(u8),
+    /// The output it plays on: opens the list.
+    Outputs,
+    /// A row of that list.
+    Output(usize),
+    /// Between them.
+    Rest,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelEffect {
     Step(i8),

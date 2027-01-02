@@ -2494,6 +2494,13 @@ impl ShellApp {
         }
     }
 
+    /// The page is scrolled then, not the volume.
+    fn leave_volume(&mut self, over: Option<Target>) {
+        if !matches!(over, Some(Target::Volume(_))) {
+            self.shell.volume = None;
+        }
+    }
+
     fn keep_volume_panel(&mut self) {
         if let Some(p) = &self.shell.volume {
             self.volume_until = Some(Instant::now() + Duration::from_secs_f32(p.secs()));
@@ -3191,7 +3198,9 @@ impl ShellApp {
             let space = if by_hand { BESIDE * self.unit } else { 0.0 };
             let over = view::held(&self.hits, at, space);
             self.drag.begin(over.map(|(r, _)| r), by_hand, self.unit);
-            self.slider = over.map(|(_, t)| t).filter(|t| t.is_level());
+            let over = over.map(|(_, t)| t);
+            self.slider = over.filter(|t| t.is_level());
+            self.leave_volume(over);
         }
         // The pointer's events are made for apps, which go further.
         let scale = if by_hand { PAGE_STEP as f32 } else { 1.0 };
@@ -6404,6 +6413,18 @@ impl eframe::App for ShellApp {
         }
         if self.mouse.takes(&p, by_hand) {
             let _ = Control::Mouse.send();
+        }
+        if self.shell.volume.is_some() {
+            let over = self
+                .pointer_at
+                .and_then(|at| view::hit_test(&self.hits, at));
+            if p.wheel != 0 {
+                self.leave_volume(over);
+            }
+            // It stays while somebody points at it.
+            if (p.moves || p.click.is_some()) && matches!(over, Some(Target::Volume(_))) {
+                self.keep_volume_panel();
+            }
         }
         if quiet {
             p = Default::default();

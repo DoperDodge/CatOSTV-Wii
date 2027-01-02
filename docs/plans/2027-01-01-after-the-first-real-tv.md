@@ -223,6 +223,10 @@ differently, and then it helps to know which.
       again. Mute acts on release now, a second arrival within a quarter of a second doesn't
       count, and what is set is *on* or *off*. Every other way (HDMI-CEC, phone remote, Wii
       Remote, mapped keys) was looked at: each arrives once.
+      A second cause came up in the last run-through: while the volume bar was there, three
+      seconds after each key, a press by hand or mouse on *anything* was OK for the bar, and
+      that mutes. So unmuting and then opening something muted again. Now a press is for what
+      it points at, and the bar itself can be pressed: speaker, level, output.
 - [x] **4.2 Sound that stops after the first time.** On a laptop, speakers and HDMI share one
       sound card, and WirePlumber takes the speakers unless told otherwise. A choice in
       Settings survives the TV's going and coming, but a new system starts on the speakers

@@ -22,6 +22,17 @@ const SIZE: egui::Vec2 = vec2(1280.0, 720.0);
 
 /// What CatosTV shows when that is how things are.
 pub fn view<R>(shell: &Shell, ctx: &ShellContext, now: f64, f: impl FnOnce(&ShellView) -> R) -> R {
+    view_over(false, shell, ctx, now, f)
+}
+
+/// The same with an app behind it, or not.
+pub fn view_over<R>(
+    over_app: bool,
+    shell: &Shell,
+    ctx: &ShellContext,
+    now: f64,
+    f: impl FnOnce(&ShellView) -> R,
+) -> R {
     let (none, thumbs, cache) = (HashMap::new(), HashMap::new(), HashMap::new());
     f(&ShellView {
         shell,
@@ -40,9 +51,9 @@ pub fn view<R>(shell: &Shell, ctx: &ShellContext, now: f64, f: impl FnOnce(&Shel
         thumbs: &thumbs,
         fin_cache: &cache,
         fin_wanted: &RefCell::default(),
-        over_app: false,
+        over_app,
         blank: false,
-        volume_t: 0.0,
+        volume_t: 1.0,
         saver: None,
         home_bg: None,
     })

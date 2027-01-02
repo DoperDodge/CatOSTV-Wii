@@ -115,6 +115,10 @@ pub fn draw(c: &C, v: &ShellView) {
     }
     let s = v.shell;
     if v.over_app {
+        // A press beside the volume leads back to the app.
+        if s.volume.is_some() {
+            c.hit(c.screen, Target::Outside);
+        }
         draw_animated_overlay(c, v);
         if let Some((text, alpha)) = v.toast {
             widgets::toast(c, &tr(text), alpha);
@@ -501,7 +505,7 @@ fn draw_top_bar(c: &C, v: &ShellView) {
 /// opens the outputs list in that place. A ring shows which part has
 /// the focus.
 fn draw_volume_panel(c: &C, v: &ShellView) {
-    use catostv_core::volume_panel::{sink_icon, sink_label};
+    use catostv_core::volume_panel::{PanelPart as Part, sink_icon, sink_label};
     let open = c.anim_ease(
         "volume-visible",
         if v.shell.volume.is_some() { 1.0 } else { 0.0 },
@@ -531,6 +535,7 @@ fn draw_volume_panel(c: &C, v: &ShellView) {
     let y = 220.0;
     let cx = x + w / 2.0;
     let pill = c.r(x, y, w, h);
+    c.hit(pill, Target::Volume(Part::Rest));
     if theme::flat() {
         c.fill(pill, w / 2.0, theme::surface(3));
     } else {
@@ -553,6 +558,7 @@ fn draw_volume_panel(c: &C, v: &ShellView) {
 
     // Mute: lit while muted (OK toggles it).
     let my = y + 36.0;
+    c.hit(c.r(x, y, w, 66.0), Target::Volume(Part::Mute));
     if vol.muted {
         c.circle(cx, my, 22.0, theme::accent());
     } else {
@@ -582,6 +588,14 @@ fn draw_volume_panel(c: &C, v: &ShellView) {
 
     // The level, filled from the bottom.
     let (tw, ty, th) = (28.0, y + 70.0, 160.0);
+    for n in 0..=20u8 {
+        let one = th / 20.0;
+        let middle = ty + th - one * f32::from(n);
+        c.hit(
+            c.r(x, middle - one / 2.0, w, one),
+            Target::Volume(Part::Level(n * 5)),
+        );
+    }
     c.fill(
         c.r(cx - tw / 2.0, ty, tw, th),
         tw / 2.0,
@@ -636,7 +650,9 @@ fn draw_volume_panel(c: &C, v: &ShellView) {
         let cw = 92.0 + c.text_width(&name, 15.0, Weight::Medium);
         let left = x - 12.0 - cw;
         let ly = y + h - 25.0;
-        c.sheet(c.r(left, y + h - 50.0, cw, 50.0), 25.0);
+        let chip = c.r(left, y + h - 50.0, cw, 50.0);
+        c.sheet(chip, 25.0);
+        c.hit(chip, Target::Volume(Part::Outputs));
         icons::draw(c, "back", left + 22.0, ly, 12.0, theme::text3());
         icons::draw(
             c,
@@ -665,6 +681,7 @@ fn draw_volume_panel(c: &C, v: &ShellView) {
     let ly = (y + h - lh).max(40.0);
     let list = c.r(lx, ly, lw, lh);
     c.sheet(list, 28.0);
+    c.hit(list, Target::Volume(Part::Rest));
     c.outline(
         list,
         28.0,
@@ -693,6 +710,10 @@ fn draw_volume_panel(c: &C, v: &ShellView) {
     );
     for (i, sink) in sinks.iter().enumerate() {
         let ry = ly + 58.0 + i as f32 * 56.0 + 25.0;
+        c.hit(
+            c.r(lx + 10.0, ry - 28.0, lw - 20.0, 56.0),
+            Target::Volume(Part::Output(i)),
+        );
         let focused = i == index;
         let ink = if focused {
             theme::text()

@@ -69,6 +69,10 @@ Remote, which the app follows until you click.
 | | Y or Start | 1 | Options |
 | Start typing | | | Search |
 
+A volume key shows the **volume bar** for three seconds. While it is there, Up and Down change
+the volume, OK mutes, and Left opens the list of sound outputs. With a mouse or a Wii Remote's
+hand you press the speaker, the level or the output yourself.
+
 While an **Android app** is in front, only the Guide button belongs to
 CatosTV; the other controller buttons go to the app.
 

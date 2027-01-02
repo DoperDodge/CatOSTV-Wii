@@ -354,7 +354,8 @@ too.
     closed.
 21. **Sound**: it should come from the TV without any setting. Switch the TV off and on
     while music plays, then restart the computer. Press Mute on the keyboard, once shortly
-    and once for three seconds: each should change the sound once.
+    and once for three seconds: each should change the sound once. Unmute, and open something
+    by hand at once, while the volume bar is still there: the sound should stay on.
 22. **Let it rest** on the table, once pointing at the bar. The hand should leave after
     about ten seconds, and the remote switch itself off after 15 minutes. Press a button.
 23. **Sleep** and wake the TV, then restart it. One button press should be enough
@@ -509,6 +510,9 @@ can be pulled.
 | Mute held for two seconds, before: the sound went off and on all the while, and ended muted | The window manager repeats what a key does 25 times a second while it is held |
 | The same now, and a short press | One change each |
 | Mute on the TV's own remote, over HDMI-CEC | Arrives once |
+| A press by hand on something else while the volume bar is there, before | It did nothing but mute, or unmute |
+| The same now, over Home and over an app | It presses what it points at. Over an app the first press puts the bar away, the next one is the app's. |
+| Speaker, level and output on the bar, by hand | Mutes, sets, opens the list |
 | A new system with a TV connected, before | The laptop's speakers played until *Use TV speakers* was found in Settings |
 | The same now | The TV plays at once |
 | TV off, TV on, restarted while it was off, off for 0.3 seconds as with a new resolution | The speakers play while it is off, then the TV again. Programs that were playing follow |
@@ -585,7 +589,7 @@ list where A did nothing until the D-pad had moved to another game, and a
 - Steam after the sign-in, games out of it, and whether a second press on its tile brings its
   window back from the tray.
 - What makes Steam's Big Picture lag on the laptop's Intel graphics, if 4K wasn't it.
-- Whether the sound that stopped on the real TV was this. The TV may also have muted itself;
+- Whether the sound that stopped on the real TV was one of these. The TV may also have muted itself;
   CatosTV can't see or change that on a laptop without HDMI-CEC.
 - A window that changes its one size later isn't put in the middle again, unless it is a
   game's. A small window that opens over an app fills the screen for a moment first.

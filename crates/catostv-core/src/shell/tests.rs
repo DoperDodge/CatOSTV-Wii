@@ -2715,6 +2715,61 @@ fn volume_panel_takes_the_keys() {
     assert!(s.volume.is_none());
 }
 
+/// The panel has the keys, but nobody who points at something else means it.
+#[test]
+fn a_press_beside_the_volume_panel_is_for_what_is_there() {
+    use crate::volume_panel::{PanelPart as Part, VolumePanel};
+    let mut f = Fixture::new();
+    f.sys.volume = Some(crate::audio::VolumeState {
+        percent: 40,
+        muted: false,
+    });
+    f.sys.sinks = ["TV", "Speakers"]
+        .into_iter()
+        .zip(40..)
+        .map(|(name, id)| crate::audio::Sink {
+            id,
+            name: name.into(),
+            node_name: None,
+            is_default: id == 40,
+            kind: crate::audio::SinkKind::Other,
+            through: None,
+        })
+        .collect();
+    let mut s = Shell::new();
+    s.volume = Some(VolumePanel::default());
+    // The hand on its way there changes nothing yet.
+    assert!(s.pointer(Target::Rail(1), false, &f.ctx()).is_empty());
+    assert!(s.volume.is_some());
+    let effects = s.pointer(Target::Rail(1), true, &f.ctx());
+    assert_eq!(effects, [Effect::Launch(1)]);
+    assert!(s.volume.is_none());
+    // Nothing of a panel that has gone can be pressed.
+    assert!(
+        s.pointer(Target::Volume(Part::Mute), true, &f.ctx())
+            .is_empty()
+    );
+
+    // The panel's own parts, each where it is.
+    s.volume = Some(VolumePanel::default());
+    let mut on = |part, click| {
+        let effects = s.pointer(Target::Volume(part), click, &f.ctx());
+        (effects, s.volume.clone().expect("open").outputs)
+    };
+    assert_eq!(on(Part::Mute, false), (vec![], None));
+    assert_eq!(on(Part::Mute, true), (vec![Effect::ToggleMute], None));
+    assert_eq!(
+        on(Part::Level(65), true),
+        (vec![Effect::SetVolume(65)], None)
+    );
+    assert_eq!(on(Part::Rest, true), (vec![], None));
+    assert_eq!(on(Part::Output(1), true), (vec![], None));
+    assert_eq!(on(Part::Outputs, true), (vec![], Some(0)));
+    assert_eq!(on(Part::Output(1), false), (vec![], Some(1)));
+    assert_eq!(on(Part::Output(7), true), (vec![], Some(1)));
+    assert_eq!(on(Part::Output(1), true), (vec![Effect::SetSink(41)], None));
+}
+
 #[test]
 fn screensaver_options_grey_out_while_it_is_off() {
     let mut f = Fixture::new();

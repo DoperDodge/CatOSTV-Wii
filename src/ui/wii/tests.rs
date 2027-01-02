@@ -5,7 +5,7 @@
 //! picture of each.
 
 use crate::i18n::trial;
-use crate::ui::preview::{Stage, view};
+use crate::ui::preview::{Stage, view, view_over};
 use crate::ui::shell::{self as screen, ShellView};
 use crate::widgets;
 use catostv_core::apps::{AppEntry, AppSource};
@@ -810,6 +810,65 @@ fn the_volume_in_quick_settings_is_set_where_it_is_clicked() {
         // The speaker with some room around it, and the number.
         for x in [872.0, 896.0, 908.0, 1175.0, 1200.0, 1224.0] {
             assert_eq!(place(&w, x), Some(Target::Item(row)), "{x}, {over_app}");
+        }
+    }
+}
+
+/// The volume panel is pressed where it shows something; the page beside it
+/// stays there for whoever points at that.
+#[test]
+fn the_volume_panel_can_be_pressed() {
+    use catostv_core::volume_panel::{PanelPart as Part, VolumePanel};
+    let mut stage = Stage::new();
+    let mut w = World::connected();
+    w.sys.volume = Some(VolumeState {
+        percent: 40,
+        muted: false,
+    });
+    w.sys.sinks = ["TV", "Speakers"]
+        .into_iter()
+        .map(|name| catostv_core::audio::Sink {
+            id: 40,
+            name: name.into(),
+            node_name: None,
+            is_default: name == "TV",
+            kind: catostv_core::audio::SinkKind::Other,
+            through: None,
+        })
+        .collect();
+    let mut place = |w: &World, over_app: bool, x: f32, y: f32| {
+        let mut at = eframe::egui::Pos2::ZERO;
+        let hits = stage.play(0.6, |c, now| {
+            at = c.r(x, y, 0.0, 0.0).min;
+            view_over(over_app, &w.shell, &w.ctx(), now, |v| screen::draw(c, v));
+        });
+        screen::hit_test(&hits, at)
+    };
+    for over_app in [false, true] {
+        w.shell.volume = Some(VolumePanel::default());
+        for (x, y, part) in [
+            (1220.0, 256.0, Part::Mute),
+            (1220.0, 290.0, Part::Level(100)),
+            (1200.0, 370.0, Part::Level(50)),
+            (1220.0, 449.0, Part::Level(0)),
+            (1220.0, 485.0, Part::Rest),
+            (1150.0, 475.0, Part::Outputs),
+        ] {
+            let want = Some(Target::Volume(part));
+            assert_eq!(place(&w, over_app, x, y), want, "{x} {y} {over_app}");
+        }
+        let beside = place(&w, over_app, 200.0, 450.0);
+        assert_eq!(beside == Some(Target::Outside), over_app, "{beside:?}");
+        assert!(!matches!(beside, Some(Target::Volume(_))), "{beside:?}");
+        // The list of outputs takes the place of the name.
+        w.shell.volume = Some(VolumePanel { outputs: Some(0) });
+        for (y, part) in [
+            (345.0, Part::Rest),
+            (404.0, Part::Output(0)),
+            (460.0, Part::Output(1)),
+        ] {
+            let want = Some(Target::Volume(part));
+            assert_eq!(place(&w, over_app, 1000.0, y), want, "{y} {over_app}");
         }
     }
 }

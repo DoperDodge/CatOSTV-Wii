@@ -46,6 +46,7 @@ use crate::prefs;
 use crate::programs::Part;
 use crate::settings::{self, Category, RowId, RowKind, ShellContext};
 use crate::steam;
+use crate::volume_panel::PanelPart;
 use recents::InRecents;
 
 pub mod hidden;
@@ -1236,6 +1237,8 @@ pub enum Target {
     /// Home's media rows: tile `col` of row `row`.
     HomeMedia(usize, usize),
     NowPlaying(crate::playback::Source),
+    /// On the volume panel.
+    Volume(PanelPart),
 }
 
 impl Target {
@@ -1244,6 +1247,7 @@ impl Target {
         match self {
             Self::SettingsLevel(i, _) | Self::SettingsColour(i, _) => Self::SettingsRow(i),
             Self::QuickLevel(i, _) => Self::Item(i),
+            Self::Volume(PanelPart::Level(_)) => Self::Volume(PanelPart::Rest),
             t => t,
         }
     }
@@ -2530,6 +2534,14 @@ impl Shell {
     /// Pointer hover (`click == false`) or click on a registered target.
     pub fn pointer(&mut self, target: Target, click: bool, ctx: &ShellContext) -> Vec<Effect> {
         self.clamp(ctx);
+        if let Target::Volume(part) = target {
+            return self.on_volume_panel(part, click, ctx);
+        }
+        if click {
+            // OK on the keys would be the panel's. A press is for what is
+            // pointed at.
+            self.volume = None;
+        }
         // Passing over the categories does not close an open page.
         if !click && matches!(target, Target::SettingsCat(_)) && !self.wii_pages.is_empty() {
             return vec![];
@@ -2591,6 +2603,25 @@ impl Shell {
             self.adjust_row(row.id, 1, ctx).unwrap_or_default()
         } else {
             self.handle(Action::Ok, ctx)
+        }
+    }
+
+    fn on_volume_panel(&mut self, part: PanelPart, click: bool, ctx: &ShellContext) -> Vec<Effect> {
+        let Some(panel) = self.volume.as_mut() else {
+            return vec![];
+        };
+        if let PanelPart::Output(i) = part {
+            if panel.outputs.is_none() || i >= ctx.sys.sinks.len() {
+                return vec![];
+            }
+            panel.outputs = Some(i);
+        }
+        match part {
+            PanelPart::Mute if click => vec![Effect::ToggleMute],
+            PanelPart::Level(percent) if click => vec![Effect::SetVolume(percent)],
+            PanelPart::Outputs if click => self.handle(Action::Left, ctx),
+            PanelPart::Output(_) if click => self.handle(Action::Ok, ctx),
+            _ => vec![],
         }
     }
 

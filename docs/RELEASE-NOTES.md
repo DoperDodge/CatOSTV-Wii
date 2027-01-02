@@ -55,7 +55,9 @@ internet, in Settings → Updates.
 
 - The sound comes from the TV whenever one is connected, and comes back with it. The
   computer's speakers can still be chosen, and then stay chosen.
-- Mute does one thing per press, however long you hold it.
+- Mute does one thing per press, however long you hold it. And while the volume bar is on the
+  screen, a press by hand is for what you point at; until now it muted or unmuted.
+- The volume bar can be pressed: its speaker, its level, and the output beside it.
 - *Automatic* resolution prefers a smooth picture: 1080p with 60 pictures a second rather
   than 4K with 30.
 - A picture of your own behind Home: hold OK on it in Files.

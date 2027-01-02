@@ -283,7 +283,7 @@ mod repo_consistency {
         assert!(metadata.is_file());
         assert_ne!(metadata.permissions().mode() & 0o111, 0);
         assert!(!repo_file("cattube.lock").is_empty());
-        for script in ["build-iso.sh", "deploy.sh", "make-update.sh"] {
+        for script in ["lay-out-root.sh", "deploy.sh"] {
             assert!(repo_file(&format!("scripts/{script}")).contains("scripts/fetch-cattube.sh"));
         }
         assert!(
@@ -298,7 +298,7 @@ mod repo_consistency {
 
     #[test]
     fn the_hands_helper_for_android_is_built_and_found() {
-        for script in ["build-iso.sh", "deploy.sh", "make-update.sh"] {
+        for script in ["lay-out-root.sh", "deploy.sh"] {
             let script = repo_file(&format!("scripts/{script}"));
             assert!(script.contains("scripts/build-android-hand.sh"));
         }
@@ -346,12 +346,47 @@ mod repo_consistency {
 
     #[test]
     fn a_release_says_which_edition_it_is() {
-        // A fork's TVs ask the original's server too, until it has its own.
-        // Without this line the next release there would replace the fork.
+        // Without this line a release of the original, or of a fork of this
+        // one, could replace what is on a TV.
         let conf = repo_file("target-root/etc/catostv/updates.conf");
         assert_eq!(crate::updates::parse_edition(&conf), "wii");
-        assert!(crate::updates::parse_config(&conf).is_some());
+        let url = crate::updates::parse_config(&conf).unwrap();
+        assert!(url.starts_with("https://api.github.com/repos/") && url.contains("/releases"));
         assert!(repo_file("scripts/make-update.sh").contains("\"edition\": edition"));
+    }
+
+    #[test]
+    fn the_iso_and_the_update_bring_the_same_files() {
+        // One script lays them out, and says last what it laid out.
+        for script in ["build-iso.sh", "make-update.sh"] {
+            let script = repo_file(&format!("scripts/{script}"));
+            assert!(script.contains("scripts/lay-out-root.sh"));
+            assert!(!script.contains("git ls-files -z target-root"));
+        }
+        let script = repo_file("scripts/lay-out-root.sh");
+        let at = |what: &str| {
+            script
+                .find(what)
+                .unwrap_or_else(|| panic!("no {what} in lay-out-root.sh"))
+        };
+        let list = at("> \"$SHARE/files.txt\"");
+        for made in [
+            "fetch-cattube.sh \"$DIR\"",
+            "build-android-hand.sh \"$DIR\"",
+            "> \"$SHARE/packages.txt\"",
+            "> \"$SHARE/build\"",
+        ] {
+            assert!(at(made) < list, "{made}");
+        }
+        // The workflow signs, and a TV trusts the key that comes with it.
+        let workflow = repo_file(".github/workflows/iso.yml");
+        assert!(workflow.contains("./scripts/make-update.sh out "));
+        let key = crate::updates::KEYRING;
+        for text in [&workflow, &repo_file("scripts/new-release-key.sh")] {
+            assert!(text.contains(&format!("target-root{key}")));
+        }
+        let finder = repo_file("target-root/usr/local/lib/catostv/update");
+        assert!(finder.contains(&format!("\"{key}\"")));
     }
 
     #[test]

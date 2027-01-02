@@ -1,0 +1,8 @@
+# What a TV shows before it takes this version (Settings → Updates), one line
+# each. Written anew for every release; scripts/make-update.sh reads it.
+One Wii hand everywhere: Home, websites, Android apps and games
+Press A on a text box and a keyboard opens
+Windows: the right one comes back, and a page shows every running program
+Steam in a window or in Big Picture, and old games as large as the TV
+The sound comes from the TV by itself
+Updates from Settings, and a way back to the version before

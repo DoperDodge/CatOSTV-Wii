@@ -3,6 +3,9 @@
 #
 #   ./scripts/build-iso.sh            # release build + ISO into out/
 #
+# ARCHIVE_DATE=YYYY/MM/DD: the day of the Arch Linux Archive a new TV gets
+# its packages from (yesterday, if it isn't set).
+#
 # Needs: cargo (Rust ≥ 1.95), archiso, sudo. Run as a normal user; sudo is
 # used only for mkarchiso. build/ is regenerated every time, never edit it.
 set -euo pipefail
@@ -198,15 +201,11 @@ install -Dm644 "$ROOT/iso-overlay/root/.config/labwc/rc.xml" "$A/root/.config/la
 install -Dm755 "$ROOT/iso-overlay/root/.config/labwc/autostart" "$A/root/.config/labwc/autostart"
 install -Dm644 "$ROOT/iso-overlay/root/.config/labwc/environment" "$A/root/.config/labwc/environment"
 mkdir -p "$A/usr/share/catostv"
-cp -a "$ROOT/target-root" "$A/usr/share/catostv/install-root"
-# CatTube, the YouTube app, from its own release (cattube.lock).
-"$ROOT/scripts/fetch-cattube.sh" "$A/usr/share/catostv/install-root"
-# The part of the Wii hands that runs inside Android.
-"$ROOT/scripts/build-android-hand.sh" "$A/usr/share/catostv/install-root"
 # Use yesterday's complete Arch Archive snapshot when the installer
 # cannot get the signed release date from the update server.
-date -u -d yesterday +%Y/%m/%d >"$A/usr/share/catostv/archive-date"
-"$ROOT/target/release/catostv-diag" packages >"$A/usr/share/catostv/install-root/usr/share/catostv/packages.txt"
+ARCHIVE_DATE="${ARCHIVE_DATE:-$(date -u -d yesterday +%Y/%m/%d)}"
+echo "$ARCHIVE_DATE" >"$A/usr/share/catostv/archive-date"
+"$ROOT/scripts/lay-out-root.sh" "$A/usr/share/catostv/install-root" "$ARCHIVE_DATE"
 
 # Start NetworkManager and the graphical installer in the live environment.
 mkdir -p "$A/etc/systemd/system/multi-user.target.wants"

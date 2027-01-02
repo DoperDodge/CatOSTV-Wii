@@ -1,7 +1,9 @@
-# Builds the installer ISO, for whoever has no Arch Linux at hand:
-# - Publish a release: the ISO and its checksum are attached to it.
-# - Actions → iso → Run workflow: the ISO is at the bottom of the finished
-#   run's page.
+# Builds a release, for whoever has no Arch Linux at hand:
+# - Publish a release whose tag is "v" and what VERSION says: the installer
+#   ISO, its checksum and the update for TVs are attached to it. TVs take
+#   only what is signed: docs/UPDATES.md says how the key gets here, once.
+# - Actions → iso → Run workflow: the same files are at the bottom of the
+#   finished run's page.
 # A push that changes the recipe tries all of it except the attaching.
 name: iso
 on:
@@ -13,6 +15,8 @@ on:
     paths:
       - .github/workflows/iso.yml
       - scripts/build-iso.sh
+      - scripts/lay-out-root.sh
+      - scripts/make-update.sh
 
 permissions:
   contents: read
@@ -35,23 +39,28 @@ jobs:
           pacman -Syu --noconfirm --needed base-devel git rustup libevdev archiso grub reflector ttf-dejavu freetype2 jdk-openjdk
       - uses: actions/checkout@v4
       - name: Build (as an ordinary user, as build-iso.sh wants it)
+        env:
+          FILES: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.event.release.tag_name || 'try' }}
         run: |
           df -h .
           useradd -m builder
           echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
           chown -R builder .
-          sudo -H -u builder bash -ec 'rustup default stable && ./scripts/build-iso.sh'
+          # A new TV and an updated one get the packages of the same day.
+          ARCHIVE_DATE=$(date -u -d yesterday +%Y/%m/%d)
+          export ARCHIVE_DATE
+          sudo -H -u builder --preserve-env=ARCHIVE_DATE,FILES bash -ec '
+            rustup default stable
+            ./scripts/build-iso.sh
+            ./scripts/make-update.sh out --archive-date "$ARCHIVE_DATE" --base-url "$FILES"'
           df -h .
-      - name: Name, size and checksum
+      - name: Names, sizes and checksum
         run: |
           cd out
-          # The original's ISO of the same version has the same name.
           iso=$(ls catostv-*.iso)
-          mv "$iso" "catostv-wii-${iso#catostv-}"
-          iso="catostv-wii-${iso#catostv-}"
           sha256sum "$iso" > "$iso.sha256"
           ls -l
-          cat "$iso.sha256" >> "$GITHUB_STEP_SUMMARY"
+          cat "$iso.sha256" manifest.json >> "$GITHUB_STEP_SUMMARY"
           if (( $(stat -c %s "$iso") >= 2 ** 31 )); then
             echo "::error::$iso is too large: a release takes files of less than 2 GiB."
             exit 1
@@ -59,26 +68,78 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: catostv-iso
-          path: out/catostv-wii-*
+          path: |
+            out/catostv-*
+            out/manifest.json
           compression-level: 0
           retention-days: ${{ github.event_name == 'workflow_dispatch' && 14 || 1 }}
           if-no-files-found: error
 
-  # On its own, because it may write to the repository. It runs nothing from it.
+  # On its own, because it may write to the repository and has the key. It
+  # runs nothing from the repository.
   release:
     needs: iso
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: catostv-iso
       - name: Did they arrive whole
-        run: sha256sum -c catostv-wii-*.sha256
+        run: |
+          sha256sum -c catostv-*.sha256
+          jq -r '"\(.package.sha256)  \(.package.url | sub(".*/"; ""))"' manifest.json | sha256sum -c
+      - name: Sign the update
+        id: sign
+        env:
+          RELEASE_KEY: ${{ secrets.RELEASE_KEY }}
+        run: |
+          why=""
+          version=$(jq -r .version manifest.json)
+          if [[ -n "$TAG" && "$TAG" != "v$version" ]]; then
+            why="the release is called $TAG, and VERSION says $version. TVs look at both"
+          elif [[ -z "$RELEASE_KEY" ]]; then
+            why="there is no key to sign it with yet (docs/UPDATES.md, Signing)"
+          elif ! gh api "repos/$GITHUB_REPOSITORY/contents/target-root/usr/share/catostv/releases.gpg?ref=$GITHUB_SHA" \
+              -H 'Accept: application/vnd.github.raw' > ../releases.gpg; then
+            why="the public half of the key isn't in the repository (docs/UPDATES.md, Signing)"
+          else
+            GNUPGHOME=$(mktemp -d)
+            export GNUPGHOME
+            if ! base64 -d <<< "$RELEASE_KEY" | gpg --batch --quiet --import \
+                || ! gpg --batch --quiet --detach-sign -o manifest.json.sig manifest.json \
+                || ! gpgv --keyring "$PWD/../releases.gpg" manifest.json.sig manifest.json; then
+              why="the secret RELEASE_KEY and target-root/usr/share/catostv/releases.gpg don't belong together"
+            fi
+            gpgconf --kill all
+            rm -rf "$GNUPGHOME"
+          fi
+          echo "why=$why" >> "$GITHUB_OUTPUT"
       - name: Attach them to the release
         if: github.event_name == 'release'
         env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG" catostv-wii-* --clobber --repo "$GITHUB_REPOSITORY"
+          WHY: ${{ steps.sign.outputs.why }}
+        run: |
+          attach() { gh release upload "$TAG" "$@" --clobber --repo "$GITHUB_REPOSITORY"; }
+          attach catostv-*.iso catostv-*.sha256
+          [[ -z "$WHY" ]] || exit 0
+          # TVs take a release that has the manifest and its signature: those
+          # two last, and at a second run away first.
+          for old in manifest.json manifest.json.sig; do
+            gh release delete-asset "$TAG" "$old" --yes --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
+          done
+          attach catostv-*.tar.zst
+          attach manifest.json.sig
+          attach manifest.json
+      - name: Is there an update for TVs
+        if: steps.sign.outputs.why != ''
+        env:
+          WHY: ${{ steps.sign.outputs.why }}
+        run: |
+          echo "::${{ github.event_name == 'release' && 'error' || 'warning' }}::No update for TVs: $WHY."
+          echo "No update for TVs: $WHY." >> "$GITHUB_STEP_SUMMARY"
+          ${{ github.event_name == 'release' && 'exit 1' || 'true' }}

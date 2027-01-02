@@ -244,7 +244,7 @@ but it asks the original's server, and that never has a release of this edition.
       goes in the middle, how to go back, what is kept (apps, sign-ins, saves, settings).
       It is [docs/UPDATES.md](../UPDATES.md): the new version is put together next to the
       running one, and the next start swaps them.
-- [ ] **5.2 Build it**, with tests on the virtual TV: an update, a power cut at every
+- [x] **5.2 Build it**, with tests on the virtual TV: an update, a power cut at every
       stage, going back, a damaged and a wrongly signed download.
 - [ ] **5.3 The way there.** The installed version can't update itself to the first one that
       can. A simple manual way, without losing anything.
@@ -293,15 +293,15 @@ app, and when launching a game it switches into the actual wii remote mode."
 
 ### Steps
 
-- [ ] **6.1 Lending a remote**: the helper, the access rule for Wii Remotes only, the service
+- [x] **6.1 Lending a remote**: the helper, the access rule for Wii Remotes only, the service
       that lends, listens along and takes back. Tried with the emulated remote.
-- [ ] **6.2 Our own build** from Dolphin's public source, with our changes as patches in this
+- [x] **6.2 Our own build** from Dolphin's public source, with our changes as patches in this
       repository, built by GitHub, its source published with it (GPL). No games and no
       Nintendo files.
-- [ ] **6.3 Menu and game.** In Dolphin's menus the hand, in a game the remote itself
+- [x] **6.3 Menu and game.** In Dolphin's menus the hand, in a game the remote itself
       (buttons, pointer, motion), without pairing again; the hand is back when the game
       ends. Home held for 1.5 seconds always leads out.
-- [ ] **6.4 Moving in.** Saves, settings and game folders of the Store's Dolphin are copied,
+- [x] **6.4 Moving in.** Saves, settings and game folders of the Store's Dolphin are copied,
       compared, and only then is the old app removed.
 
 Comes together with group 5 or after it.
@@ -310,10 +310,10 @@ Comes together with group 5 or after it.
 
 ## Group 7: smaller items
 
-- [ ] **7.1** A terminal on the TV.
-- [ ] **7.2** A page with each Store app's permissions, in plain words. (An idea, not a
+- [x] **7.1** A terminal on the TV.
+- [x] **7.2** A page with each Store app's permissions, in plain words. (An idea, not a
       request; Sober asked for `device=input`.)
-- [ ] **7.3** A picture of one's own as Home's background.
+- [x] **7.3** A picture of one's own as Home's background.
 - [x] **7.4** *Settings → Display*: a hint about the TV's own *Screen Fit*, which solved the
       cut-off edges. *Picture fit* for apps too: looked into, and left out. CatosTV could
       only make plain windows smaller. Websites, films, games, Big Picture and Android fill
@@ -353,7 +353,7 @@ Comes together with group 5 or after it.
 ## At the end
 
 - [ ] The whole list once more on the virtual TV, from a new ISO.
-- [ ] Release notes and the test report say what is tested, and how.
+- [x] Release notes and the test report say what is tested, and how.
 - [ ] Ask the maintainer whether to merge and to publish the release with the ISO.
 - [ ] **Last of all: a review** of everything since the release. Not to be started before the
       maintainer has set the effort for it and says go.

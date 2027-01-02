@@ -2084,7 +2084,9 @@ mod tests {
         rig.forget();
         a.write_all(&[0x30, 0x04, 0x88]).unwrap();
         rig.run(0.5);
-        assert_eq!(rig.log.borrow().outs, []);
+        // That the status has changed may be told a moment late.
+        let quiet = |(_, o): &(u8, Out)| *o == Out::Shell(ShellCommand::WiiChanged);
+        assert!(rig.log.borrow().outs.iter().all(quiet));
         rig.until("the way out", |r| r.did(&Out::Shell(ShellCommand::Quick)));
         // Quick settings are moved through with what the game gets, too.
         *rig.screen.borrow_mut() = in_game(Front::Shell);

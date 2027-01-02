@@ -3288,7 +3288,14 @@ impl Shell {
                     self.settings_row = 0;
                 }
                 Action::Right | Action::Ok | Action::OkLong if !rows.is_empty() => {
-                    self.settings_rows_focus = true
+                    self.settings_rows_focus = true;
+                    // A new version is what one comes to Updates for.
+                    if let Some(i) = rows
+                        .iter()
+                        .position(|r| matches!(r.id, RowId::UpdateInstall | RowId::UpdateRestart))
+                    {
+                        self.settings_row = i;
+                    }
                 }
                 Action::Back | Action::Left => self.go_home(),
                 _ => {}

@@ -2315,8 +2315,9 @@ fn updates_page_offers_the_found_version() {
         ]
     );
     let mut s = Shell::new();
+    // One comes here for that, so the page is entered there.
     open_settings(&mut s, &f, Category::Updates);
-    assert_eq!(press(&mut s, &f, &[Down, Ok]), vec![Effect::InstallUpdate]);
+    assert_eq!(press(&mut s, &f, &[Ok]), vec![Effect::InstallUpdate]);
     // While installing, neither button is offered.
     f.sys.updates.install = Some(crate::updates::InstallState::Running(
         "fetch".into(),
@@ -2359,7 +2360,7 @@ fn a_new_version_waits_for_a_restart_and_the_old_one_stays_for_a_way_back() {
     assert!(f.sys.updates.news().is_none());
     let mut s = Shell::new();
     open_settings(&mut s, &f, Category::Updates);
-    assert_eq!(press(&mut s, &f, &[Down, Ok]), vec![]);
+    assert_eq!(press(&mut s, &f, &[Ok]), vec![]);
     assert!(matches!(s.overlay(), Some(Overlay::Power { index: 1 })));
 
     // One that didn't start can be tried again, but isn't news.

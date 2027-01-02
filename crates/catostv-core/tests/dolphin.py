@@ -34,13 +34,16 @@ class Dolphin(unittest.TestCase):
         d.GAMES, d.RESERVE = self.home / "Games", 0
         d.STATE.mkdir(parents=True)
         d.RUNTIME.mkdir()
+        d.PROGRAM = str(self.home / "dolphin-emu")
+        Path(d.PROGRAM).touch(0o755)
         d.log = lambda _: None
         self.ran, self.running, self.documents = [], "", ""
         d.subprocess = type("Run", (), {
             "run": self.run_, "DEVNULL": None, "TimeoutExpired": subprocess.TimeoutExpired,
             "SubprocessError": subprocess.SubprocessError})
         d.os = type("Os", (), {**vars(os), "sync": lambda: None, "fsync": lambda _: None,
-                               "execve": lambda *a: self.ran.append(("start", a))})
+                               "execve": lambda *a: self.ran.append(("start", a)),
+                               "execvp": lambda *a: self.ran.append(("start", a))})
 
     def run_(self, args, **_):
         self.ran.append(args)
@@ -150,6 +153,23 @@ class Dolphin(unittest.TestCase):
         # Once.
         self.d.main(["--move"])
         self.assertEqual(len(self.calls("uninstall")), 1)
+
+    def test_a_tv_without_the_new_one_keeps_the_old_one(self):
+        # scripts/deploy.sh brings CatosTV's own files, and no Dolphin.
+        d = self.d
+        self.from_the_store()
+        Path(d.PROGRAM).unlink()
+        self.assertEqual(d.main(["--move"]), 0)
+        self.assertEqual(self.ran, [])
+        self.assertFalse((d.SHARE / "dolphin-emu").exists())
+        d.main(["/a game.iso"])
+        (_, (_, args)), = self.calls("start")
+        self.assertEqual(args, ["flatpak", "run", d.STORE_APP, "-e", "/a game.iso"])
+        # And with neither of them it says so.
+        (self.home / ".local/share/flatpak").rename(self.home / "gone")
+        self.ran.clear()
+        self.assertEqual(d.main([]), 1)
+        self.assertEqual([a[0] for a in self.ran], ["notify-send"])
 
     def test_it_waits_while_the_old_one_runs(self):
         self.from_the_store()

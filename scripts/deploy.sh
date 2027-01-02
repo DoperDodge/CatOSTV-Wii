@@ -34,6 +34,8 @@
 #   * applies current Android (Waydroid) settings to an existing Android setup;
 #   * restarts catostv-shell and the session daemons (their supervisors in
 #     labwc autostart start them again within seconds).
+# It doesn't bring CatosTV's own Dolphin, an update does. Until then the tile
+# opens the one from the Store.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"

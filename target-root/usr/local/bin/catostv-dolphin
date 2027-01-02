@@ -112,12 +112,15 @@ NOTES = {
              "It needs room for a second copy of your saves before it can move them. Nothing is lost."),
     "fault": ("Your saves could not be moved to the new Dolphin",
               "Nothing is lost. To start without them, remove the old Dolphin in the Store."),
+    "missing": ("Dolphin isn't on this TV yet",
+                "An update of CatosTV brings it: Settings → Updates, or a USB stick."),
 }
 NOTES_ZH = {
     "done": ("Dolphin 现在是 CatosTV 的一部分", "商店版已移除，存档、设置和文件夹都已转移到新版中。"),
     "runs": ("请先关闭商店版 Dolphin", "然后再次打开 Dolphin，它会转移你的存档。"),
     "full": ("磁盘空间不足，无法打开 Dolphin", "转移存档前需要为其副本腾出空间。没有任何数据丢失。"),
     "fault": ("无法将存档转移到新版 Dolphin", "没有任何数据丢失。若要不带存档启动，请在商店中移除旧版 Dolphin。"),
+    "missing": ("这台电视上还没有 Dolphin", "CatosTV 更新会带来它：设置 → 更新，或使用 U 盘。"),
 }
 
 
@@ -391,7 +394,20 @@ def move():
     return True
 
 
+def without(args):
+    """scripts/deploy.sh brings this file to a TV, but no Dolphin."""
+    if args[:1] == ["--move"]:
+        return 0
+    if installed():
+        game = ["-e", args[0]] if args else []
+        os.execvp("flatpak", ["flatpak", "run", STORE_APP, *game])
+    tell("missing")
+    return 1
+
+
 def main(args):
+    if not os.access(PROGRAM, os.X_OK):
+        return without(args)
     STATE.mkdir(parents=True, exist_ok=True)
     with open(RUNTIME / "catostv-dolphin.lock", "w") as lock:
         # A start waits until everything is moved.

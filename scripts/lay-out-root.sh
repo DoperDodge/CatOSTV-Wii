@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # What a version brings besides its programs, as the installer and the
-# updater take it: target-root as git has it, CatTube, the part of the Wii
-# hands that runs inside Android, and what the version says about itself.
+# updater take it: target-root as git has it, CatTube, CatosTV's Dolphin, the
+# part of the Wii hands that runs inside Android, and what the version says
+# about itself.
 #
 #   ./scripts/lay-out-root.sh DIR YYYY/MM/DD
 #
@@ -21,6 +22,7 @@ done
 # CatTube, the YouTube app, from its own release (cattube.lock).
 scripts/fetch-cattube.sh "$DIR"
 scripts/build-android-hand.sh "$DIR"
+scripts/build-dolphin.sh "$DIR"
 # What this version needs installed (updater and installer add what's missing).
 target/release/catostv-diag packages > "$SHARE/packages.txt"
 # Which one it is, for `system-update`.

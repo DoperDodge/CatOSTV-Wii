@@ -5,4 +5,5 @@ Press A on a text box and a keyboard opens
 Windows: the right one comes back, and a page shows every running program
 Steam in a window or in Big Picture, and old games as large as the TV
 The sound comes from the TV by itself
+Dolphin is built in, for GameCube and Wii games with the Wii Remotes you have
 Updates from Settings, and a way back to the version before

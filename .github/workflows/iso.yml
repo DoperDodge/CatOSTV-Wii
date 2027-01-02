@@ -14,6 +14,8 @@ on:
     branches: ['**'] # not the tag of a release, which would build it twice
     paths:
       - .github/workflows/iso.yml
+      - dolphin/**
+      - scripts/build-dolphin.sh
       - scripts/build-iso.sh
       - scripts/lay-out-root.sh
       - scripts/make-update.sh
@@ -32,12 +34,30 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Tools (the ones the README names)
+      - name: Packages of the day the TVs get
         run: |
+          # A new TV and an updated one get the packages of the same day, and
+          # what is built here has to fit to those.
+          DAY=$(date -u -d yesterday +%Y/%m/%d)
+          echo "ARCHIVE_DATE=$DAY" >> "$GITHUB_ENV"
+          printf '%s\n' 'CacheServer = https://geo.mirror.pkgbuild.com/$repo/os/$arch' \
+            "Server = https://archive.archlinux.org/repos/$DAY/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
           pacman-key --init
           pacman-key --populate archlinux
-          pacman -Syu --noconfirm --needed base-devel git rustup libevdev archiso grub reflector ttf-dejavu freetype2 jdk-openjdk
+          pacman -Syyuu --noconfirm --needed base-devel git
       - uses: actions/checkout@v4
+      - name: Tools (the ones the README names)
+        run: |
+          pacman -S --noconfirm --needed rustup libevdev archiso grub reflector ttf-dejavu freetype2 jdk-openjdk \
+            $(./scripts/build-dolphin.sh --packages)
+      # Dolphin as it was built last, or at least most of its parts.
+      - uses: actions/cache@v4
+        with:
+          path: dolphin-cache
+          key: dolphin-${{ hashFiles('dolphin/**', 'scripts/build-dolphin.sh') }}-${{ github.run_id }}
+          restore-keys: |
+            dolphin-${{ hashFiles('dolphin/**', 'scripts/build-dolphin.sh') }}-
+            dolphin-
       - name: Build (as an ordinary user, as build-iso.sh wants it)
         env:
           FILES: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.event.release.tag_name || 'try' }}
@@ -45,14 +65,16 @@ jobs:
           df -h .
           useradd -m builder
           echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
-          chown -R builder .
-          # A new TV and an updated one get the packages of the same day.
-          ARCHIVE_DATE=$(date -u -d yesterday +%Y/%m/%d)
-          export ARCHIVE_DATE
+          mkdir -p dolphin-cache ~builder/.cache/catostv-build
+          mv dolphin-cache ~builder/.cache/catostv-build/dolphin
+          chown -R builder . ~builder
           sudo -H -u builder --preserve-env=ARCHIVE_DATE,FILES bash -ec '
             rustup default stable
             ./scripts/build-iso.sh
             ./scripts/make-update.sh out --archive-date "$ARCHIVE_DATE" --base-url "$FILES"'
+          # To keep for the next time: the result and the compiler's cache.
+          mkdir dolphin-cache
+          mv ~builder/.cache/catostv-build/dolphin/{built-*,ccache} dolphin-cache/
           df -h .
       - name: Names, sizes and checksum
         run: |

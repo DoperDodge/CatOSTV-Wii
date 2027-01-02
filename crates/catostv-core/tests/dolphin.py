@@ -65,7 +65,7 @@ class Dolphin(unittest.TestCase):
         self.file(f"{OLD}/config/dolphin-emu/Dolphin.ini",
                   "[General]\nISOPaths = 2\nISOPath0 = /run/user/1000/doc/1a2b3c4d/Wii games\n"
                   f"ISOPath1 = /media/stick\nNANDRootPath = {self.home}/{OLD}/data/dolphin-emu/Wii\n"
-                  "[Display]\nFullscreen = False\n[Core]\nGFXBackend = Vulkan\n")
+                  "[Display]\nFullscreen = False\n[Core]\nGFXBackend = Vulkan\n[DSP]\nBackend = Pulse\n")
         self.file(f"{OLD}/config/dolphin-emu/WiimoteNew.ini",
                   "[Wiimote1]\nSource = 1\nButtons/A = `Click 0`\n")
         self.documents = f"1a2b3c4d\t{self.home}/Downloads/Wii games\n"
@@ -124,6 +124,8 @@ class Dolphin(unittest.TestCase):
         # Own choices stay, but the remotes are the real ones now.
         self.assertEqual(ini["Display"]["Fullscreen"], "False")
         self.assertEqual(ini["Core"]["GFXBackend"], "Vulkan")
+        # An output that the new one doesn't know would be silence.
+        self.assertEqual(ini["DSP"]["Backend"], "Cubeb")
         self.assertEqual(self.d.ini(self.home / config / "WiimoteNew.ini")["Wiimote1"]["Source"], "2")
         # The old saves are still there, the old program isn't.
         self.assertEqual(self.read(f"{OLD}/data/dolphin-emu/GC/MemoryCardA.USA.raw"), "a card")

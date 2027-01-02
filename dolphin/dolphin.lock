@@ -1,0 +1,7 @@
+# The Dolphin that CatosTV builds (scripts/build-dolphin.sh). To move to a
+# newer release: its tag and commit here, the submodules its CMakeLists.txt
+# needs on Linux, and see whether the patches still fit.
+tag = 2612
+commit = 66e461847b41a53e2d8804d6672d61c356ea96af
+source = https://github.com/dolphin-emu/dolphin
+submodules = Externals/cpp-optparse/cpp-optparse Externals/imgui/imgui Externals/implot/implot Externals/tinygltf/tinygltf Externals/rcheevos/rcheevos Externals/cpp-ipc/cpp-ipc Externals/Vulkan-Headers Externals/VulkanMemoryAllocator Externals/watcher/watcher

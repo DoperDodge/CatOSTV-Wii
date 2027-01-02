@@ -37,6 +37,9 @@ and CatosTV does not require an account.
 - **Wii Remote:** connect it over Bluetooth, point at the screen with a sensor
   bar and give every button the job you like. Works with the Nunchuk and the
   Classic Controller. See the [manual](MANUAL.md#wii-remote).
+- **GameCube and Wii games:** [Dolphin](https://dolphin-emu.org) is built in and gets the Wii
+  Remotes you have connected, for the games you own. See the
+  [manual](MANUAL.md#gamecube-and-wii-games-dolphin).
 - **Streaming services:** Netflix, Crunchyroll, Hulu, Disney+, Prime Video,
   Twitch and YouTube, opened the official way only. Several are blocked by the
   service's own device rules, and nobody has confirmed the others on a real TV
@@ -106,23 +109,16 @@ network setup, apps and troubleshooting.
 Store app updates are in **Store → Updates**. You choose when to install
 them.
 
-System updates come from CatosTV's update service, and it only has releases of
-the original. One of those would take the Wii Remote and the list of services
-away again, so **Settings → Updates** names it but doesn't install it. The
-installer keeps to this edition too.
+New versions of CatosTV are in **Settings → Updates**. They are put together next to the
+running one and take effect with a restart: a power cut does no harm, your apps, sign-ins and
+settings stay, and you can go back. Releases of the original CatosTV are not installed, since
+they would take the Wii Remote and the list of services away.
 
-Until this edition has an update service of its own, bring a TV up to date
-from a PC on the same network, with
-[Debug SSH](MANUAL.md#debug-ssh) switched on. Your settings and apps stay:
+**1.0.3.21-wii.1 and older** can't do that yet. Write the new ISO to a USB stick, start from
+it, choose the disk CatosTV is on and then **Update**.
 
-```sh
-./scripts/deploy.sh 192.168.1.88 --session    # your TV's address
-```
-
-To run an update service for it, put your own address into
-`target-root/etc/catostv/updates.conf`, add your public signing key to
-`target-root/usr/share/catostv/updates.gpg` (keep the one in there: the app
-updates use it) and publish what `scripts/make-update.sh` makes.
+The [manual](MANUAL.md#updates) says more, and [docs/UPDATES.md](docs/UPDATES.md) how it works
+and how releases are signed.
 
 ## Build from source
 
@@ -133,12 +129,14 @@ sudo pacman -S --needed base-devel git rustup libevdev archiso grub reflector tt
 rustup default stable
 git clone https://github.com/DoperDodge/CatOSTV-Wii.git
 cd CatOSTV-Wii
+sudo pacman -S --needed $(./scripts/build-dolphin.sh --packages)
 ./scripts/build-iso.sh
 ```
 
-The ISO is written to `out/`.
+The ISO is written to `out/`. The first time takes an hour or so, most of it for
+[Dolphin](dolphin).
 
-Without Arch Linux, GitHub can build it for you in about 20 minutes. Publish a release in
+Without Arch Linux, GitHub can build it for you. Publish a release in
 your repository or fork, and the ISO is attached to it. Or open **Actions → iso → Run
 workflow**: the ISO is then at the bottom of the finished run's page, for two weeks. GitHub
 shows that button once the workflow is on the default branch, and you have to be signed in.
@@ -160,8 +158,10 @@ this edition ([source and licence](assets/wii-hand/SOURCE)). The
 together.
 
 CatosTV is licensed under [MIT](LICENSE). Included software and assets
-retain their own licences.
+retain their own licences. Dolphin is free software under the GPL (version 2 or later);
+[dolphin](dolphin) has the changes to it and how it is built, and is not connected with
+the Dolphin project.
 
-Wii, Wii Remote and Nunchuk are trademarks of Nintendo. The names of the
+Wii, Wii Remote, Nunchuk and GameCube are trademarks of Nintendo. The names of the
 streaming services belong to their owners. This project isn't connected with
 any of them.

@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import io
 import os
+import subprocess
 import tempfile
 import types
 import unittest
@@ -215,6 +216,21 @@ class Back(Tv):
 
 
 class Files(Tv):
+    def test_the_programs_of_a_version_can_be_run(self):
+        self.u.NEW = self.dir.name + "/new"
+        programs = ["usr/local/bin/cattube", "usr/local/lib/catostv/post-install",
+                    "opt/catostv/dolphin/bin/dolphin-emu"]
+        for path in [*programs, "opt/catostv/dolphin/SOURCE", "bin/catostv-shell",
+                     "root/usr/share/catostv/files.txt"]:
+            inside = path.startswith(("bin/", "root/"))
+            self.put(f"stage/{path}" if inside else f"stage/root/{path}", "")
+        os.makedirs(f"{self.u.NEW}/usr/local/bin")
+        self.u.subprocess, self.u.chroot = subprocess, lambda *_: None
+        self.u.files(self.dir.name + "/stage")
+        for path in [*programs, "usr/local/bin/catostv-shell"]:
+            self.assertTrue(os.access(f"{self.u.NEW}/{path}", os.X_OK), path)
+        self.assertFalse(os.access(f"{self.u.NEW}/opt/catostv/dolphin/SOURCE", os.X_OK))
+
     def test_what_you_changed_in_the_home_stays(self):
         brought = {".config/labwc/rc.xml": "2", ".config/labwc/environment": "2",
                    ".config/mpv/mpv.conf": "2", ".config/mpv/input.conf": "2",

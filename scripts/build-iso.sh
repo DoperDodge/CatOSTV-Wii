@@ -228,6 +228,7 @@ rm -rf "$A/etc/systemd/system/getty@tty1.service.d"
   done
   echo '  ["/root/.config/labwc/autostart"]="0:0:755"'
   echo '  ["/usr/share/catostv/install-root/usr/local/bin/cattube"]="0:0:755"'
+  echo '  ["/usr/share/catostv/install-root/opt/catostv/dolphin/bin/dolphin-emu"]="0:0:755"'
   git -C "$ROOT" ls-files -s target-root | awk '$1 == "100755" {print $4}' | while read -r f; do
     echo "  [\"/usr/share/catostv/install-root/${f#target-root/}\"]=\"0:0:755\""
   done

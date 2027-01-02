@@ -13,6 +13,7 @@ doesn't match your TV, please open an issue.
 - [Android apps](#android-apps)
 - [Streaming services](#streaming-services)
 - [Wii Remote](#wii-remote)
+- [GameCube and Wii games (Dolphin)](#gamecube-and-wii-games-dolphin)
 - [Your phone](#your-phone)
 - [Your TV's remote (HDMI-CEC)](#your-tvs-remote-hdmi-cec)
 - [Updates](#updates)
@@ -320,7 +321,7 @@ to twelve of your own:
 | **TV navigation** | D-pad and media buttons, no hand |
 | **Pointer and mouse** | Programs that want a real mouse: A clicks, 2 is the right click, B held scrolls by hand |
 | **Game controller** | Games: held sideways, or with a Nunchuk |
-| **Hands off** | Games that read the remote themselves, such as Dolphin |
+| **Hands off** | Other programs that read the remote themselves (CatosTV's Dolphin doesn't need it) |
 
 **Profiles for single apps** gives an app its own, for example *Game controller*
 for one game. A button with the job *Next button profile* goes through the profiles
@@ -365,6 +366,35 @@ taps and clicks, or acts as a game controller.
 
 ---
 
+## GameCube and Wii games (Dolphin)
+
+**Dolphin Emulator** on Home plays them. It is a build of
+[Dolphin](https://dolphin-emu.org) that belongs to CatosTV and works with the Wii Remotes
+you have connected to it. There are no games in CatosTV: copy your own, made from discs you
+own, into **Games** in your home folder (**Files** can do that from a USB drive).
+
+- **In Dolphin's menus** the hand works as everywhere. One press starts a game.
+- **In a Wii game** the remote is the game's: pointer, motion, Nunchuk, Classic
+  Controller, speaker and rumble. You don't connect anything again. Player 1 is whoever has the first
+  light.
+- **Out of a game**: hold **Home** for a moment. The game waits, and Quick settings open over
+  it. **End game** leads back to your games, **Close** ends Dolphin, and **B** goes on
+  playing. A short press on Home opens the Wii's own Home menu, if the game has one.
+- **GameCube games** see a Wii Remote as a controller. Held sideways: **2** is A, **1** is B, **A** is X, the
+  trigger is Y, **+** is Start, and the D-pad is the stick (the D-pad itself while **−** is held). With a
+  Nunchuk its stick is the stick, **Z** is L and **C** is R. A Classic Controller has everything
+  where you expect it. Other controllers are set up in Dolphin under **Controllers**.
+- **Where the sensor bar is** comes from **Settings → Wii Remote**.
+
+**If you had the Dolphin from the Store**: it moves in by itself after the update. Saves,
+settings and game folders are copied and compared first, and only then is the old one removed. Its
+own folder stays on the disk as a second copy (`~/.var/app/org.DolphinEmu.dolphin-emu`).
+
+Dolphin is free software (GPL 2 or later). What CatosTV changes in it, and how it is
+built, is in [dolphin](dolphin).
+
+---
+
 ## Your phone
 
 **Settings → Cast & remote** shows the phone remote's address and PIN.
@@ -394,20 +424,33 @@ PC, on purpose.
 
 ## Updates
 
-New versions show up in **Settings → Updates**. They don't install while
-something is playing. Each update brings the Arch Linux packages it was
-tested with, so the system underneath only changes together with CatosTV.
+New versions show up in **Settings → Updates**, with what is in them, and an accent dot on
+the clock pill marks that there is one. They start when you select them:
 
-This edition has no update service of its own yet, and it doesn't install
-releases of the original CatosTV: they'd take the Wii Remote and the list of
-streaming services away. The page calls those *Another edition*. How to bring
-a TV up to date until then is in the [README](README.md#updates).
+1. **Install version …** gets it ready. You can go on using the TV meanwhile. It downloads
+   a few hundred megabytes and can take a while on a USB stick.
+2. **Restart now**, or switch the TV off and on whenever it suits you. The first start takes
+   a minute longer.
 
-CatosTV checks for system and store app updates automatically. An accent
-dot on the clock pill marks available updates. Store app updates and their
-release notes are in **Store → Updates**, with **Check for updates** and
-**Update all**. System updates stay in **Settings → Updates**. Updates start
-when you select them. GitHub downloads contain installer ISOs; installed TVs use Settings.
+Your apps, sign-ins, saves and settings stay, and a power cut does no harm. Each update brings
+the Arch Linux packages it was tested with, so the system underneath only changes together
+with CatosTV.
+
+**If something is wrong with the new version**, *Return to version …* on the same page brings
+the old one back. If the new one doesn't start properly, that happens by itself. Without any
+picture, hold **Space** on a keyboard while the PC starts and pick the old version.
+
+**From 1.0.3.21 or 1.0.3.21-wii.1**, which can't do this yet: write the new ISO to a USB stick,
+start the PC from it, choose the disk CatosTV is on and then **Update**. Nothing is lost. The
+same way repairs a CatosTV that doesn't start any more.
+
+Releases of the original CatosTV are for another edition: they would take the Wii Remote and
+the list of streaming services away, and aren't installed.
+
+Store app updates and their release notes are in **Store → Updates**, with **Check for
+updates** and **Update all**.
+
+How it works, and how to make a release: [docs/UPDATES.md](docs/UPDATES.md).
 
 ---
 

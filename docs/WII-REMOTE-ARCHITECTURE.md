@@ -2,7 +2,7 @@
 
 The note `PLAN.md` asks for (§5.1, §13). Sections 1 to 3 were written before any
 code: what the fork looked like, the outside facts the design relies on, and where
-the plan and the code disagreed. Sections 4 to 12 describe what there is now. Base
+the plan and the code disagreed. Sections 4 to 13 describe what there is now. Base
 commit: `8d187c3` (CatosTV 1.0.3.21) plus `PLAN.md`.
 
 1. [Who owned what before](#1-who-owned-what-before)
@@ -17,6 +17,7 @@ commit: `8d187c3` (CatosTV 1.0.3.21) plus `PLAN.md`.
 10. [Permissions and privacy](#10-permissions-and-privacy)
 11. [Streaming services](#11-streaming-services)
 12. [Packaging, updates and where pictures come from](#12-packaging-updates-and-where-pictures-come-from)
+13. [A game has the remotes themselves](#13-a-game-has-the-remotes-themselves)
 
 ## 1. Who owned what before
 
@@ -145,6 +146,7 @@ simulated remote, sensor bar and TV. The device layer (`bin/inputd/wiimote.rs`,
 | An Android app | The same keyboard with a TV remote's keys | A finger, or what a TV remote would do there |
 | Anything with the profile *Pointer and mouse* | As above | A mouse |
 | A game with the *Game controller* profile | A virtual Xbox-style controller | None |
+| A Wii game in CatosTV's Dolphin | The game reads the remote itself ([13](#13-a-game-has-the-remotes-themselves)) | The game's own |
 
 **Nothing stays pressed.** Every held key, mouse button, finger, controller button and
 the rumble motor are let go of when the app in front changes, the remote disconnects,
@@ -495,11 +497,17 @@ remote comes and goes and what didn't work.
   `input`. It reads `/dev/input`, writes `/dev/uinput` and the remote's rumble, all of
   which that group already could. `catostv-overlay` is an ordinary program of the TV
   account.
-* **One thing needs root**: starting the helper in Android's container
+* **Two things need root.** One is starting the helper in Android's container
   (`catostv-android-hand@.service`). The unit does only that. It takes no arguments, and
   the helper itself runs as Android's `shell`, not as root. Its socket can be opened by
   the TV account alone. What goes through it are places on the screen and what can be done
   there, never text.
+* The other is giving a remote to a game: another of the kernel's drivers takes it over
+  (`catostv-wii-lend@.service`, [13](#13-a-game-has-the-remotes-themselves)). The unit
+  takes no arguments, knows Nintendo's two kinds of remote by their numbers and touches
+  nothing else, and its socket, too, is for the TV account alone.
+* `70-catostv-wiimote.rules` opens the raw side of Wii Remotes (`/dev/hidraw…`) to the
+  group `input`, and of no other device: a keyboard's passwords go through the same door.
 * The four player lights belong to root. `70-catostv-wiimote.rules` gives the group
   `input` their brightness and nothing else.
 * Opening a service's page in Google Play is a root unit (`catostv-android-store@`),
@@ -560,3 +568,37 @@ ship or change a DRM module, or call a blocked way supported.
   settings page itself (`src/ui/wii.rs`) from measured outlines. No photo and no
   provider's logo is in the repository; services show the first letter of their
   name.
+
+## 13. A game has the remotes themselves
+
+Dolphin can use real Wii Remotes, but it wants to talk to them itself: to ask for what
+they say raw, point with their camera, play their speaker. That only works while the
+kernel's Wii driver is not in between, and that driver is what moves the hand. So CatosTV
+lends the remotes: to the game while it plays, back to the hand for the menus. Nobody has
+to pair anything again.
+
+**How.** A remote that is connected by Bluetooth has one of two drivers in the kernel.
+`wiimote` makes buttons, camera and motion of it for everybody. `hid-generic` passes on what it
+says, byte for byte (`/dev/hidraw…`). `wii-lend` moves a remote from one to the other. The
+Bluetooth connection is below both and stays. `hid-generic` refuses a device that has a
+driver of its own unless the kernel is told not to mind, which the helper does for the
+moment of the change only. It moves the remotes back when the service closes the
+connection to it, for whatever reason, so a crash can't leave them without a driver.
+
+**When.** CatosTV's build of Dolphin ([dolphin](../dolphin)) writes down which game runs
+(`catostv-game`). `catostv-inputd` lends while that game's window is in front or under Quick
+settings, and says in which order the players come (`catostv-wii-lent`). Dolphin takes
+those remotes and no others. In Dolphin's own menus the hand works as in any app.
+
+**The way out.** The service goes on listening at the lent remote, which the raw side allows
+to more than one program. It only looks at Home. Held for 1.5 seconds it opens Quick
+settings over the game, which waits meanwhile, and there the remote's buttons and its hand are read from
+the same raw reports (`wiimote/raw.rs`), without asking the remote for anything: the game has
+set it up and must find it unchanged. **End game** ends the game and leads back to
+Dolphin's list. A short press on Home is the game's.
+
+**GameCube games** know no Wii Remote. While one is in front, each remote is a game
+controller (profile *Game controller*), and Dolphin is set up for that one.
+
+**Through a USB adapter** such as the DolphinBar, a remote never has the Wii driver. Dolphin
+finds it by itself, but it can't be used in CatosTV's menus.

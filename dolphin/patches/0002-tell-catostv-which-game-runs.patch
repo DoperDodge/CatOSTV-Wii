@@ -1,0 +1,234 @@
+Say which game runs, and end it when asked to.
+
+$XDG_RUNTIME_DIR/catostv-game is there while a game runs. SIGUSR1 ends the
+game and leads back to the list of games.
+
+diff --git a/Source/Core/DolphinQt/CMakeLists.txt b/Source/Core/DolphinQt/CMakeLists.txt
+index ad8298e..29cfe35 100644
+--- a/Source/Core/DolphinQt/CMakeLists.txt
++++ b/Source/Core/DolphinQt/CMakeLists.txt
+@@ -445,6 +445,8 @@ endif()
+ 
+ if (NOT WIN32)
+   target_sources(dolphin-emu PRIVATE
++    CatosTV.cpp
++    CatosTV.h
+     QtUtils/SignalDaemon.cpp
+     QtUtils/SignalDaemon.h
+   )
+diff --git a/Source/Core/DolphinQt/CatosTV.cpp b/Source/Core/DolphinQt/CatosTV.cpp
+new file mode 100644
+index 0000000..a5f6d89
+--- /dev/null
++++ b/Source/Core/DolphinQt/CatosTV.cpp
+@@ -0,0 +1,84 @@
++// Copyright 2027 The CatosTV contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "DolphinQt/CatosTV.h"
++
++#include <cstdlib>
++
++#include <unistd.h>
++
++#include <QFile>
++#include <QSaveFile>
++#include <QString>
++
++#include "Core/ConfigManager.h"
++#include "Core/System.h"
++
++#include "DolphinQt/Settings.h"
++
++// A game is asked to end, as with the console's power button. Not all of them answer.
++static constexpr int PATIENCE_MS = 6000;
++
++static QString StatePath()
++{
++  const char* const runtime_dir = std::getenv("XDG_RUNTIME_DIR");
++  return runtime_dir ? QString::fromUtf8(runtime_dir) + QStringLiteral("/catostv-game") : QString{};
++}
++
++CatosTV::CatosTV(QObject* parent) : QObject(parent)
++{
++  m_patience.setSingleShot(true);
++  connect(&m_patience, &QTimer::timeout, this, &CatosTV::ForceStopRequested);
++  connect(&Settings::Instance(), &Settings::EmulationStateChanged, this, &CatosTV::OnStateChanged);
++}
++
++CatosTV::~CatosTV()
++{
++  OnStateChanged(Core::State::Uninitialized);
++}
++
++void CatosTV::StopGame()
++{
++  if (Core::IsUninitialized(Core::System::GetInstance()) || m_patience.isActive())
++    return;
++
++  m_patience.start(PATIENCE_MS);
++  emit StopRequested();
++}
++
++void CatosTV::OnStateChanged(Core::State state)
++{
++  const QString path = StatePath();
++  if (path.isEmpty())
++    return;
++
++  if (state == Core::State::Uninitialized)
++  {
++    m_patience.stop();
++    QFile::remove(path);
++    return;
++  }
++
++  if (state != Core::State::Running && state != Core::State::Paused)
++    return;
++
++  const char* const app = std::getenv("CATOSTV_APP_ID");
++  const bool is_wii = Core::System::GetInstance().IsWii();
++  QString title = QString::fromStdString(SConfig::GetInstance().GetTitleName());
++  title.replace(QLatin1Char{'\n'}, QLatin1Char{' '});
++
++  const QByteArray text = QStringLiteral("app = %1\npid = %2\nconsole = %3\ntitle = %4\n")
++                              .arg(QString::fromUtf8(app ? app : "dolphin-emulator"))
++                              .arg(getpid())
++                              .arg(is_wii ? QStringLiteral("wii") : QStringLiteral("gamecube"))
++                              .arg(title)
++                              .toUtf8();
++  QFile old(path);
++  if (old.open(QIODevice::ReadOnly) && old.readAll() == text)
++    return;
++  old.close();
++
++  QSaveFile file(path);
++  if (file.open(QIODevice::WriteOnly) && file.write(text) == text.size())
++    file.commit();
++}
+diff --git a/Source/Core/DolphinQt/CatosTV.h b/Source/Core/DolphinQt/CatosTV.h
+new file mode 100644
+index 0000000..8e7ae3a
+--- /dev/null
++++ b/Source/Core/DolphinQt/CatosTV.h
+@@ -0,0 +1,34 @@
++// Copyright 2027 The CatosTV contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <QElapsedTimer>
++#include <QObject>
++#include <QTimer>
++
++#include "Core/Core.h"
++
++// Dolphin as a part of CatosTV (https://github.com/DoperDodge/CatOSTV-Wii).
++//
++// $XDG_RUNTIME_DIR/catostv-game says which game runs, for as long as one does. That is what makes
++// the system hand over the Wii Remotes. SIGUSR1 ends the game, back to the list of games.
++class CatosTV final : public QObject
++{
++  Q_OBJECT
++
++public:
++  explicit CatosTV(QObject* parent);
++  ~CatosTV() override;
++
++  void StopGame();
++
++signals:
++  void StopRequested();
++  void ForceStopRequested();
++
++private:
++  void OnStateChanged(Core::State state);
++
++  QTimer m_patience;
++};
+diff --git a/Source/Core/DolphinQt/MainWindow.cpp b/Source/Core/DolphinQt/MainWindow.cpp
+index 64a166e..a09b83c 100644
+--- a/Source/Core/DolphinQt/MainWindow.cpp
++++ b/Source/Core/DolphinQt/MainWindow.cpp
+@@ -28,6 +28,7 @@
+ #if defined(__unix__) || defined(__unix) || defined(__APPLE__)
+ #include <signal.h>
+ 
++#include "CatosTV.h"
+ #include "QtUtils/SignalDaemon.h"
+ #endif
+ 
+@@ -155,6 +156,10 @@ static void InstallSignalHandler()
+   sa.sa_flags = SA_RESTART | SA_RESETHAND;
+   sigaction(SIGINT, &sa, nullptr);
+   sigaction(SIGTERM, &sa, nullptr);
++
++  sa.sa_handler = &SignalDaemon::HandleStopGame;
++  sa.sa_flags = SA_RESTART;
++  sigaction(SIGUSR1, &sa, nullptr);
+ }
+ #endif
+ 
+@@ -276,6 +281,11 @@ MainWindow::MainWindow(Core::System& system, std::unique_ptr<BootParameters> boo
+ 
+   connect(daemon, &SignalDaemon::InterruptReceived, this, &MainWindow::OnSignal);
+ 
++  auto* const catostv = new CatosTV(this);
++  connect(daemon, &SignalDaemon::StopGameReceived, catostv, &CatosTV::StopGame);
++  connect(catostv, &CatosTV::StopRequested, this, &MainWindow::RequestStop);
++  connect(catostv, &CatosTV::ForceStopRequested, this, &MainWindow::ForceStop);
++
+   InstallSignalHandler();
+ #endif
+ 
+diff --git a/Source/Core/DolphinQt/QtUtils/SignalDaemon.cpp b/Source/Core/DolphinQt/QtUtils/SignalDaemon.cpp
+index 7064089..b807987 100644
+--- a/Source/Core/DolphinQt/QtUtils/SignalDaemon.cpp
++++ b/Source/Core/DolphinQt/QtUtils/SignalDaemon.cpp
+@@ -32,7 +32,7 @@ void SignalDaemon::OnNotifierActivated()
+ {
+   m_term->setEnabled(false);
+ 
+-  char tmp;
++  char tmp = 0;
+   if (read(s_sigterm_fd[1], &tmp, sizeof(char)) != sizeof(char))
+   {
+     // Not much we can do here.
+@@ -40,7 +40,19 @@ void SignalDaemon::OnNotifierActivated()
+ 
+   m_term->setEnabled(true);
+ 
+-  emit InterruptReceived();
++  if (tmp == 2)
++    emit StopGameReceived();
++  else
++    emit InterruptReceived();
++}
++
++void SignalDaemon::HandleStopGame(int)
++{
++  const char a = 2;
++  if (write(s_sigterm_fd[0], &a, sizeof(a)) != sizeof(a))
++  {
++    // Not much we can do here.
++  }
+ }
+ 
+ void SignalDaemon::HandleInterrupt(int)
+diff --git a/Source/Core/DolphinQt/QtUtils/SignalDaemon.h b/Source/Core/DolphinQt/QtUtils/SignalDaemon.h
+index d3ba67c..4f484fb 100644
+--- a/Source/Core/DolphinQt/QtUtils/SignalDaemon.h
++++ b/Source/Core/DolphinQt/QtUtils/SignalDaemon.h
+@@ -17,9 +17,12 @@ public:
+   ~SignalDaemon();
+ 
+   static void HandleInterrupt(int);
++  // CatosTV: SIGUSR1 ends the game, not Dolphin.
++  static void HandleStopGame(int);
+ 
+ signals:
+   void InterruptReceived();
++  void StopGameReceived();
+ 
+ private:
+   void OnNotifierActivated();

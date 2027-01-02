@@ -617,10 +617,10 @@ def files(stage):
                  f"{root}/{top}", f"{NEW}/{top}"], "Copying CatosTV's files failed")
     run(["install", "-m755", "-t", f"{NEW}/usr/local/bin", *glob.glob(f"{stage}/bin/catostv-*")],
         "Copying CatosTV's programs failed")
-    for d in ("usr/local/bin", "usr/local/lib/catostv"):
-        for name in os.listdir(f"{root}/{d}"):
-            if os.path.isfile(f"{root}/{d}/{name}"):
-                os.chmod(f"{NEW}/{d}/{name}", 0o755)
+    for d in ("usr/local/bin", "usr/local/lib/catostv", "opt/catostv/dolphin/bin"):
+        for path in glob.glob(f"{root}/{d}/*"):
+            if os.path.isfile(path):
+                os.chmod(f"{NEW}/{d}/{os.path.basename(path)}", 0o755)
     # What this version sets up, as the installer runs it.
     chroot(["/usr/local/lib/catostv/post-install"], "Setting up the new version failed")
     chroot(["/usr/local/lib/catostv/boot-splash-setup", "--no-image"],

@@ -45,7 +45,6 @@ ON_A_TV = {
     "Dolphin.ini": {
         "Display": {"Fullscreen": "True", "RenderToMain": "True"},
         "Interface": {"ConfirmStop": "False"},
-        "DSP": {"Backend": "Pulse"},
     },
     "Qt.ini": {
         "General": {"PreferredView": "false"},
@@ -181,6 +180,10 @@ def first_start():
         return
     for file, settings in ON_A_TV.items():
         put(config / file, settings)
+    # Sound outputs of older versions: this one would stay silent.
+    sound = ini(config / "Dolphin.ini").get("DSP", "Backend", fallback=None)
+    if sound and not sound.startswith(("Cubeb", "No Audio Output")):
+        put(config / "Dolphin.ini", {"DSP": {"Backend": "Cubeb"}}, replace=True)
     # Whoever had another Dolphin used the remotes as something else there.
     put(config / "WiimoteNew.ini", REMOTES["WiimoteNew.ini"], replace=True)
     pads = config / "GCPadNew.ini"

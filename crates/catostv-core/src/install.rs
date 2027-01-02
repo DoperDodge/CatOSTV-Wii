@@ -161,6 +161,15 @@ pub const BASE_PACKAGES: &[&str] = &[
     "python",
     "curl",
     "moonlight-qt",
+    // What CatosTV's own Dolphin runs with (dolphin/packages.txt) and nothing
+    // else here brings.
+    "enet",
+    "fmt",
+    "libspng",
+    "miniupnpc",
+    "minizip-ng",
+    "pugixml",
+    "sfml",
     // Phone media controls (KDE Connect) for Catfyn's player: MPRIS in mpv
     "mpv-mpris",
     // Recents thumbnails (screenshots)
@@ -940,6 +949,17 @@ pub fn plan(cfg: &InstallConfig) -> Result<Plan> {
                 "{}".to_string(),
                 "+".to_string(),
             ])));
+            // CatosTV's Dolphin. (The TV works without it.)
+            ops.push(Op::try_run(Cmd::new("find").args([
+                m("/opt/catostv/dolphin/bin"),
+                "-type".to_string(),
+                "f".to_string(),
+                "-exec".to_string(),
+                "chmod".to_string(),
+                "755".to_string(),
+                "{}".to_string(),
+                "+".to_string(),
+            ])));
             ops.push(Op::run(chroot([
                 "chown",
                 "-R",
@@ -1568,6 +1588,28 @@ mod tests {
         );
         // CatTube's needs are installed.
         assert!(BASE_PACKAGES.contains(&"mpv") && BASE_PACKAGES.contains(&"python"));
+        // Dolphin's libraries: from the list, or with a package on it (seen on
+        // an installed TV). scripts/build-dolphin.sh keeps the file true.
+        let come_along = [
+            (
+                "base",
+                "bzip2 curl glibc libgcc libstdc++ systemd-libs xz zlib zstd",
+            ),
+            ("bluez", "bluez-libs"),
+            ("labwc", "libx11 libxkbcommon libglvnd"),
+            ("libcec", "libevdev"),
+            (
+                "moonlight-qt",
+                "qt6-base sdl3 hidapi libusb libxi libxrandr",
+            ),
+            ("mpv", "glslang lz4 lzo speexdsp spirv-tools xxhash"),
+        ];
+        for needed in include_str!("../../../dolphin/packages.txt").lines() {
+            let brought = come_along.iter().any(|(by, what)| {
+                BASE_PACKAGES.contains(by) && what.split(' ').any(|w| w == needed)
+            });
+            assert!(brought || BASE_PACKAGES.contains(&needed), "{needed}");
+        }
     }
     use crate::process::fake::FakeRunner;
     use std::collections::{HashMap, HashSet};
@@ -2242,11 +2284,14 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(
-            runs.iter()
-                .any(|c| c.starts_with("find /mnt/catostv/usr/local/bin -type f -exec chmod 755")),
-            "{runs:#?}"
-        );
+        for folder in [
+            "usr/local/bin",
+            "usr/local/lib/catostv",
+            "opt/catostv/dolphin/bin",
+        ] {
+            let find = format!("find /mnt/catostv/{folder} -type f -exec chmod 755");
+            assert!(runs.iter().any(|c| c.starts_with(&find)), "{runs:#?}");
+        }
     }
 
     #[test]

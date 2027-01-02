@@ -218,8 +218,9 @@ mod tests {
             large,
             [
                 "<windowRule identifier=\"*\" type=\"normal\"> <action name=\"If\"> \
-                 <query identifier=\"waydroid*\" /> <else><action name=\"Maximize\" /></else> \
-                 </action> </windowRule>"
+                 <query identifier=\"waydroid*\" /> <query identifier=\"zenity\" /> \
+                 <query identifier=\"*kdialog\" /> \
+                 <else><action name=\"Maximize\" /></else> </action> </windowRule>"
             ]
         );
     }

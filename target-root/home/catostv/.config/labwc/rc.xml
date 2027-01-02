@@ -242,7 +242,8 @@
          "normal" are Wayland windows without a parent whose size can be
          changed, and X11 windows that say so. Of those, CatosTV gives the
          ones that are made for one size theirs back: labwc's rules cannot
-         see that (catostv_core::desk::fit). -->
+         see that (catostv_core::desk::fit). The boxes with which scripts say
+         something ("Reconfiguring…") could be larger, but have no use for it. -->
     <windowRule identifier="*" type="normal">
       <action name="If">
         <!-- No Maximize for Android: its windows already come at the
@@ -252,6 +253,8 @@
              ids: "waydroid.<package>" (multi-window) and "Waydroid" (full
              UI); matching is case-insensitive. -->
         <query identifier="waydroid*" />
+        <query identifier="zenity" />
+        <query identifier="*kdialog" />
         <else><action name="Maximize" /></else>
       </action>
     </windowRule>

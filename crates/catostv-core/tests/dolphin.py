@@ -63,12 +63,12 @@ class Dolphin(unittest.TestCase):
         self.file(f"{OLD}/data/dolphin-emu/Wii/title/00010000/save.bin", "a save")
         self.file(f"{OLD}/data/dolphin-emu/GC/MemoryCardA.USA.raw", "a card")
         self.file(f"{OLD}/config/dolphin-emu/Dolphin.ini",
-                  "[General]\nISOPaths = 2\nISOPath0 = /run/user/1000/doc/1a2b3c4d/Wii games\n"
+                  "[General]\nISOPaths = 2\nISOPath0 = /run/user/1000/doc/zis6wCuELTgOnFpf0gGJ7A/Wii games\n"
                   f"ISOPath1 = /media/stick\nNANDRootPath = {self.home}/{OLD}/data/dolphin-emu/Wii\n"
                   "[Display]\nFullscreen = False\n[Core]\nGFXBackend = Vulkan\n[DSP]\nBackend = Pulse\n")
         self.file(f"{OLD}/config/dolphin-emu/WiimoteNew.ini",
                   "[Wiimote1]\nSource = 1\nButtons/A = `Click 0`\n")
-        self.documents = f"1a2b3c4d\t{self.home}/Downloads/Wii games\n"
+        self.documents = f"zis6wCuELTgOnFpf0gGJ7A\t{self.home}/Downloads/Wii games\n"
 
     def calls(self, word):
         return [a for a in self.ran if word in a]
@@ -103,6 +103,17 @@ class Dolphin(unittest.TestCase):
         for where, number in (("above", "1"), ("below", "0")):
             self.file(".config/catostv/wiimote.conf", f"[pointer]\nbar = {where}\n")
             self.assertEqual(self.d.sensor_bar(), {"SYSCONF.BT.BAR": number})
+
+    def test_a_tv_without_vulkan_shows_its_games_too(self):
+        code = 1
+        self.d.subprocess.run = lambda *_, **__: subprocess.CompletedProcess([], code, "", "")
+        self.assertEqual(self.d.graphics(), {"Dolphin.Core.GFXBackend": "OGL"})
+        self.file(".config/dolphin-emu/Dolphin.ini", "[Core]\nGFXBackend = Vulkan\n")
+        self.assertEqual(self.d.graphics(), {}, "the user's choice")
+        self.file(".config/dolphin-emu/Dolphin.ini", "[Core]\nGFXBackend =\n")
+        code = 0
+        self.assertEqual(self.d.graphics(), {})
+        compile(self.d.VULKAN, "VULKAN", "exec")
 
     def test_the_menu_grows_with_the_tv(self):
         for size, scale, factor in (("1280x720", 1, 1.0), ("1920x1080", 1, 1.5),

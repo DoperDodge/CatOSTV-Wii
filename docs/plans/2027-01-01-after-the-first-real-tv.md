@@ -239,9 +239,11 @@ differently, and then it helps to know which.
 The original's updater is in the code (`updates.rs`, `/usr/local/lib/catostv/update`),
 but it asks the original's server, and that never has a release of this edition.
 
-- [ ] **5.1 The design**, written down first: where releases come from (this repository's
+- [x] **5.1 The design**, written down first: where releases come from (this repository's
       GitHub Releases), who signs them and where the key is, what happens when the power
       goes in the middle, how to go back, what is kept (apps, sign-ins, saves, settings).
+      It is [docs/UPDATES.md](../UPDATES.md): the new version is put together next to the
+      running one, and the next start swaps them.
 - [ ] **5.2 Build it**, with tests on the virtual TV: an update, a power cut at every
       stage, going back, a damaged and a wrongly signed download.
 - [ ] **5.3 The way there.** The installed version can't update itself to the first one that

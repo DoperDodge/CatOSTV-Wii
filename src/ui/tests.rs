@@ -288,3 +288,87 @@ fn a_picked_up_app_stays_under_the_pointer() {
         assert_eq!(name(&w, to), "App 1");
     }
 }
+
+/// Each of these answers where it is drawn, and a place between two of them
+/// belongs to the dialog.
+fn answers(w: &World, all: &[Target], what: &str) {
+    for t in all {
+        let at = w.place(*t).unwrap_or_else(|| panic!("{what}: no {t:?}"));
+        assert_eq!(hit_test(&w.hits, at.center()), Some(*t), "{what}");
+    }
+}
+
+fn keys(osk: &catostv_core::osk::Osk) -> Vec<Target> {
+    let row = |(r, keys): (usize, Vec<_>)| (0..keys.len()).map(move |k| Target::OverlayKey(r, k));
+    osk.rows().into_iter().enumerate().flat_map(row).collect()
+}
+
+#[test]
+fn a_hand_reaches_all_of_files_dialogs() {
+    use catostv_core::files::{Entry, FileOption, FilesMenu, Kind};
+    let mut w = World::new();
+    let entry = |name: &str, kind| Entry {
+        name: name.into(),
+        path: format!("/{name}"),
+        kind,
+        size: 1,
+    };
+    let (mut files, _) = Files::open(vec![entry("Home", Kind::Folder)]);
+    files.on_listed("/Home", Ok(vec![entry("cat.jpg", Kind::Image)]));
+    w.shell.files = Some(files);
+    w.press(&[Right, Action::Options], By::Arrows);
+    let options = w.shell.files.as_ref().unwrap().options();
+    assert!(options.len() > 5, "{options:?}");
+    let item = |n: usize| (0..n).map(Target::Item).collect::<Vec<_>>();
+    answers(&w, &item(options.len()), "options");
+
+    let choose = |w: &mut World, o: FileOption| {
+        let k = options.iter().position(|x| *x == o).unwrap();
+        w.with(|shell, ctx| shell.pointer(Target::Item(k), true, ctx));
+        w.rest(By::Arrows);
+    };
+    choose(&mut w, FileOption::Delete);
+    answers(&w, &item(2), "delete");
+    let (a, b) = (w.place(Target::Item(0)), w.place(Target::Item(1)));
+    let between = a
+        .unwrap()
+        .right_center()
+        .lerp(b.unwrap().left_center(), 0.5);
+    assert_eq!(hit_test(&w.hits, between), None);
+
+    w.press(&[Action::Back, Action::Options], By::Arrows);
+    choose(&mut w, FileOption::Rename);
+    let menu = &w.shell.files.as_ref().unwrap().menu;
+    let Some(FilesMenu::Edit(edit)) = menu else {
+        panic!("{menu:?}")
+    };
+    answers(&w, &keys(&edit.osk), "a name");
+}
+
+#[test]
+fn a_hand_reaches_catfyns_keys_and_menu() {
+    use catostv_core::fin::ACCOUNT_OPTIONS;
+    let mut w = World::new();
+    let (fin, _) = Fin::open(&w.media.accounts);
+    w.shell.fin = Some(fin);
+    w.press(&[Down; 4], By::Arrows);
+    w.press(&[Action::Ok], By::Arrows);
+    let Some(Screen::Address { osk, .. }) = w.shell.fin.as_ref().unwrap().screen() else {
+        panic!("not where an address is typed")
+    };
+    answers(&w, &keys(osk), "address");
+
+    w.media.accounts.add(Account {
+        server: "http://tv:8096".into(),
+        user_id: "one".into(),
+        token: "t".into(),
+        ..Account::default()
+    });
+    let (mut fin, _) = Fin::open(&w.media.accounts);
+    fin.on_home(Ok(HomeData::default()));
+    w.shell.fin = Some(fin);
+    w.press(&[Action::Ok, Action::Ok], By::Arrows);
+    assert!(w.shell.fin.as_ref().unwrap().has_menu());
+    let all: Vec<Target> = (0..ACCOUNT_OPTIONS.len()).map(Target::Item).collect();
+    answers(&w, &all, "account");
+}

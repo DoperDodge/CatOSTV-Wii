@@ -11,7 +11,7 @@ use crate::widgets::{self, ButtonStyle};
 use catostv_core::files::{self, EditKind, Files, FilesMenu, Kind, Pane};
 use catostv_core::installer::Scan;
 use catostv_core::shell::Target;
-use eframe::egui::{Align2, Color32};
+use eframe::egui::{Align2, Color32, Rect};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -372,6 +372,14 @@ fn draw_list(c: &C, f: &Files, images: &Images, now: f64) {
     }
 }
 
+/// A click next to it closes it, and one between its buttons does nothing.
+fn dialog(c: &C, w: f32, h: f32) -> Rect {
+    c.hit(c.screen, Target::Outside);
+    let m = widgets::modal(c, w, h);
+    c.hit(m, Target::Item(usize::MAX));
+    m
+}
+
 fn draw_menu(c: &C, f: &Files) {
     match &f.menu {
         None => {}
@@ -382,7 +390,7 @@ fn draw_menu(c: &C, f: &Files) {
                 .map(|e| e.name.clone())
                 .unwrap_or_else(|| crate::i18n::tr(&f.title()));
             let h = 96.0 + opts.len() as f32 * 58.0;
-            let m = widgets::modal(c, 440.0, h);
+            let m = dialog(c, 440.0, h);
             let (mx, my) = c.to_design(m.min);
             c.text(
                 mx + 32.0,
@@ -403,12 +411,13 @@ fn draw_menu(c: &C, f: &Files) {
                 };
                 let label = crate::i18n::tr(o.label());
                 widgets::button(c, rect, &label, style, t);
+                c.hit(rect, Target::Item(k));
             }
         }
         Some(FilesMenu::ConfirmDelete(sel)) => {
             let name = f.focused().map(|e| e.name.as_str()).unwrap_or("");
             let folder = f.focused().is_some_and(|e| e.is_dir());
-            let m = widgets::modal(c, 560.0, 220.0);
+            let m = dialog(c, 560.0, 220.0);
             let (mx, my) = c.to_design(m.min);
             c.text(
                 mx + 280.0,
@@ -449,6 +458,7 @@ fn draw_menu(c: &C, f: &Files) {
                     ButtonStyle::Secondary
                 };
                 widgets::button(c, rect, label, style, t);
+                c.hit(rect, Target::Item(k));
             }
         }
         Some(FilesMenu::Edit(edit)) => {
@@ -456,12 +466,16 @@ fn draw_menu(c: &C, f: &Files) {
                 EditKind::Rename(_) => "Rename",
                 EditKind::NewFolder => "New folder",
             });
-            let panel = c.r(240.0, 70.0, 800.0, 590.0);
+            let h = 90.0 + widgets::keyboard_height() + 40.0;
+            let y = (720.0 - h) / 2.0;
+            let panel = c.r(240.0, y, 800.0, h);
             c.scrim();
+            c.hit(c.screen, Target::Outside);
             c.glass(panel, 32.0);
+            c.hit(panel, Target::Item(usize::MAX));
             c.text(
                 640.0,
-                118.0,
+                y + 48.0,
                 Align2::CENTER_CENTER,
                 &title,
                 24.0,
@@ -472,12 +486,12 @@ fn draw_menu(c: &C, f: &Files) {
                 c,
                 &edit.osk,
                 280.0,
-                160.0,
+                y + 90.0,
                 720.0,
                 &crate::i18n::tr("Name"),
                 true,
                 "files-osk",
-                &|_, _| Target::Outside,
+                &|r, col| Target::OverlayKey(r, col),
             );
         }
     }

@@ -1636,6 +1636,128 @@ fn a_place_under_the_pointer_shows_its_files() {
 }
 
 #[test]
+fn the_dialogs_of_files_take_the_pointer() {
+    use crate::files::{Entry, FileOption, Files, FilesEffect, FilesMenu, Kind};
+    let f = Fixture::new();
+    let mut s = Shell::new();
+    let (mut files, _) = Files::open(vec![place("Home")]);
+    let film = |name: &str| Entry {
+        name: name.into(),
+        path: format!("/Home/{name}"),
+        kind: Kind::Video,
+        size: 1,
+    };
+    files.on_listed("/Home", Result::Ok(vec![film("a.mkv"), film("b.mkv")]));
+    s.files = Some(files);
+    let menu = |s: &Shell| s.files.as_ref().and_then(|f| f.menu.clone());
+    let option = |s: &Shell, o: FileOption| {
+        let all = s.files.as_ref().unwrap().options();
+        Target::Item(all.iter().position(|x| *x == o).unwrap())
+    };
+    s.pointer(Target::Files(1), false, &f.ctx());
+    s.handle(Action::Options, &f.ctx());
+
+    // The selection follows, and what lies behind doesn't answer.
+    let delete = option(&s, FileOption::Delete);
+    assert!(s.pointer(delete, false, &f.ctx()).is_empty());
+    assert!(matches!((menu(&s), delete), (Some(FilesMenu::Options(i)), Target::Item(k)) if i == k));
+    assert!(s.pointer(Target::Files(0), true, &f.ctx()).is_empty());
+    assert!(s.pointer(Target::Item(40), true, &f.ctx()).is_empty());
+    assert!(matches!(menu(&s), Some(FilesMenu::Options(_))));
+
+    // Delete, with its question.
+    s.pointer(delete, true, &f.ctx());
+    assert!(matches!(menu(&s), Some(FilesMenu::ConfirmDelete(1))));
+    assert!(s.pointer(Target::Item(2), true, &f.ctx()).is_empty());
+    let gone = Effect::Files(FilesEffect::Delete("/Home/b.mkv".into()));
+    assert_eq!(s.pointer(Target::Item(0), true, &f.ctx()), vec![gone]);
+
+    // A name, key by key.
+    s.handle(Action::Options, &f.ctx());
+    let rename = option(&s, FileOption::Rename);
+    s.pointer(rename, true, &f.ctx());
+    assert!(
+        s.pointer(Target::OverlayKey(1, 0), false, &f.ctx())
+            .is_empty()
+    );
+    s.pointer(Target::OverlayKey(1, 0), true, &f.ctx());
+    let Some(FilesMenu::Edit(edit)) = menu(&s) else {
+        panic!("still typing")
+    };
+    assert_eq!(edit.osk.focus(), (1, 0));
+    assert_ne!(edit.osk.text(), "b.mkv", "the key was pressed");
+
+    // Next to a dialog: back, and only as long as there is one.
+    s.pointer(Target::Outside, true, &f.ctx());
+    assert!(menu(&s).is_none() && s.files.is_some());
+    assert!(s.pointer(Target::Outside, true, &f.ctx()).is_empty());
+    assert!(s.files.is_some());
+}
+
+#[test]
+fn catfyns_keyboard_and_its_menu_take_the_pointer() {
+    use crate::fin::{Fin, FinEffect, Screen};
+    use crate::jellyfin::{Account, Accounts};
+    let mut f = Fixture::new();
+    let mut s = Shell::new();
+    let (fin, _) = Fin::open(&Accounts::default());
+    s.fin = Some(fin);
+    // Connect → its last row → an address by hand.
+    let last = (0..9)
+        .rev()
+        .find(|i| {
+            s.pointer(Target::Fin(0, *i), false, &f.ctx());
+            matches!(s.fin.as_ref().unwrap().screen(), Some(Screen::Connect { index, .. }) if index == i)
+        })
+        .unwrap();
+    for row in (0..=last).rev() {
+        s.pointer(Target::Fin(0, row), true, &f.ctx());
+        if matches!(
+            s.fin.as_ref().unwrap().screen(),
+            Some(Screen::Address { .. })
+        ) {
+            break;
+        }
+    }
+    let typed = |s: &Shell| match s.fin.as_ref().unwrap().screen() {
+        Some(Screen::Address { osk, .. }) => osk.text().to_string(),
+        other => panic!("not the address: {other:?}"),
+    };
+    assert_eq!(typed(&s), "");
+    s.pointer(Target::OverlayKey(1, 2), true, &f.ctx());
+    assert_eq!(typed(&s).chars().count(), 1);
+
+    // An account's menu.
+    let account = |user: &str| Account {
+        server: "http://tv:8096".into(),
+        user_id: user.into(),
+        token: "t".into(),
+        ..Account::default()
+    };
+    f.media.accounts.add(account("one"));
+    f.media.accounts.add(account("two"));
+    let (mut fin, _) = Fin::open(&f.media.accounts);
+    fin.on_home(Result::Ok(Default::default()));
+    s.fin = Some(fin);
+    s.handle(Action::Ok, &f.ctx());
+    s.pointer(Target::Fin(0, 0), true, &f.ctx());
+    let menu = |s: &Shell| match s.fin.as_ref().unwrap().screen() {
+        Some(Screen::Settings { menu, .. }) => *menu,
+        other => panic!("not the settings: {other:?}"),
+    };
+    assert_eq!(menu(&s), Some((0, 0)));
+    assert!(s.pointer(Target::Fin(0, 1), true, &f.ctx()).is_empty());
+    assert!(s.pointer(Target::Item(3), true, &f.ctx()).is_empty());
+    s.pointer(Target::Item(2), false, &f.ctx());
+    assert_eq!(menu(&s), Some((0, 2)));
+    s.pointer(Target::Outside, true, &f.ctx());
+    assert_eq!(menu(&s), None);
+    s.pointer(Target::Fin(0, 0), true, &f.ctx());
+    let hidden = Effect::Fin(FinEffect::SetIncognito(0, true));
+    assert_eq!(s.pointer(Target::Item(1), true, &f.ctx()), vec![hidden]);
+}
+
+#[test]
 fn a_season_under_the_pointer_shows_its_episodes() {
     use crate::fin::{Fin, FinEffect};
     let item = |id: &str, kind: &str| crate::jellyfin::Item {

@@ -461,6 +461,26 @@ impl Files {
         matches!(self.menu, Some(FilesMenu::Edit(_)))
     }
 
+    /// The pointer is on entry `i` of the open menu.
+    pub fn focus_option(&mut self, i: usize) -> bool {
+        let options = self.options().len();
+        match &mut self.menu {
+            Some(FilesMenu::Options(at)) if i < options => *at = i,
+            Some(FilesMenu::ConfirmDelete(at)) if i < 2 => *at = i,
+            _ => return false,
+        }
+        true
+    }
+
+    /// The pointer is on a key, while a name is being typed.
+    pub fn focus_key(&mut self, row: usize, col: usize) -> bool {
+        let Some(FilesMenu::Edit(edit)) = &mut self.menu else {
+            return false;
+        };
+        edit.osk.set_focus(row, col);
+        true
+    }
+
     /// The options for the focused entry (entry options first, then the
     /// folder's own: New folder, Paste when something was copied).
     pub fn options(&self) -> Vec<FileOption> {

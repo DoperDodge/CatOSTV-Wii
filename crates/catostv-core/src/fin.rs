@@ -1051,6 +1051,36 @@ impl Fin {
         }
     }
 
+    /// The menu of an account is open.
+    pub fn has_menu(&self) -> bool {
+        matches!(self.screen(), Some(Screen::Settings { menu: Some(_), .. }))
+    }
+
+    /// The pointer is on entry `i` of that menu.
+    pub fn focus_option(&mut self, i: usize) -> bool {
+        match self.stack.last_mut() {
+            Some(Screen::Settings {
+                menu: Some((_, at)),
+                ..
+            }) if i < ACCOUNT_OPTIONS.len() => {
+                *at = i;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The pointer is on a key of the keyboard.
+    pub fn focus_key(&mut self, row: usize, col: usize) -> bool {
+        match self.stack.last_mut() {
+            Some(Screen::Address { osk, .. } | Screen::SignIn { osk, .. }) => {
+                osk.set_focus(row, col);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Focusing (row, col) replaces the episodes shown: it is another season.
     pub fn is_other_season(&self, row: usize, col: usize) -> bool {
         matches!(self.screen(), Some(Screen::Series { season, .. }) if row == 0 && *season != col)

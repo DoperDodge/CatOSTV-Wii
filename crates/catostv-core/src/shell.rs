@@ -1215,12 +1215,13 @@ pub enum Target {
     /// … and "Close all".
     RecentCloseAll,
     RecentPrograms,
-    /// Item `i` of the top overlay's list or button row.
+    /// Item `i` of the top overlay's list or button row, or of a dialog in
+    /// Files or Catfyn. `usize::MAX`: between them, where nothing is.
     Item(usize),
     /// A place on the bar of the volume in Quick settings, 0 to 100. The
     /// volume is item `i`.
     QuickLevel(usize, u8),
-    /// A key of the top overlay's on-screen keyboard.
+    /// A key of the top overlay's on-screen keyboard, or of the page's.
     OverlayKey(usize, usize),
     /// The dimmed area around an overlay: a click closes it. Without one:
     /// back from an open page of Settings.
@@ -2602,6 +2603,9 @@ impl Shell {
         {
             return match target {
                 Target::Fin(r, c) => f.focus(r, c, &ctx.media.accounts),
+                Target::Item(i) => f.focus_option(i),
+                Target::OverlayKey(r, c) => f.focus_key(r, c),
+                Target::Outside => f.has_menu(),
                 _ => false,
             };
         }
@@ -2609,6 +2613,11 @@ impl Shell {
             && !overlay_open
         {
             return match target {
+                Target::Item(i) => f.focus_option(i),
+                Target::OverlayKey(r, c) => f.focus_key(r, c),
+                Target::Outside => f.menu.is_some(),
+                // Behind a dialog.
+                _ if f.menu.is_some() => false,
                 Target::Files(i) => {
                     f.focus_row(i);
                     true

@@ -1207,7 +1207,8 @@ pub fn keys<H: Copy>(
         let has = focused && at == keys.focus();
         let t = c.anim((id, at), if has { 1.0 } else { 0.0 });
         let rect = c.r(x + kx, y + ky, kw, kh);
-        c.hit(rect, key_hit(at.0, at.1));
+        // What lies between two keys belongs to the nearer one.
+        c.hit(rect.expand(c.len(osk::GAP / 2.0)), key_hit(at.0, at.1));
         key(c, rect, &cap, t);
     }
 }

@@ -1133,7 +1133,7 @@ fn draw_entry(
         &placeholder,
         !busy,
         "fin-osk",
-        &|_, _| Target::Outside,
+        &|r, col| Target::OverlayKey(r, col),
     );
     if busy {
         let msg = crate::i18n::tr("Signing in…");
@@ -1616,6 +1616,7 @@ fn draw_settings(
         };
         let c = &layer;
         let m = widgets::modal(c, 480.0, 300.0);
+        c.hit(m, Target::Item(usize::MAX));
         let (mx, my) = c.to_design(m.min);
         let name = accounts
             .list
@@ -1656,6 +1657,7 @@ fn draw_settings(
                 },
                 t,
             );
+            c.hit(rect, Target::Item(k));
         }
     }
 }

@@ -91,6 +91,14 @@ impl Slideshow {
         }
     }
 
+    /// Home's background: one picture, as it is, that stays.
+    pub fn still(picture: PathBuf) -> Self {
+        Self {
+            secs: f32::INFINITY,
+            ..Self::new(vec![picture])
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.pics.is_empty()
     }

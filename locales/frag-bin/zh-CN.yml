@@ -127,6 +127,9 @@
 "Play next episode automatically": "自动播放下一集"
 "When the end credits start": "片尾字幕开始时"
 "Countdown": "倒计时"
+"That picture is behind Home now": "这张图片已成为主页背景"
+"It shows with the other theme, in Settings": "在“设置”中换用另一种主题后才会显示"
+"This picture can't be read": "无法读取这张图片"
 "Before the next episode starts": "下一集开始前"
 # bin/catostv-shell（toast 经 show_toast 统一翻译；此处登记静态原文）
 "Remote shortcuts are unavailable": "遥控快捷方式不可用"

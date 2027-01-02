@@ -165,12 +165,14 @@ fn parse_key_map(v: &str) -> Option<(u16, crate::key_mapper::Action)> {
 }
 
 /// Settings → Customization → Home background: key and label. "glow" is
-/// the drifting light; the others are softly blurred pictures from the
-/// screensaver's collections. Cats by default.
-pub const HOME_BACKGROUNDS: [(&str, &str); 3] = [
+/// the drifting light; cats and photos are softly blurred pictures from the
+/// screensaver's collections, and the last is one the user chose in Files.
+/// Cats by default.
+pub const HOME_BACKGROUNDS: [(&str, &str); 4] = [
     ("glow", "Glow"),
     ("cats", "Cats"),
     ("photos", "Random photos"),
+    (crate::own_picture::KEY, "Own picture"),
 ];
 pub const DEFAULT_HOME_BACKGROUND: &str = "cats";
 
@@ -701,8 +703,8 @@ mod tests {
             UiPrefs::from_conf("home_background = dogs\n").home_background,
             "cats"
         );
-        assert_eq!(cycle_home_background("glow", -1), "photos");
-        assert_eq!(cycle_home_background("photos", 1), "glow");
+        assert_eq!(cycle_home_background("glow", -1), "own");
+        assert_eq!(cycle_home_background("own", 1), "glow");
         assert_eq!(home_background_label("cats"), "Cats");
         // Catfyn autoplay: on, 10 s by default; only 5/10/15.
         let d = UiPrefs::default();

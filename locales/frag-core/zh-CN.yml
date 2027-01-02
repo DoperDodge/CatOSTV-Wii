@@ -116,6 +116,8 @@
 "Home background": "主页背景"
 "Behind Home and the other pages": "作为主页和其他页面的背景"
 "Glow": "光晕"
+"Own picture": "自选图片"
+"Choose it in Files: hold OK on a picture": "在“文件”中选择：在图片上长按 OK"
 "Cats": "猫咪"
 "Random photos": "随机照片"
 "Screensaver": "屏保"
@@ -295,6 +297,7 @@
 "Delete": "删除"
 "New folder": "新建文件夹"
 "Paste": "粘贴"
+"Use as Home background": "设为主页背景"
 
 # ---- 安装器步骤与错误（install.rs plan 步骤标签 / InstallEvent / real_check）----
 "Checking your PC": "检查电脑"

@@ -55,8 +55,8 @@ use catostv_core::windows::{Act, Window};
 use catostv_core::wlpointer::PAGE_STEP;
 use catostv_core::x11;
 use catostv_core::{
-    android, cec, compositor, cursor, desktop, env, hands, idle, kdeconnect, keyboard, permissions,
-    power, remote, steam, uinput, wait,
+    android, cec, compositor, cursor, desktop, env, hands, idle, kdeconnect, keyboard, own_picture,
+    permissions, power, remote, steam, uinput, wait,
 };
 use eframe::egui::{self, Rect};
 use std::cell::RefCell;
@@ -169,6 +169,8 @@ enum Msg {
     SaverPictures(Vec<PathBuf>),
     /// New pictures for Home's background, of this kind.
     HomePictures(String, Vec<PathBuf>),
+    /// The picture chosen in Files is ready to go behind Home, or not.
+    OwnPicture(Result<(), String>),
     Weather(Option<catostv_core::screensaver::Weather>),
     /// Catfyn results.
     FinServers(Vec<jf::Server>),
@@ -2312,6 +2314,16 @@ impl ShellApp {
             self.home_bg = None;
             return;
         }
+        if want == own_picture::KEY {
+            let picture = own_picture::path(&self.home);
+            if self.home_bg.as_ref().is_none_or(|(k, _)| *k != want) {
+                // (Nothing chosen yet, or it couldn't be read: the glow.)
+                self.home_bg =
+                    (picture.is_file()).then(|| (want, catostv::saver::Slideshow::still(picture)));
+            }
+            self.move_home_bg(ctx);
+            return;
+        }
         let kind = Pictures::from_key(&want);
         if self.home_bg.as_ref().is_none_or(|(k, _)| *k != want) {
             let pics = ss::cached(&ss::cache_dir(&self.home, kind));
@@ -2326,6 +2338,13 @@ impl ShellApp {
             self.jobs
                 .spawn(move || Msg::HomePictures(want, catostv::saver::fetch(&home, kind)));
         }
+        self.move_home_bg(ctx);
+    }
+
+    fn move_home_bg(&mut self, ctx: &egui::Context) {
+        let Some((_, show)) = self.home_bg.as_mut() else {
+            return;
+        };
         let px = ctx.content_rect().size() * ctx.pixels_per_point();
         show.tick(ctx, [px.x.round() as u32, px.y.round() as u32]);
         // Keep cross-fades smooth, then let the TV rest between pictures.
@@ -4379,6 +4398,14 @@ impl ShellApp {
                 };
                 Msg::FilesListed(dir, r)
             }),
+            FilesEffect::Background(entry) => {
+                let home = self.home.clone();
+                self.jobs.spawn(move || {
+                    let from = Path::new(&entry.path);
+                    let done = own_picture::take(&mut SystemRunner, from, &home);
+                    Msg::OwnPicture(done.map_err(|e| e.to_string()))
+                });
+            }
             FilesEffect::Play(entry) => {
                 const PLAYER_ID: &str = "catostv-files-player";
                 if self.mgr().is_running(PLAYER_ID) {
@@ -5389,6 +5416,20 @@ impl ShellApp {
                 {
                     s.add(new);
                 }
+            }
+            Msg::OwnPicture(Ok(())) => {
+                self.prefs.home_background = own_picture::KEY.into();
+                self.home_bg = None;
+                self.save_prefs(ctx);
+                let note = match self.prefs.theme {
+                    prefs::Theme::Flat => "It shows with the other theme, in Settings",
+                    _ => "That picture is behind Home now",
+                };
+                self.show_toast(ctx, note);
+            }
+            Msg::OwnPicture(Err(e)) => {
+                eprintln!("catostv-shell: a picture for Home: {e}");
+                self.show_toast(ctx, "This picture can't be read");
             }
             Msg::SaverPictures(new) => {
                 self.saver_fetching = false;

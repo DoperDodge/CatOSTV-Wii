@@ -291,6 +291,8 @@ pub enum FilesEffect {
     Play(Entry),
     /// Install an APK through Android.
     InstallApk(String),
+    /// Put this picture behind Home (`crate::own_picture`).
+    Background(Entry),
     /// Delete this file or folder (with everything in it).
     Delete(String),
     /// Rename `path` to `new_name` inside its folder.
@@ -311,6 +313,7 @@ pub enum FilesEffect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileOption {
     Open,
+    Background,
     Rename,
     Copy,
     Cut,
@@ -323,6 +326,7 @@ impl FileOption {
     pub fn label(self) -> &'static str {
         match self {
             FileOption::Open => "Open",
+            FileOption::Background => "Use as Home background",
             FileOption::Rename => "Rename",
             FileOption::Copy => "Copy",
             FileOption::Cut => "Cut",
@@ -461,9 +465,12 @@ impl Files {
     /// folder's own: New folder, Paste when something was copied).
     pub fn options(&self) -> Vec<FileOption> {
         let mut v = Vec::new();
-        if self.focused().is_some() {
+        if let Some(e) = self.focused() {
+            v.push(FileOption::Open);
+            if e.kind == Kind::Image {
+                v.push(FileOption::Background);
+            }
             v.extend([
-                FileOption::Open,
                 FileOption::Rename,
                 FileOption::Copy,
                 FileOption::Cut,
@@ -595,6 +602,11 @@ impl Files {
                                 if let Some(e) = self.focused().cloned() {
                                     effects.extend(self.open_entry(e));
                                 }
+                            }
+                            FileOption::Background => {
+                                self.menu = None;
+                                effects
+                                    .extend(self.focused().cloned().map(FilesEffect::Background));
                             }
                             FileOption::Rename => {
                                 if let Some(e) = self.focused().cloned() {
@@ -839,6 +851,26 @@ mod tests {
         assert_eq!(f.title(), "USB");
         // Back in the places pane leaves the app.
         assert!(f.handle(Action::Back).1);
+    }
+
+    #[test]
+    fn a_picture_can_go_behind_home() {
+        let (mut f, _) = Files::open(vec![entry("Pictures", Kind::Folder)]);
+        let all = vec![
+            entry("cat.jpg", Kind::Image),
+            entry("film.mkv", Kind::Video),
+        ];
+        f.on_listed("/home/catostv/Pictures", Ok(all.clone()));
+        f.handle(Action::Options);
+        assert_eq!(f.options()[1], FileOption::Background);
+        f.handle(Action::Down);
+        assert_eq!(
+            f.handle(Action::Ok).0,
+            vec![FilesEffect::Background(all[0].clone())]
+        );
+        assert!(f.menu.is_none());
+        f.handle(Action::Down);
+        assert!(!f.options().contains(&FileOption::Background), "a film");
     }
 
     #[test]

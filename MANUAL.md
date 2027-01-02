@@ -5,6 +5,7 @@ doesn't match your TV, please open an issue.
 
 - [Installing](#installing)
 - [Keys and buttons](#keys-and-buttons)
+- [A picture of your own behind Home](#a-picture-of-your-own-behind-home)
 - [Open windows and running programs](#open-windows-and-running-programs)
 - [The on-screen keyboard](#the-on-screen-keyboard)
 - [CatTube (YouTube)](#cattube-youtube)
@@ -74,6 +75,17 @@ CatosTV; the other controller buttons go to the app.
 Each controller can switch to the **Nintendo layout** (A and B swapped) or
 use other buttons in **Settings → Navigation & controllers**. Turn off
 *Use controllers in CatosTV* if you only want them in games.
+
+---
+
+## A picture of your own behind Home
+
+In **Files**, hold OK on a picture and choose **Use as Home background**. CatosTV keeps a
+copy, so a USB stick can go again. The picture is cut to the shape of the TV and darkened a
+little, so that what is on it stays readable.
+
+**Settings → Customization → Home background** has it as *Own picture*, next to *Glow*, *Cats*
+and *Random photos*.
 
 ---
 

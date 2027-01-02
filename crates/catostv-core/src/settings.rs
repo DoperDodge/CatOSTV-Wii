@@ -774,7 +774,10 @@ pub fn rows_for(cat: Category, ctx: &ShellContext, apps_filter: &str) -> Vec<Row
             row(
                 RowId::HomeBackground,
                 "Home background",
-                "Behind Home and the other pages",
+                match ctx.prefs.home_background == crate::own_picture::KEY {
+                    true => "Choose it in Files: hold OK on a picture",
+                    false => "Behind Home and the other pages",
+                },
                 crate::prefs::home_background_label(&ctx.prefs.home_background),
                 RowKind::Choice,
             )

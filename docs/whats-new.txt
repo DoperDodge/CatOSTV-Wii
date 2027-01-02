@@ -8,3 +8,4 @@ The sound comes from the TV by itself
 Dolphin is built in, for GameCube and Wii games with the Wii Remotes you have
 Updates from Settings, and a way back to the version before
 See and change what an app from the Store may use, and a command line on the TV
+A picture of your own behind Home: hold OK on it in Files

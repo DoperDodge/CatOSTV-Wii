@@ -105,6 +105,7 @@ pub mod net;
 pub mod opening;
 pub mod outputs;
 pub mod overlay;
+pub mod own_picture;
 pub mod power;
 pub mod programs;
 pub mod running;

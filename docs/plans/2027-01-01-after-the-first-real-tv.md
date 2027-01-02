@@ -246,8 +246,9 @@ but it asks the original's server, and that never has a release of this edition.
       running one, and the next start swaps them.
 - [x] **5.2 Build it**, with tests on the virtual TV: an update, a power cut at every
       stage, going back, a damaged and a wrongly signed download.
-- [ ] **5.3 The way there.** The installed version can't update itself to the first one that
-      can. A simple manual way, without losing anything.
+- [x] **5.3 The way there.** The installed version can't update itself to the first one that
+      can. A simple manual way, without losing anything: *Update* on the USB stick. Tried
+      with an ISO built by GitHub, there and back and forward again.
 
 **To ask:** the signing key. Only the maintainer can put it into the repository's secrets.
 

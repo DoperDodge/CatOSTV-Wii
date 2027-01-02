@@ -546,6 +546,7 @@ is no real game and no real remote here.
 | The list of games by hand | One press starts a game |
 | The list with the D-pad | A starts a game. With an empty list A chooses a folder, and games that are copied meanwhile appear and have the D-pad. |
 | The remote while a Wii program runs | Dolphin has the remote itself, as a real one, without pairing anew. CatosTV's hand is gone. |
+| Two remotes | Dolphin has both, as players 1 and 2. Either one can open Quick settings and end the game, and both hands come back. Remote 2 then had the light of player 1; now it keeps its own. |
 | Home held for a second and a half | Quick settings over the game. The D-pad and A work there, and the game keeps the remote. |
 | *End game* | Back in the list after about a second, the hand a second later |
 | *Close* over a running game | Dolphin ends, Home and the hand are back |
@@ -564,12 +565,13 @@ of Dolphin while a remote was handed over, a black TV for five minutes after a c
 | The terminal with the on-screen keyboard and with a real one, `sudo` before and after a password was set | It makes room for the keyboard. `sudo` only with a password of one's own. |
 | *Permissions* of an app from the Store | With a real Flatpak: what was taken away was gone at its next start, and *As its maker made it* brought it back |
 | A picture of one's own behind Home, by hand from Files | Hold A, choose, and it is there. The options of a file, *Delete?* and the keyboard for names had never taken the hand, and neither had Catfyn's keyboard. They do now. |
+| A graphics driver that doesn't work, on the installed system | After three failed tries, about ten seconds, Home comes without it and says so |
 | Pictures of every kind Files knows as Home's background | Converted with the real ffmpeg; a photo taken upright is turned; the phone's notes in it, such as the place, are not copied |
 
 ### Still open
 
 - Updates: with a real release, on a real disk and a real USB stick, where it takes longer.
-- Dolphin: every real game, several players, a remote's speaker and rumble.
+- Dolphin: every real game, also with several players, a remote's speaker and rumble.
 - The black screen on a PC with an NVIDIA card. Something that explains it was found and
   changed, but there is no such card here.
 - All of it on a real TV, with real remotes, a real graphics card and real sign-in pages.

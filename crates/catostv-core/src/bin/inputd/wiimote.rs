@@ -771,6 +771,8 @@ impl<S: Sink> Service<S> {
         r.parts.clear();
         r.nodes.clear();
         (r.camera, r.plugged) = (CameraState::Off, Extension::None);
+        // The driver that gets it back lights the first one again.
+        r.can_light = false;
         let outs = self.seat.with(r.id, now, |e| {
             let mut outs = e.release(now);
             outs.extend(e.resync(Default::default(), now));
@@ -1907,6 +1909,21 @@ mod tests {
             self.device(n);
         }
 
+        /// Its four lights. The kernel's driver puts the first one on.
+        fn lamps(&self, hid: &str) {
+            for p in 0..4 {
+                let lit = if p == 0 { "255" } else { "0" };
+                self.write(&format!("hid/{hid}/leds/{hid}:blue:p{p}/brightness"), lit);
+            }
+        }
+
+        /// Which of its lights are on, as "0100".
+        fn lit(&self, hid: &str) -> String {
+            let on = |f| std::fs::read_to_string(f).unwrap().trim() != "0";
+            let all = parts::lights(&self.dir.join("hid").join(hid));
+            all.iter().map(|f| ["0", "1"][usize::from(on(f))]).collect()
+        }
+
         /// What can be read from it. Under its real name only once there is
         /// someone who writes.
         fn device(&mut self, n: u32) {
@@ -2065,9 +2082,12 @@ mod tests {
     fn a_game_gets_the_remotes_and_gives_them_back() {
         let mut rig = Rig::new("lend");
         let lender = rig.lender();
-        rig.remote(3, "a");
-        rig.remote(13, "b");
+        for (n, hid) in [(3, "a"), (13, "b")] {
+            rig.lamps(hid);
+            rig.remote(n, hid);
+        }
         rig.until("both", |r| r.s.remotes.len() == 2);
+        assert_eq!((rig.lit("a"), rig.lit("b")), ("1000".into(), "0100".into()));
         // Still held when the game starts.
         rig.button(3, Button::Right, true);
         rig.until("a press", |r| r.did(&Out::Shell(ShellCommand::NavRight)));
@@ -2133,11 +2153,14 @@ mod tests {
             matches!(helper.read(&mut rest), Ok(0))
         });
         assert_eq!(rig.told_game(), None);
+        rig.lamps("a");
+        rig.lamps("b");
         rig.wii_driver(23, "a", "hidraw8");
         rig.wii_driver(33, "b", "hidraw7");
         rig.until("ours again", |r| {
             r.open(0, Node::Core) && r.open(1, Node::Core)
         });
+        assert_eq!((rig.lit("a"), rig.lit("b")), ("1000".into(), "0100".into()));
         assert_eq!(rig.log.borrow().active, [true]);
         assert!(!rig.did(&Out::Shell(ShellCommand::Wake)), "not a new one");
         *rig.screen.borrow_mut() = Screen::default();

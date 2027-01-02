@@ -5,7 +5,7 @@ CatosTV's input service hands them to Dolphin while a game is in front. So
 Dolphin takes those, in the order of the players, and looks for none itself.
 
 diff --git a/Source/Core/Core/HW/WiimoteReal/IOhidapi.cpp b/Source/Core/Core/HW/WiimoteReal/IOhidapi.cpp
-index 36c9a23..354c2a3 100644
+index 36c9a23..89d923c 100644
 --- a/Source/Core/Core/HW/WiimoteReal/IOhidapi.cpp
 +++ b/Source/Core/Core/HW/WiimoteReal/IOhidapi.cpp
 @@ -4,7 +4,11 @@
@@ -81,7 +81,14 @@ index 36c9a23..354c2a3 100644
  }
  #endif
  
-@@ -113,12 +125,15 @@ auto WiimoteScannerHidapi::FindAttachedWiimotes() -> FindResults
+@@ -110,15 +122,22 @@ auto WiimoteScannerHidapi::FindAttachedWiimotes() -> FindResults
+   hid_device_info* list = hid_enumerate(0x0, 0x0);  // FYI: 0 for all VID/PID.
+   for (hid_device_info* device = list; device != nullptr; device = device->next)
+   {
++    // CatosTV: it has gone while the list was made. Remotes that come and go are usual here.
++    if (device->path == nullptr)
++      continue;
++
      const std::string name = device->product_string ? WStringToUTF8(device->product_string) : "";
      const bool is_wiimote =
          IsValidDeviceName(name) || IsKnownDeviceId({device->vendor_id, device->product_id});
@@ -99,7 +106,7 @@ index 36c9a23..354c2a3 100644
  
      auto wiimote = std::make_unique<WiimoteHidapi>(device->path);
      const bool is_balance_board = IsBalanceBoardName(name) || wiimote->IsBalanceBoard();
-@@ -134,6 +149,14 @@ auto WiimoteScannerHidapi::FindAttachedWiimotes() -> FindResults
+@@ -134,6 +153,14 @@ auto WiimoteScannerHidapi::FindAttachedWiimotes() -> FindResults
    }
    hid_free_enumeration(list);
  

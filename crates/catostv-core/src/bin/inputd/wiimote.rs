@@ -82,6 +82,10 @@ const HOVER_MS: u16 = 40;
 const LEND_RETRY: f64 = 0.1;
 /// Lending did not work: not again before this.
 const LEND_AGAIN: f64 = 5.0;
+/// A game that ended, or is no longer in front, gives the remotes back after
+/// this long. What is in front changes in steps (from a game to Quick settings
+/// over it), and a game must not see its remote go and come.
+const GIVE_BACK: f64 = 0.4;
 /// A remote that is lent or given back is between the kernel's drivers for a
 /// moment. It is gone if it isn't back after this long.
 const BETWEEN: f64 = 5.0;
@@ -328,6 +332,8 @@ enum Lent {
 struct Lease {
     helper: UnixStream,
     named: HashSet<PathBuf>,
+    /// No game wants them any more, since then.
+    over: Option<f64>,
 }
 
 impl Remote {
@@ -800,7 +806,15 @@ impl<S: Sink> Service<S> {
 
     /// Lend the remotes to the game in front, and take them back after it.
     fn lend(&mut self, now: f64) {
-        if self.seat.current_screen().game != Play::Wii {
+        let wanted = self.seat.current_screen().game == Play::Wii;
+        if let Some(lease) = self.lease.as_mut().filter(|_| wanted) {
+            lease.over = None;
+        }
+        if !wanted {
+            let since = self.lease.as_mut().map(|l| *l.over.get_or_insert(now));
+            if since.is_some_and(|t| now < t + GIVE_BACK) {
+                return;
+            }
             if self.lease.take().is_some() {
                 log("Wii Remotes: back from the game");
                 for r in &mut self.remotes {
@@ -821,6 +835,7 @@ impl<S: Sink> Service<S> {
                     self.lease = Some(Lease {
                         helper,
                         named: HashSet::new(),
+                        over: None,
                     });
                     self.lend_at = now;
                 }
@@ -1473,7 +1488,8 @@ impl<S: Sink> Service<S> {
             at.push(self.look_at);
             at.extend(self.seat.next_deadline());
             if self.lease.is_some() || self.seat.current_screen().game == Play::Wii {
-                at.push(self.lend_at);
+                let back = self.lease.as_ref().and_then(|l| l.over);
+                at.push(back.map_or(self.lend_at, |t| t + GIVE_BACK));
             }
             let ours = |r: &&Remote| r.part(Node::Core).is_some();
             for r in self.remotes.iter().filter(ours).filter(|r| !r.asked) {
@@ -2097,11 +2113,22 @@ mod tests {
         a.write_all(&[0x20, 0, 0, 0, 0, 0, 0xC8]).unwrap();
         rig.until("the battery", |r| r.s.remotes[0].battery == Some(4));
         assert!(rig.told_game().is_some(), "the game still has them");
+        // The shell writes down what is in front in more than one file, and
+        // each is looked at right away.
+        *rig.screen.borrow_mut() = screen(Front::App, None, true);
+        rig.s.look(rig.s.now());
+        rig.run(0.1);
+        *rig.screen.borrow_mut() = in_game(Front::App);
+        rig.s.look(rig.s.now());
+        rig.run(0.6);
+        let mut rest = [0; 8];
+        let held = helper.read(&mut rest).unwrap_err().kind();
+        assert_eq!(held, ErrorKind::WouldBlock, "it never let go");
+        assert_eq!(rig.told_game().as_ref(), Some(&both));
 
         // It ends.
         rig.forget();
         *rig.screen.borrow_mut() = screen(Front::App, Some("dolphin"), true);
-        let mut rest = [0; 8];
         rig.until("the helper is let go", |_| {
             matches!(helper.read(&mut rest), Ok(0))
         });

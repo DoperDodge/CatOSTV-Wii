@@ -1431,6 +1431,8 @@ pub enum Effect {
     AppLarger(bool),
     /// End the game that runs in Dolphin, back to its list of games.
     AppEndGame,
+    /// … and end Dolphin with it.
+    AppCloseWithGame,
     /// Open the on-screen keyboard once the app is in front again.
     AppKeyboard,
     /// Open Catfyn (its Home tile).
@@ -3792,6 +3794,7 @@ impl Shell {
                             let app = self.quick_app.as_ref();
                             let mouse = app.and_then(|a| a.mouse);
                             let larger = app.and_then(|a| a.larger);
+                            let game = app.is_some_and(|a| a.game);
                             self.overlays.pop();
                             self.quick_over_app = false;
                             return match item {
@@ -3813,6 +3816,7 @@ impl Shell {
                                         Effect::ReturnToApp,
                                     ]
                                 }
+                                QuickAppItem::Close if game => vec![Effect::AppCloseWithGame],
                                 QuickAppItem::Close => {
                                     vec![Effect::AppWindow(crate::toplevel::WindowAction::Close)]
                                 }

@@ -1964,6 +1964,12 @@ fn quick_settings_over_an_app_return_to_it() {
         press(&mut s, &f, &[Up, Ok]),
         vec![Effect::AppEndGame, Effect::ReturnToApp]
     );
+    // And Dolphin be closed: not only the game's window, which ends the game.
+    s.open_quick(true);
+    assert_eq!(
+        press(&mut s, &f, &[Up, Right, Ok]),
+        vec![Effect::AppCloseWithGame]
+    );
     // Opened inside CatosTV: Back just closes it, the page stays.
     s.page = Page::Apps;
     s.open_quick(false);

@@ -816,16 +816,17 @@ fn spawn_app_watcher(
                 let window = desk.front().map(|o| o.window.app_id.clone());
                 (app.map(|a| desk.home_app(&a)), window)
             };
+            // A game that has the Wii Remotes keeps them under Quick settings,
+            // so there is no moment without its app in one of the two places.
+            let over = lock(&watch).over.is_some() && now_front == uinput::Front::Shell;
+            let below = (fg.as_ref().filter(|_| over)).map(|a| lock(&screen).desk.home_app(a));
+            let under_changed = appliance && told_under.as_ref() != Some(&below);
+            if under_changed && below.is_some() {
+                uinput::set_app_under(below.as_deref());
+            }
             if appliance && profile_app.as_ref() != Some(&app) {
                 uinput::set_front_app(app.as_deref());
                 profile_app = Some(app);
-            }
-            // (A game that has the Wii Remotes keeps them under Quick settings.)
-            let over = lock(&watch).over.is_some() && now_front == uinput::Front::Shell;
-            let below = (fg.as_ref().filter(|_| over)).map(|a| lock(&screen).desk.home_app(a));
-            if appliance && told_under.as_ref() != Some(&below) {
-                uinput::set_app_under(below.as_deref());
-                told_under = Some(below);
             }
             // The game that runs in the app in front, if it is Dolphin.
             let game = running_game().filter(|g| {
@@ -850,6 +851,12 @@ fn spawn_app_watcher(
                     let _ = SystemRunner.run(&android::pads_cmd());
                 }
                 front = Some(now_front);
+            }
+            if under_changed {
+                if below.is_none() {
+                    uinput::set_app_under(None);
+                }
+                told_under = Some(below);
             }
             if appliance && writes_in.as_ref() != Some(&here) {
                 let _ = hands::tell(&hands::News::Keyboard(Some(false)));
@@ -4242,6 +4249,14 @@ impl ShellApp {
                 if let Some(Err(e)) = ended {
                     eprintln!("catostv-shell: ending the game: {e}");
                 }
+            }
+            // Its window is the game's: closing that one leads to the games.
+            Effect::AppCloseWithGame => {
+                if let Some(game) = running_game() {
+                    self.mgr().close(&game.app);
+                }
+                self.leave_to_shell = true;
+                self.shell.go_home();
             }
             Effect::AppKeyboard => {
                 let mut w = lock(&self.watch);

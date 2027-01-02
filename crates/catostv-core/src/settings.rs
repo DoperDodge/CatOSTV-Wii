@@ -12,7 +12,7 @@ use crate::android::{AndroidStatus, SetupResult, SetupState};
 use crate::apps::{AppEntry, AppSource};
 use crate::audio::{ProfileSwitch, Sink, VolumeState};
 use crate::bluetooth::{BluetoothStatus, Device};
-use crate::display::{DisplayPrefs, Output};
+use crate::display::{DisplayPrefs, Mode, Output};
 use crate::flatpak::InstalledApp;
 use crate::kdeconnect::KdeDevice;
 use crate::net::NetStatus;
@@ -45,6 +45,8 @@ pub struct SystemSnapshot {
     pub appliance: bool,
     /// Connected displays (`wlr-randr`). Empty outside a wlroots session.
     pub outputs: Vec<Output>,
+    /// Graphics too old for a 4K picture ([`crate::gpu::draws_weakly`]).
+    pub weak_graphics: bool,
     /// Audio outputs (`wpctl status`).
     pub sinks: Vec<Sink>,
     /// An HDMI card profile that would make an HDMI output appear.
@@ -163,6 +165,17 @@ impl ShellContext<'_> {
 
     pub fn video_outputs(&self) -> impl Iterator<Item = &Output> {
         self.sys.outputs.iter().filter(|o| o.enabled)
+    }
+
+    /// What *Automatic* means for the preferred display's resolution.
+    pub fn automatic_mode(&self) -> Option<&Mode> {
+        crate::display::automatic_mode(self.output()?, self.sys.weak_graphics)
+    }
+
+    /// Nobody chose one for it.
+    pub fn mode_is_automatic(&self) -> bool {
+        let chosen = |o: &Output| self.display.output == o.name && self.display.mode.is_some();
+        !self.output().is_some_and(chosen)
     }
 
     /// The interface size to show and step from: the one just chosen (saved

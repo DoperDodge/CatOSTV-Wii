@@ -1127,12 +1127,13 @@ fn display_mode_change_needs_confirmation() {
     press(&mut s, &f, &[Ok]);
     let modes = s.menu_modes(&f.ctx());
     assert_eq!(modes.len(), 3);
-    match s.overlay() {
-        Some(Overlay::DisplayModes { index }) => assert!(modes[*index].current),
-        o => panic!("{o:?}"),
-    }
+    // Nobody chose one yet: Automatic, the first.
+    assert!(matches!(
+        s.overlay(),
+        Some(Overlay::DisplayModes { index: 0 })
+    ));
     // Choose 1080p (the last entry: sorted by resolution, desc).
-    let eff = press(&mut s, &f, &[Down, Down, Ok]);
+    let eff = press(&mut s, &f, &[Down, Down, Down, Ok]);
     let target = modes[2];
     assert_eq!(target.width, 1920);
     assert_eq!(
@@ -1153,20 +1154,55 @@ fn display_mode_change_needs_confirmation() {
     assert!(s.overlay().is_none());
     // Keep persists.
     press(&mut s, &f, &[Ok]);
-    press(&mut s, &f, &[Down, Down, Ok]);
+    press(&mut s, &f, &[Down, Down, Down, Ok]);
     assert_eq!(
         press(&mut s, &f, &[Left, Ok]),
         vec![Effect::KeepMode {
             output: "HDMI-A-1".into(),
-            mode: target
+            mode: Some(target)
         }]
     );
     // Back on the confirmation reverts.
-    press(&mut s, &f, &[Ok, Down, Down, Ok]);
+    press(&mut s, &f, &[Ok, Down, Down, Down, Ok]);
     assert!(matches!(
         press(&mut s, &f, &[Back])[0],
         Effect::RevertMode { .. }
     ));
+}
+
+#[test]
+fn the_resolution_can_be_automatic_again() {
+    let mut f = Fixture::new();
+    f.sys.outputs = crate::display::parse_wlr_randr(RANDR);
+    let (out, automatic) = ("HDMI-A-1".to_string(), f.sys.outputs[0].modes[1]);
+    assert!(automatic.current && automatic.width == 3840);
+    let mut s = Shell::new();
+    open_settings(&mut s, &f, Category::Display);
+    // It is: nothing to do.
+    assert_eq!(press(&mut s, &f, &[Ok, Ok]), vec![]);
+    // The one that is set already, but for good from now on.
+    let chosen = Effect::KeepMode {
+        output: out.clone(),
+        mode: Some(automatic),
+    };
+    assert_eq!(press(&mut s, &f, &[Ok, Down, Ok]), vec![chosen]);
+    f.display.output = out.clone();
+    f.display.mode = Some(automatic.key());
+    press(&mut s, &f, &[Ok]);
+    assert!(matches!(
+        s.overlay(),
+        Some(Overlay::DisplayModes { index: 1 })
+    ));
+    let back = Effect::KeepMode {
+        output: out.clone(),
+        mode: None,
+    };
+    assert_eq!(press(&mut s, &f, &[Up, Ok]), vec![back.clone()]);
+    // With old graphics automatic is another one: that has to be confirmed.
+    f.sys.weak_graphics = true;
+    let to = press(&mut s, &f, &[Ok, Up, Ok]);
+    assert!(matches!(&to[0], Effect::SetMode { mode, .. } if mode.width == 1920));
+    assert_eq!(press(&mut s, &f, &[Left, Ok]), vec![back]);
 }
 
 #[test]

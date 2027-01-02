@@ -804,6 +804,8 @@ pub struct PendingMode {
     /// What to go back to; `None` → the display's preferred mode.
     pub previous: Option<Mode>,
     pub new: Mode,
+    /// It was chosen as *Automatic*.
+    pub automatic: bool,
 }
 
 /// Seconds the user has to confirm a new display mode.
@@ -992,7 +994,7 @@ pub enum Overlay {
         device: usize,
         index: usize,
     },
-    /// Resolution list (`display::menu_modes` of the managed output).
+    /// Resolution list: automatic, then the modes ([`Shell::menu_modes`]).
     DisplayModes {
         index: usize,
     },
@@ -1324,10 +1326,10 @@ pub enum Effect {
         output: String,
         mode: Option<Mode>,
     },
-    /// The user kept a new mode: persist it.
+    /// The user kept a new mode: persist it. `None` = automatic.
     KeepMode {
         output: String,
-        mode: Mode,
+        mode: Option<Mode>,
     },
     /// Interface scale in percent (125 = 1.25×).
     SetScale {
@@ -1857,7 +1859,7 @@ impl Shell {
             Overlay::VpnOptions { .. } => VPN_OPTIONS.len(),
             Overlay::VpnAdd { .. } => self.vpn_files.items().len().max(1),
             Overlay::QuickVpn { .. } => ctx.sys.vpns.len() + 1,
-            Overlay::DisplayModes { .. } => self.menu_modes(ctx).len(),
+            Overlay::DisplayModes { .. } => self.menu_modes(ctx).len() + 1,
             Overlay::VideoOutputs { .. } => ctx.video_outputs().count() + 1,
             Overlay::DisplayConfirm { .. } | Overlay::KdeRequest { .. } => 2,
             Overlay::AudioOutputs { .. } => ctx.sys.sinks.len(),
@@ -1889,6 +1891,7 @@ impl Shell {
         }
     }
 
+    /// What the preferred display can show, without *Automatic*.
     pub fn menu_modes(&self, ctx: &ShellContext) -> Vec<Mode> {
         ctx.output().map(display::menu_modes).unwrap_or_default()
     }
@@ -3453,7 +3456,10 @@ impl Shell {
                 if modes.is_empty() {
                     return vec![];
                 }
-                let index = modes.iter().position(|m| m.current).unwrap_or(0);
+                let index = match modes.iter().position(|m| m.current) {
+                    Some(i) if !ctx.mode_is_automatic() => i + 1,
+                    _ => 0,
+                };
                 self.overlays.push(Overlay::DisplayModes { index });
                 vec![]
             }
@@ -4171,19 +4177,30 @@ impl Shell {
                 if vertical(index) || !is_ok {
                     return vec![];
                 }
-                let i = *index;
-                let mode = self.menu_modes(ctx).get(i).copied();
+                let automatic = *index == 0;
+                let mode = match *index {
+                    0 => ctx.automatic_mode().copied(),
+                    i => self.menu_modes(ctx).get(i - 1).copied(),
+                };
                 let (Some(out), Some(mode)) = (ctx.output(), mode) else {
                     return vec![];
                 };
+                let output = out.name.clone();
                 self.overlays.pop();
-                if mode.current {
-                    return vec![];
+                if out.current_mode().is_some_and(|now| now.same_timing(&mode)) {
+                    // Nothing to see, but maybe something to remember.
+                    let keep = Effect::KeepMode {
+                        output,
+                        mode: (!automatic).then_some(mode),
+                    };
+                    let same = automatic == ctx.mode_is_automatic();
+                    return if same { vec![] } else { vec![keep] };
                 }
                 self.display_pending = Some(PendingMode {
-                    output: out.name.clone(),
+                    output,
                     previous: out.current_mode().copied(),
                     new: mode,
+                    automatic,
                 });
                 // Revert is focused: a blind OK on a blank screen must not
                 // keep a mode the TV cannot show.
@@ -4237,7 +4254,7 @@ impl Shell {
                 match choice {
                     ConfirmItem::Keep => vec![Effect::KeepMode {
                         output: p.output,
-                        mode: p.new,
+                        mode: (!p.automatic).then_some(p.new),
                     }],
                     ConfirmItem::Revert => vec![Effect::RevertMode {
                         output: p.output,

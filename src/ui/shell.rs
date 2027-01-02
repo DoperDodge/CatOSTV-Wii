@@ -3905,7 +3905,7 @@ pub(super) fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
             modal_list(c, "tv-output", mx + 32.0, y, width - 64.0, &rows, *index, 6);
         }
         Overlay::DisplayModes { index } => {
-            let m = widgets::modal(c, 560.0, list_modal_h(s.menu_modes(ctx).len(), 8));
+            let m = widgets::modal(c, 560.0, list_modal_h(s.menu_modes(ctx).len() + 1, 8));
             c.hit(m, Target::Item(usize::MAX));
             let (mx, my) = c.to_design(m.min);
             let name = ctx.output().map(|o| o.display_name()).unwrap_or_default();
@@ -3915,20 +3915,24 @@ pub(super) fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
             let labels: Vec<String> = modes.iter().map(|m| tr(&m.label())).collect();
             let l_current = tr("Current");
             let l_recommended = tr("Recommended");
-            let rows: Vec<ListRow> = modes
-                .iter()
-                .zip(&labels)
-                .map(|(m, l)| ListRow {
-                    value: if m.current {
-                        &l_current
-                    } else if m.preferred {
-                        &l_recommended
-                    } else {
-                        ""
-                    },
-                    ..ListRow::simple(l)
-                })
-                .collect();
+            let automatic = ctx.automatic_mode();
+            let own = ctx.mode_is_automatic();
+            let first = automatic.map_or_else(String::new, |m| tr(&m.label()));
+            let first = format!("{} · {first}", tr("Automatic"));
+            let value = |now: bool, good: bool| match () {
+                _ if now => &*l_current,
+                _ if good => &*l_recommended,
+                _ => "",
+            };
+            let rows: Vec<ListRow> = std::iter::once(ListRow {
+                value: value(own, true),
+                ..ListRow::simple(&first)
+            })
+            .chain(modes.iter().zip(&labels).map(|(m, l)| ListRow {
+                value: value(m.current && !own, false),
+                ..ListRow::simple(l)
+            }))
+            .collect();
             modal_list(c, "modes", mx + 32.0, y, 496.0, &rows, *index, 8);
         }
         Overlay::Certify => {

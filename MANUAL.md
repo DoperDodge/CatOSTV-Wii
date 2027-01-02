@@ -430,6 +430,7 @@ first: otherwise anyone on your network can log in as administrator.
 | Black screen after choosing *Install* | Wait for the CatosTV start-up screen; if it never comes, use *Install with basic graphics*. |
 | No picture after installing on an NVIDIA card | Reinstall with *Install with the open-source NVIDIA driver*. |
 | The edges of the picture are cut off | Settings → Display → *Picture fit*. |
+| Everything moves in jerks, most of all the hand | Settings → Display → Resolution → *Automatic*. Over HDMI, many computers can show 4K only 30 times a second. *Automatic* then takes 1080p, 60 times a second. It does the same for 4K on Intel graphics from before 2020. Films in 4K are sharper if you choose 4K yourself. |
 | A game is small, or sits in a corner | Choose full screen in the game's own settings, or try [*Enlarge*](#old-games) in Quick settings. |
 | No sound over HDMI | Settings → Sound → choose the HDMI output, or turn on *Use TV speakers (HDMI)*. |
 | An app froze | Press Home, then close it in Recents. If it stays, choose *All programs* there, the app, and *Stop at once*. |

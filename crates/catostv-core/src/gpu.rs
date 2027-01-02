@@ -5,6 +5,8 @@
 //! command line and shows it on its summary; the install plan picks the
 //! driver packages from it.
 
+use std::path::Path;
+
 /// What the boot menu asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GpuChoice {
@@ -127,6 +129,33 @@ pub fn nvidia_open_supported(device_id: u16) -> bool {
     device_id >= 0x1e00
 }
 
+/// Intel's graphics up to generation 9 (the HD and UHD Graphics of processors up
+/// to 2020), by the first half of their device ids. None will be added to these.
+const OLD_INTEL: [u8; 29] = [
+    0x00, 0x01, 0x04, 0x08, 0x0a, 0x0b, 0x0c, 0x0d, 0x0f, 0x16, 0x19, 0x22, 0x25, 0x27, 0x29, 0x2a,
+    0x2e, 0x31, 0x35, 0x3e, 0x41, 0x59, 0x5a, 0x71, 0x81, 0x87, 0x9b, 0xa0, 0x11,
+];
+
+/// Too slow for a 4K picture 60 times a second.
+fn is_weak(vendor: u16, device: u16) -> bool {
+    vendor == 0x8086 && OLD_INTEL.contains(&((device >> 8) as u8))
+}
+
+/// The same of the card CatosTV draws on (`/sys/class/drm`). With several it is
+/// the one the firmware started on, see `catostv-session`.
+pub fn draws_weakly(drm: &Path) -> bool {
+    let id = |card: &Path, name: &str| {
+        let text = std::fs::read_to_string(card.join("device").join(name)).ok()?;
+        u16::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
+    };
+    let mut cards: Vec<_> = (0..10).map(|n| drm.join(format!("card{n}"))).collect();
+    cards.retain(|c| id(c, "vendor").is_some());
+    let first = cards.iter().find(|c| id(c, "boot_vga") == Some(1));
+    first
+        .or(cards.first())
+        .is_some_and(|c| is_weak(id(c, "vendor").unwrap_or(0), id(c, "device").unwrap_or(0)))
+}
+
 /// What a new install gets for graphics.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DriverPlan {
@@ -212,6 +241,42 @@ pub fn gpu_conf(plan: &DriverPlan) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_intel_graphics_are_weak() {
+        // HD 4400, 520, 530, 630, UHD 605, 620, 630; N3xxx, N4xxx.
+        for old in [
+            0x0a16, 0x1916, 0x1912, 0x5912, 0x3184, 0x5917, 0x9bc5, 0x22b1, 0x3e92,
+        ] {
+            assert!(is_weak(0x8086, old), "{old:04x}");
+        }
+        // Iris Plus (Ice Lake), Xe (Tiger Lake), N100, Arc A380 and B580, UHD 770.
+        for new in [0x8a52, 0x9a49, 0x46d1, 0x56a5, 0xe20b, 0x4680] {
+            assert!(!is_weak(0x8086, new), "{new:04x}");
+        }
+        // A GeForce RTX 2070 and a Radeon have such numbers as well.
+        assert!(!is_weak(0x10de, 0x1916) && !is_weak(0x1002, 0x1636));
+    }
+
+    #[test]
+    fn the_card_that_draws_counts() {
+        let dir = crate::testutil::TempDir::new("weak");
+        let card = |n: u8, vendor: &str, device: &str, boots: &str| {
+            let at = dir.path().join(format!("card{n}/device"));
+            std::fs::create_dir_all(&at).unwrap();
+            for (name, text) in [("vendor", vendor), ("device", device), ("boot_vga", boots)] {
+                std::fs::write(at.join(name), format!("{text}\n")).unwrap();
+            }
+        };
+        assert!(!draws_weakly(dir.path()));
+        card(1, "0x8086", "0x1916", "1");
+        assert!(draws_weakly(dir.path()));
+        card(0, "0x10de", "0x2482", "0");
+        assert!(draws_weakly(dir.path()));
+        card(1, "0x8086", "0x1916", "0");
+        card(0, "0x10de", "0x2482", "1");
+        assert!(!draws_weakly(dir.path()));
+    }
 
     // Real `lspci -mm -nn` lines (the TV, a server, made-up NVIDIA ones).
     const INTEL: &str = r#"00:02.0 "VGA compatible controller [0300]" "Intel Corporation [8086]" "CometLake-S GT2 [UHD Graphics 630] [9bc5]" -r05 -p00 "Dell [1028]" "Device [0b8a]""#;

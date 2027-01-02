@@ -60,6 +60,11 @@ pub struct Mode {
 }
 
 impl Mode {
+    /// Enough pictures a second for something that moves. (0 = unknown.)
+    fn is_smooth(&self) -> bool {
+        self.refresh_mhz == 0 || self.refresh_mhz >= 49_500
+    }
+
     /// Same resolution and refresh rate (flags ignored).
     pub fn same_timing(&self, other: &Mode) -> bool {
         self.width == other.width
@@ -573,17 +578,52 @@ pub fn save_prefs(prefs: &DisplayPrefs) -> Result<()> {
     Ok(())
 }
 
-/// Interface size for an output nobody chose one for: 200 % from 4K
-/// (3200 px wide and up), 150 % for 1440p-class modes, else 100 %.
+/// From this width on it is 4K.
+const WIDTH_4K: u32 = 3200;
+
+/// What *Automatic* means for a display: what it prefers, or else what it
+/// names first, as the compositor does, unless that is a bad choice.
+///
+/// * A 4K TV on an HDMI output from before 2.0 gets 30 or even 24 pictures a
+///   second. Everything that moves does so in jerks, the hand most of all.
+/// * Old graphics (`weak`, [`crate::gpu::is_weak`]) can't draw a 4K picture 60
+///   times a second.
+///
+/// Both get 1080p: every TV knows it, and a 4K one shows each of its points as
+/// four.
+pub fn automatic_mode(out: &Output, weak: bool) -> Option<&Mode> {
+    let own = out.preferred_mode().or(out.modes.first())?;
+    Some(better_mode(out, own, weak).unwrap_or(own))
+}
+
+fn better_mode<'a>(out: &'a Output, than: &Mode, weak: bool) -> Option<&'a Mode> {
+    let large = than.width >= WIDTH_4K;
+    if than.is_smooth() && !(weak && large) {
+        return None;
+    }
+    let points = |m: &Mode| u64::from(m.width) * u64::from(m.height);
+    out.modes
+        .iter()
+        .filter(|m| m.is_smooth() && m.height >= 720 && points(m) <= points(than))
+        .filter(|m| !large || m.width <= 1920)
+        // (60 pictures a second rather than 120: it is about ease, not speed.)
+        .max_by_key(|m| (points(m), m.refresh_mhz < 61_000, m.refresh_mhz))
+}
+
+/// Interface size for an output nobody chose one for: 200 % at 4K, 150 % for
+/// 1440p-class modes, else 100 %.
 pub fn default_scale(out: &Output) -> Option<f32> {
-    let m = out.current_mode()?;
-    Some(if m.width >= 3200 {
+    out.current_mode().map(scale_for)
+}
+
+fn scale_for(mode: &Mode) -> f32 {
+    if mode.width >= WIDTH_4K {
         2.0
-    } else if m.width >= 2400 {
+    } else if mode.width >= 2400 {
         1.5
     } else {
         1.0
-    })
+    }
 }
 
 /// The scale this output should have: the saved one, if it is this one's.
@@ -591,6 +631,15 @@ pub fn usual_scale(out: &Output, prefs: &DisplayPrefs) -> f32 {
     let saved = prefs.scale.filter(|s| check_scale(*s).is_ok());
     let saved = saved.filter(|_| prefs.output == out.name);
     saved.or_else(|| default_scale(out)).unwrap_or(1.0)
+}
+
+/// The displays as they are when no game is drawn larger ([`crate::zoom`]).
+pub fn usual(outputs: &[Output], prefs: &DisplayPrefs) -> Vec<Output> {
+    let usual = |o: &Output| Output {
+        scale: usual_scale(o, prefs),
+        ..o.clone()
+    };
+    outputs.iter().map(usual).collect()
 }
 
 /// Give every enabled output without a saved interface size its
@@ -614,35 +663,36 @@ pub fn apply_default_scale(
     Ok(())
 }
 
-/// Re-apply saved preferences to the matching output.
+/// Give every output its saved mode and interface size, or else a good one of
+/// each ([`automatic_mode`], [`default_scale`]).
 ///
 /// Safe by construction:
-/// * does nothing if the saved output is not connected now;
-/// * applies a saved mode **only if the output currently advertises exactly
-///   that timing** (a different TV on the same port, or a stale entry, is
-///   silently skipped and the compositor's choice is kept);
-/// * skips a mode/scale that is already active (no needless mode set,
-///   which would blank the screen for a second).
-///
-/// Without a saved interface size, outputs get [`default_scale`] (200 % on
-/// a 4K TV, apps were tiny at 4K).
-pub fn apply_prefs(r: &mut dyn Runner, prefs: &DisplayPrefs, outputs: &[Output]) -> Result<()> {
-    apply_default_scale(r, prefs, outputs)?;
-    let saved = outputs.iter().find(|o| o.name == prefs.output && o.enabled);
-    let Some(out) = saved else {
-        return Ok(());
-    };
-    if let Some((w, h, mhz)) = prefs.mode
-        && let Some(mode) = out.find_mode(w, h, mhz)
-        && !mode.current
-    {
-        set_mode(r, &out.name, mode)?;
-    }
-    if let Some(scale) = prefs.scale
-        && check_scale(scale).is_ok()
-        && (out.scale - scale).abs() > 0.001
-    {
-        set_scale(r, &out.name, scale)?;
+/// * a saved mode is for one output, and is set **only if that output names
+///   exactly that timing now** (another TV on the same port: as if none was
+///   saved);
+/// * without one, the compositor's choice stays if it is a good one;
+/// * what is set already is not set again (each new mode makes the TV black
+///   for a second).
+pub fn apply_prefs(
+    r: &mut dyn Runner,
+    prefs: &DisplayPrefs,
+    outputs: &[Output],
+    weak: bool,
+) -> Result<()> {
+    for out in outputs.iter().filter(|o| o.enabled) {
+        let saved = prefs.mode.filter(|_| prefs.output == out.name);
+        let saved = saved.and_then(|(w, h, mhz)| out.find_mode(w, h, mhz));
+        let now = out.current_mode();
+        let mode = saved.or_else(|| better_mode(out, now?, weak));
+        if let Some(mode) = mode.filter(|m| !m.current) {
+            set_mode(r, &out.name, mode)?;
+        }
+        let scale = prefs.scale.filter(|s| check_scale(*s).is_ok());
+        let scale = scale.filter(|_| prefs.output == out.name);
+        let scale = scale.or_else(|| mode.or(now).map(scale_for));
+        if let Some(scale) = scale.filter(|s| (out.scale - s).abs() > 0.001) {
+            set_scale(r, &out.name, scale)?;
+        }
     }
     Ok(())
 }
@@ -1131,7 +1181,7 @@ DP-1 \"SAC DP 0000000100000 (DP-1)\"
             scale: Some(2.0),
             safe_area_pct: 0,
         };
-        apply_prefs(&mut r, &p, &outs).unwrap();
+        apply_prefs(&mut r, &p, &outs, false).unwrap();
         let shown: Vec<String> = r.seen.iter().map(Cmd::display).collect();
         assert_eq!(
             shown,
@@ -1148,7 +1198,7 @@ DP-1 \"SAC DP 0000000100000 (DP-1)\"
             scale: Some(1.0),
             ..p.clone()
         };
-        apply_prefs(&mut r, &stale, &outs).unwrap();
+        apply_prefs(&mut r, &stale, &outs, false).unwrap();
         assert!(r.seen.is_empty());
 
         // Already current mode → no mode set; no saved size on a 4K TV →
@@ -1158,7 +1208,7 @@ DP-1 \"SAC DP 0000000100000 (DP-1)\"
             scale: None,
             ..p.clone()
         };
-        apply_prefs(&mut r, &current, &outs).unwrap();
+        apply_prefs(&mut r, &current, &outs, false).unwrap();
         let shown: Vec<String> = r.seen.iter().map(Cmd::display).collect();
         assert_eq!(shown, ["wlr-randr --output HDMI-A-1 --scale 2"]);
 
@@ -1170,7 +1220,7 @@ DP-1 \"SAC DP 0000000100000 (DP-1)\"
                 output: name.into(),
                 ..p.clone()
             };
-            apply_prefs(&mut r, &gone, &outs).unwrap();
+            apply_prefs(&mut r, &gone, &outs, false).unwrap();
             let shown: Vec<String> = r.seen.iter().map(Cmd::display).collect();
             assert_eq!(shown, ["wlr-randr --output HDMI-A-1 --scale 2"]);
         }
@@ -1182,8 +1232,125 @@ DP-1 \"SAC DP 0000000100000 (DP-1)\"
             scale: Some(1.0),
             ..p.clone()
         };
-        apply_prefs(&mut r, &small, &outs).unwrap();
+        apply_prefs(&mut r, &small, &outs, false).unwrap();
         assert!(r.seen.is_empty());
+    }
+
+    /// A 4K TV as an HDMI output from before 2.0 sees it: nothing above 300 MHz.
+    /// What the TV prefers is then not in the list.
+    const TV_OLD_HDMI: &str = "\
+HDMI-A-1 \"Samsung Electric Company SAMSUNG 0x01000E00 (HDMI-A-1)\"
+  Enabled: yes
+  Modes:
+    4096x2160 px, 30.000000 Hz (current)
+    4096x2160 px, 24.000000 Hz
+    3840x2160 px, 30.000000 Hz
+    3840x2160 px, 25.000000 Hz
+    2560x1440 px, 59.951000 Hz
+    1920x1080 px, 120.000000 Hz
+    1920x1080 px, 60.000000 Hz
+    1920x1080 px, 59.940002 Hz
+    1920x1080 px, 50.000000 Hz
+    1280x720 px, 60.000000 Hz
+  Scale: 1.000000
+";
+
+    /// What *Automatic* gives the display in this list.
+    fn automatic(randr: &str, weak: bool) -> String {
+        let out = &parse_wlr_randr(randr)[0];
+        automatic_mode(out, weak).map_or_else(String::new, Mode::label)
+    }
+
+    #[test]
+    fn automatic_takes_what_the_display_prefers() {
+        assert_eq!(automatic(TV, false), "3840 × 2160 · 60 Hz");
+        let monitor = &parse_wlr_randr(MONITOR_165)[0];
+        for weak in [false, true] {
+            assert_eq!(automatic_mode(monitor, weak), monitor.preferred_mode());
+        }
+        assert_eq!(automatic("HDMI-A-1 \"TV\"\n  Enabled: yes\n", true), "");
+    }
+
+    #[test]
+    fn automatic_is_smooth() {
+        // At 30 pictures a second everything that moves does so in jerks.
+        assert_eq!(automatic(TV_OLD_HDMI, false), "1920 × 1080 · 60 Hz");
+        let preferred = TV_OLD_HDMI.replace("(current)", "(preferred, current)");
+        assert_eq!(automatic(&preferred, false), "1920 × 1080 · 60 Hz");
+        // (In countries with 50 Hz some TVs know only that.)
+        let fifty = TV_OLD_HDMI
+            .replace("60.000000", "24.000000")
+            .replace("59.940002", "25.000000");
+        assert_eq!(automatic(&fifty, false), "1920 × 1080 · 50 Hz");
+        // Nothing better: what there is. A rate nobody knows is not slow.
+        let only = "DP-1 \"TV\"\n  Enabled: yes\n  Modes:\n    3840x2160 px, 30.000000 Hz (current)\n    640x480 px, 60.000000 Hz\n";
+        assert_eq!(automatic(only, false), "3840 × 2160 · 30 Hz");
+        let unknown = only.replace("30.000000", "0.000000");
+        assert_eq!(
+            automatic_mode(&parse_wlr_randr(&unknown)[0], false)
+                .unwrap()
+                .width,
+            3840
+        );
+    }
+
+    #[test]
+    fn automatic_spares_old_graphics_a_4k_picture() {
+        assert_eq!(automatic(TV, true), "1920 × 1080 · 60 Hz");
+    }
+
+    #[test]
+    fn a_display_without_a_saved_mode_gets_the_automatic_one() {
+        let shown = |randr: &str, prefs: &DisplayPrefs, weak: bool| -> Vec<String> {
+            let mut r = FakeRunner::new();
+            apply_prefs(&mut r, prefs, &parse_wlr_randr(randr), weak).unwrap();
+            r.seen.iter().map(Cmd::display).collect()
+        };
+        let none = DisplayPrefs::default();
+        let full_hd = ["wlr-randr --output HDMI-A-1 --mode 1920x1080@60.000Hz"];
+        assert_eq!(shown(TV_OLD_HDMI, &none, false), full_hd);
+        // The size of the interface is for the new mode, not for the old one.
+        let large = TV_OLD_HDMI.replace("Scale: 1.0", "Scale: 2.0");
+        let small = "wlr-randr --output HDMI-A-1 --scale 1";
+        assert_eq!(shown(&large, &none, false), [full_hd[0], small]);
+        // Another display's choice is none for this one.
+        let other = DisplayPrefs {
+            output: "DP-9".into(),
+            mode: Some((3840, 2160, 30000)),
+            ..none.clone()
+        };
+        assert_eq!(shown(TV_OLD_HDMI, &other, false), full_hd);
+        // Chosen by hand, it stays.
+        let chosen = DisplayPrefs {
+            output: "HDMI-A-1".into(),
+            ..other
+        };
+        let mode = "wlr-randr --output HDMI-A-1 --mode 3840x2160@30.000Hz";
+        assert_eq!(
+            shown(TV_OLD_HDMI, &chosen, true),
+            [mode, "wlr-randr --output HDMI-A-1 --scale 2"]
+        );
+        // A good one is not set again: the TV would go black for a moment.
+        let now = TV_OLD_HDMI.replace(" (current)", "").replace(
+            "1920x1080 px, 59.940002 Hz",
+            "1920x1080 px, 59.940002 Hz (current)",
+        );
+        assert!(shown(&now, &none, true).is_empty());
+    }
+
+    #[test]
+    fn a_game_drawn_larger_does_not_change_the_display() {
+        let larger = TV.replace("Scale: 1.0", "Scale: 2.8125");
+        let prefs = DisplayPrefs {
+            output: "HDMI-A-1".into(),
+            scale: Some(1.5),
+            ..DisplayPrefs::default()
+        };
+        assert_eq!(usual(&parse_wlr_randr(&larger), &prefs)[0].scale, 1.5);
+        assert_eq!(
+            usual(&parse_wlr_randr(&larger), &DisplayPrefs::default())[0].scale,
+            2.0
+        );
     }
 
     #[test]

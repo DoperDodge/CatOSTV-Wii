@@ -26,6 +26,7 @@ use catostv_core::display::{self, DisplayPrefs};
 use catostv_core::fin::{self, Fin, FinEffect};
 use catostv_core::first_party;
 use catostv_core::flatpak::{self, InstallPhase, InstallProgress};
+use catostv_core::gpu;
 use catostv_core::input::{Action, InputMapper, while_opening};
 use catostv_core::ipc::{self, ShellCommand};
 use catostv_core::jellyfin::{self as jf, Item};
@@ -1421,6 +1422,7 @@ fn snapshot(appliance: bool, home: &Path) -> (SystemSnapshot, Vec<AppEntry>) {
         } else {
             Vec::new()
         },
+        weak_graphics: gpu::draws_weakly(Path::new("/sys/class/drm")),
         sinks: audio::sinks(&mut r).unwrap_or_default(),
         hdmi_hint: audio::hdmi_profile_hint(&audio_cards),
         hdmi_profiles: audio::hdmi_candidates(&audio_cards),
@@ -2849,7 +2851,8 @@ impl ShellApp {
                 catostv_core::env::runtime_dir().join(android::SESSION_OUTPUTS),
             )
             .is_ok_and(|start| {
-                android::session_display_changed(&start, &self.sys.outputs, &self.display.primary)
+                let now = display::usual(&self.sys.outputs, &self.display);
+                android::session_display_changed(&start, &now, &self.display.primary)
             });
         if stale_socket || stale_size {
             eprintln!("catostv: restarting Android after a display change");
@@ -3703,10 +3706,13 @@ impl ShellApp {
             Effect::KeepMode { output, mode } => {
                 self.confirm_deadline = None;
                 if self.display.output != output {
+                    if mode.is_none() {
+                        return; // automatic already
+                    }
                     self.display.scale = None;
                 }
                 self.display.output = output;
-                self.display.mode = Some(mode.key());
+                self.display.mode = mode.map(|m| m.key());
                 self.save_display(ctx);
             }
             Effect::SetScale { output, percent } => {
@@ -5651,18 +5657,17 @@ impl ShellApp {
         // (For a game it is another one on purpose: `desk::Screen::zooms`.)
         let zoomed = self.zoomed.load(std::sync::atomic::Ordering::Relaxed);
         if !first && self.appliance && self.pending_scale.is_none() && !zoomed {
-            // A TV connected or switched to 4K later still gets its size.
-            let prefs = self.display.clone();
+            // A TV connected or switched to 4K later still gets its size, and
+            // one that was away (off, or another input) its mode.
+            let (prefs, weak) = (self.display.clone(), s.weak_graphics);
             let outputs = s.outputs.clone();
-            let restored = self.confirm_deadline.is_none()
-                && outputs.iter().any(|o| o.enabled && o.name == prefs.output)
-                && !self
-                    .sys
-                    .outputs
-                    .iter()
-                    .any(|o| o.enabled && o.name == prefs.output);
-            if restored {
-                self.job(move |r| display::apply_prefs(r, &prefs, &outputs));
+            let was_here = |o: &display::Output| {
+                let mut before = self.sys.outputs.iter();
+                before.any(|b| b.enabled && b.name == o.name)
+            };
+            let returned = outputs.iter().any(|o| o.enabled && !was_here(o));
+            if returned && self.confirm_deadline.is_none() {
+                self.job(move |r| display::apply_prefs(r, &prefs, &outputs, weak));
             } else if outputs.iter().any(|o| {
                 o.enabled
                     && !(prefs.output == o.name && prefs.scale.is_some())
@@ -5674,7 +5679,7 @@ impl ShellApp {
         if first && self.appliance {
             // Re-apply the saved display mode/scale, and prefer the TV's
             // own speakers (HDMI) once per start.
-            let prefs = self.display.clone();
+            let (prefs, weak) = (self.display.clone(), s.weak_graphics);
             let outputs = s.outputs.clone();
             // Not while Bluetooth headphones are connected (they get the
             // sound, see route_on_change).
@@ -5685,7 +5690,7 @@ impl ShellApp {
             };
             self.jobs.spawn(move || {
                 let mut r = SystemRunner;
-                if let Err(e) = display::apply_prefs(&mut r, &prefs, &outputs) {
+                if let Err(e) = display::apply_prefs(&mut r, &prefs, &outputs, weak) {
                     eprintln!("catostv-shell: display prefs: {e}");
                 }
                 if let Some(id) = sink {

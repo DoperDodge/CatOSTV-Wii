@@ -48,6 +48,7 @@ use catostv_core::shell::{Effect, Page, Shell, StoreItem, StoreJob, Target};
 use catostv_core::updates::InstallState;
 use catostv_core::usage::{Sampler, Usage};
 use catostv_core::wiimote::button::Button;
+use catostv_core::wiimote::lend;
 use catostv_core::wiimote::pairing::PairEvent;
 use catostv_core::wiimote::status::{self as wii_status, Control};
 use catostv_core::windows::{Act, Window};
@@ -482,6 +483,8 @@ fn spawn_app_watcher(
         // The app a Wii Remote's profile is chosen by, as last written.
         let mut profile_app: Option<Option<String>> = None;
         let mut told_window: Option<Option<String>> = None;
+        let mut told_under: Option<Option<String>> = None;
+        let mut told_way_out = false;
         // What is or was written in: the keyboard goes when that changes.
         let mut writes_in: Option<(uinput::Front, Option<String>)> = None;
         // The Android app on screen has been seen in front since it was
@@ -811,6 +814,20 @@ fn spawn_app_watcher(
                 uinput::set_front_app(app.as_deref());
                 profile_app = Some(app);
             }
+            // (A game that has the Wii Remotes keeps them under Quick settings.)
+            let over = lock(&watch).over.is_some() && now_front == uinput::Front::Shell;
+            let below = (fg.as_ref().filter(|_| over)).map(|a| lock(&screen).desk.home_app(a));
+            if appliance && told_under.as_ref() != Some(&below) {
+                uinput::set_app_under(below.as_deref());
+                told_under = Some(below);
+            }
+            // The game that runs in the app in front, if it is Dolphin.
+            let game = running_game().filter(|g| {
+                now_front == uinput::Front::App && profile_app == Some(Some(g.app.clone()))
+            });
+            if let Some(game) = game.as_ref().filter(|_| appliance && !told_way_out) {
+                told_way_out = tell_way_out(game);
+            }
             let window = window.filter(|_| now_front == uinput::Front::App);
             if appliance && told_window.as_ref() != Some(&window) {
                 uinput::set_front_window(window.as_deref());
@@ -847,7 +864,8 @@ fn spawn_app_watcher(
                 catostv_core::gamepad::set_keys(keys);
                 pad_keys = Some(keys);
             }
-            let mouse = lock(&watch).mouse();
+            // (A game in Dolphin reads the controllers, its menus don't.)
+            let mouse = lock(&watch).mouse() && game.is_none();
             let key = (now_front, fg.clone(), mouse);
             if appliance && mouse_for.as_ref() != Some(&key) {
                 cursor::set_on(now_front == uinput::Front::App && mouse);
@@ -2238,6 +2256,10 @@ impl ShellApp {
             mouse,
             keyboard,
             larger,
+            game: front.is_some_and(|f| {
+                let app = lock(&self.screen).desk.home_app(f);
+                running_game().is_some_and(|g| g.app == app)
+            }),
         });
         self.shell.open_quick(true);
     }
@@ -4195,6 +4217,12 @@ impl ShellApp {
                 screen.desk.choose(&self.prefs.larger_apps);
                 drop(screen);
                 self.save_prefs(ctx);
+            }
+            Effect::AppEndGame => {
+                let ended = running_game().map(|g| lend::end(&g, Path::new("/proc")));
+                if let Some(Err(e)) = ended {
+                    eprintln!("catostv-shell: ending the game: {e}");
+                }
             }
             Effect::AppKeyboard => {
                 let mut w = lock(&self.watch);
@@ -6776,6 +6804,25 @@ const ANDROID_WINDOW_WAIT: Duration = Duration::from_secs(15);
 fn sizes(ctx: &egui::Context) -> (Option<egui::Vec2>, egui::Vec2) {
     let (display, window) = ctx.input(|i| (i.viewport().monitor_size, i.viewport_rect().size()));
     (display.filter(|m| m.x > 0.0 && m.y > 0.0), window)
+}
+
+fn running_game() -> Option<lend::Game> {
+    lend::game(&env::runtime_dir(), Path::new("/proc"))
+}
+
+/// The first game that has the Wii Remotes, and only holding Home leads out
+/// of it: say so. Returns whether that was said.
+fn tell_way_out(game: &lend::Game) -> bool {
+    if !game.wii || wii_status::Status::read().is_none_or(|s| s.remotes.is_empty()) {
+        return false;
+    }
+    let (title, text) = (
+        catostv::i18n::tr("The Wii Remote belongs to the game now"),
+        catostv::i18n::tr("Hold Home for Quick settings, and to end the game."),
+    );
+    let note = Cmd::new("notify-send").args(["-a", "CatosTV", "-t", "7000", &title, &text]);
+    std::thread::spawn(move || SystemRunner.run(&note));
+    true
 }
 
 fn smaller_than_display(ctx: &egui::Context) -> bool {

@@ -3199,6 +3199,7 @@ pub(super) fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
                     mouse: None,
                     keyboard: false,
                     larger: None,
+                    game: false,
                 });
                 c.text(
                     870.0,
@@ -3215,6 +3216,7 @@ pub(super) fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
                 let w = step - 12.0;
                 for (k, item) in items.iter().enumerate() {
                     let (icon, label_, on) = match item {
+                        QuickAppItem::EndGame => ("game", "End game", false),
                         QuickAppItem::Mouse => ("pointer", "Mouse", app.mouse == Some(true)),
                         QuickAppItem::Keyboard => ("keyboard", "Keyboard", false),
                         QuickAppItem::Larger => ("expand", "Enlarge", app.larger == Some(true)),

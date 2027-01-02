@@ -1736,6 +1736,7 @@ fn a_click_on_the_volume_in_quick_settings_sets_it() {
             mouse: Some(false),
             keyboard: true,
             larger: None,
+            game: false,
         });
         s.open_quick(over_app);
         let row = s.quick_offset() + QUICK_ITEMS.len();
@@ -1828,6 +1829,7 @@ fn quick_settings_over_an_app_return_to_it() {
         mouse: None,
         keyboard: false,
         larger: None,
+        game: false,
     });
     s.open_quick(true);
     assert!(matches!(s.overlay(), Some(Overlay::Quick { index: 1 })));
@@ -1848,6 +1850,7 @@ fn quick_settings_over_an_app_return_to_it() {
         mouse: None,
         keyboard: true,
         larger: None,
+        game: false,
     });
     s.open_quick(true);
     assert_eq!(s.quick_offset(), 2);
@@ -1861,6 +1864,7 @@ fn quick_settings_over_an_app_return_to_it() {
         mouse: Some(false),
         keyboard: true,
         larger: None,
+        game: false,
     });
     s.open_quick(true);
     assert_eq!(s.quick_offset(), 3);
@@ -1895,6 +1899,16 @@ fn quick_settings_over_an_app_return_to_it() {
             vec![Effect::AppLarger(!on), Effect::ReturnToApp]
         );
     }
+    // While it runs in Dolphin, a game can be ended and nothing be pointed at.
+    let app = s.quick_app.as_mut().unwrap();
+    (app.game, app.larger) = (true, None);
+    let items = vec![QuickAppItem::EndGame, QuickAppItem::Close];
+    assert_eq!(s.quick_app_items(), items);
+    s.open_quick(true);
+    assert_eq!(
+        press(&mut s, &f, &[Up, Ok]),
+        vec![Effect::AppEndGame, Effect::ReturnToApp]
+    );
     // Opened inside CatosTV: Back just closes it, the page stays.
     s.page = Page::Apps;
     s.open_quick(false);

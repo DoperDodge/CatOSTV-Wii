@@ -8,6 +8,9 @@
 //! and asking for the battery, where the driver waits for the remote's
 //! answer, and bringing CatosTV to the front.
 //!
+//! A game that reads the remotes itself gets them for as long as it is in
+//! front ([`lend`]).
+//!
 //! Nothing stays pressed when this ends, however it ends: the kernel lets go
 //! of the virtual keyboard's and controller's buttons, the compositor of the
 //! pointer's, and a rumble has a length.
@@ -23,8 +26,10 @@ use catostv_core::ipc::ShellCommand;
 use catostv_core::uinput::Front;
 use catostv_core::wiimote::config::{Config, HandLook};
 use catostv_core::wiimote::device::{Extension, Hid, Node, battery_bars};
-use catostv_core::wiimote::engine::{Capture, Out, Screen};
+use catostv_core::wiimote::engine::{Capture, Out, Play, Screen};
+use catostv_core::wiimote::lend;
 use catostv_core::wiimote::parts::{self, Found, Reader, State};
+use catostv_core::wiimote::raw;
 use catostv_core::wiimote::seat::{Id, MAX, Outs, Seat};
 use catostv_core::wiimote::status::{self, CameraState, Control, LIGHTS_RUN, LIGHTS_STEP, Status};
 use catostv_core::wiimote::theme::Look;
@@ -73,6 +78,13 @@ const UNDRESS_AFTER: f64 = 10.0;
 const STATUS_EVERY: f64 = 0.25;
 /// The hand comes over something that can be pressed (milliseconds).
 const HOVER_MS: u16 = 40;
+/// So often a remote that is being lent is looked for where it will be.
+const LEND_RETRY: f64 = 0.1;
+/// Lending did not work: not again before this.
+const LEND_AGAIN: f64 = 5.0;
+/// A remote that is lent or given back is between the kernel's drivers for a
+/// moment. It is gone if it isn't back after this long.
+const BETWEEN: f64 = 5.0;
 
 const O_NONBLOCK: i32 = 0o4000;
 const O_CLOEXEC: i32 = 0o2000000;
@@ -92,8 +104,9 @@ enum Changed {
     Screen,
 }
 
-/// The files the shell, the keyboard and Android's watcher write (`look`).
-const SCREEN_FILES: [&str; 7] = [
+/// The files the shell, the keyboard, Android's watcher and Dolphin write
+/// (`look`).
+const SCREEN_FILES: [&str; 9] = [
     "catostv-front",
     "catostv-front-app",
     "catostv-front-window",
@@ -101,6 +114,8 @@ const SCREEN_FILES: [&str; 7] = [
     "catostv-pad-keys",
     catostv_core::app_keyboard::STATE,
     "android-top",
+    lend::UNDER,
+    lend::GAME,
 ];
 
 /// Directories the kernel tells about (inotify).
@@ -294,6 +309,25 @@ struct Remote {
     rumble: i16,
     can_rumble: bool,
     pad: bool,
+    lent: Lent,
+}
+
+/// Who has a remote.
+#[derive(Default)]
+enum Lent {
+    #[default]
+    Ours,
+    /// On its way to the game, or back from it, since then.
+    Between(f64),
+    /// The game has it, and this listens along.
+    Out(PathBuf, File),
+}
+
+/// The connection to `wii-lend`. The remotes named to it are lent for as long
+/// as it lasts.
+struct Lease {
+    helper: UnixStream,
+    named: HashSet<PathBuf>,
 }
 
 impl Remote {
@@ -339,6 +373,13 @@ struct Service<S: Sink> {
     dress_at: Option<f64>,
     /// Who moves it when no hand does.
     mice: Mice,
+    /// Where the helper is that lends remotes, and where a game is told.
+    lender: PathBuf,
+    dev: PathBuf,
+    lease: Option<Lease>,
+    lend_at: f64,
+    /// What the game was told last.
+    told: Vec<PathBuf>,
     /// Something happened since the status was written.
     news: bool,
     status_at: f64,
@@ -433,6 +474,11 @@ impl<S: Sink> Service<S> {
             dressed: None,
             dress_at: None,
             mice: Mice::new(),
+            lender: lend::SOCKET.into(),
+            dev: dev_dir.parent().unwrap_or(Path::new("/dev")).into(),
+            lease: None,
+            lend_at: 0.0,
+            told: Vec::new(),
             news: true,
             status_at: 0.0,
             written: None,
@@ -482,9 +528,21 @@ impl<S: Sink> Service<S> {
         while i < self.remotes.len() {
             let r = &self.remotes[i];
             let Some(f) = found.iter().find(|f| f.hid == r.hid) else {
-                self.disconnect(i, now);
+                if !self.away(r) {
+                    self.disconnect(i, now);
+                    continue;
+                }
+                if matches!(r.lent, Lent::Ours) {
+                    self.between(i, now);
+                }
+                i += 1;
                 continue;
             };
+            if r.part(Node::Core).is_none() {
+                self.back(i, f.part(Node::Core).map(Path::to_path_buf), now);
+                i += 1;
+                continue;
+            }
             let gone = r
                 .parts
                 .iter()
@@ -589,6 +647,7 @@ impl<S: Sink> Service<S> {
             rumble: -1,
             can_rumble,
             pad: false,
+            lent: Lent::Ours,
         });
         self.light(self.remotes.len() - 1);
         self.news = true;
@@ -641,7 +700,10 @@ impl<S: Sink> Service<S> {
         let gone = r.parts.remove(part).reader.node();
         let id = r.id;
         if gone == Node::Core {
-            return self.disconnect(i, now);
+            return match self.away(&self.remotes[i]) {
+                true => self.between(i, now),
+                false => self.disconnect(i, now),
+            };
         }
         match gone {
             Node::Ir => r.camera = CameraState::Off,
@@ -683,11 +745,228 @@ impl<S: Sink> Service<S> {
         self.news = true;
     }
 
+    // ------------------------------------------------- a game has them
+
+    /// It has no devices of its own now, and that is as it should be.
+    fn away(&self, r: &Remote) -> bool {
+        let named = |l: &Lease| l.named.contains(&r.hid);
+        let moves = match r.lent {
+            Lent::Ours => self.lease.as_ref().is_some_and(named),
+            Lent::Between(since) => self.now() < since + BETWEEN,
+            Lent::Out(..) => true,
+        };
+        moves && lend::is_there(&r.hid)
+    }
+
+    /// Its devices are gone, the remote isn't.
+    fn between(&mut self, i: usize, now: f64) {
+        let r = &mut self.remotes[i];
+        r.lent = Lent::Between(now);
+        r.parts.clear();
+        r.nodes.clear();
+        (r.camera, r.plugged) = (CameraState::Off, Extension::None);
+        let outs = self.seat.with(r.id, now, |e| {
+            let mut outs = e.release(now);
+            outs.extend(e.resync(Default::default(), now));
+            for node in raw::GONE {
+                e.part_gone(node, now);
+            }
+            outs.extend(e.extension(Extension::None, now));
+            outs
+        });
+        self.act(outs);
+        (self.lend_at, self.news) = (now, true);
+    }
+
+    /// The kernel's Wii driver has it again.
+    fn back(&mut self, i: usize, core: Option<PathBuf>, now: f64) {
+        let Some(path) = core else {
+            return;
+        };
+        let opened = open(&path, true).or_else(|_| open(&path, false));
+        match opened {
+            Ok(file) => {
+                self.remotes[i].lent = Lent::Ours;
+                self.remotes[i].battery_at = now + BATTERY_FIRST;
+                self.add(i, Node::Core, path, file, now);
+                self.light(i);
+            }
+            Err(e) => {
+                self.scan_at = Some(now + LEND_RETRY);
+                self.refuse(&path, Node::Core, &e, now);
+            }
+        }
+    }
+
+    /// Lend the remotes to the game in front, and take them back after it.
+    fn lend(&mut self, now: f64) {
+        if self.seat.current_screen().game != Play::Wii {
+            if self.lease.take().is_some() {
+                log("Wii Remotes: back from the game");
+                for r in &mut self.remotes {
+                    if !matches!(r.lent, Lent::Ours) {
+                        r.lent = Lent::Between(now);
+                    }
+                }
+                self.tell_game();
+                self.scan_at = Some(now + LEND_RETRY);
+            }
+        } else if self.lease.is_none() && now >= self.lend_at {
+            self.lend_at = now + LEND_AGAIN;
+            let helper =
+                UnixStream::connect(&self.lender).and_then(|s| s.set_nonblocking(true).map(|()| s));
+            match helper {
+                Ok(helper) => {
+                    log("Wii Remotes: a game has them");
+                    self.lease = Some(Lease {
+                        helper,
+                        named: HashSet::new(),
+                    });
+                    self.lend_at = now;
+                }
+                Err(e) => log(&format!("Wii Remotes cannot be lent: {e}")),
+            }
+        }
+        // One that nobody gave back is gone.
+        for i in (0..self.remotes.len()).rev() {
+            let r = &self.remotes[i];
+            if !matches!(r.lent, Lent::Ours) && !self.away(r) {
+                self.disconnect(i, now);
+            }
+        }
+        let Some(lease) = &mut self.lease else {
+            return;
+        };
+        if now < self.lend_at {
+            return;
+        }
+        let mut waits = false;
+        for r in &mut self.remotes {
+            if !lease.named.contains(&r.hid) {
+                let line = lend::name(&r.hid).map(|n| format!("{n}\n"));
+                let line = line.unwrap_or_default();
+                if lease.helper.write_all(line.as_bytes()).is_ok() {
+                    lease.named.insert(r.hid.clone());
+                }
+                waits = true;
+            } else if matches!(r.lent, Lent::Between(_)) {
+                let path = lend::device(&r.hid, &self.dev);
+                match path.and_then(|p| open(&p, false).ok().map(|f| (p, f))) {
+                    Some((path, file)) => {
+                        r.lent = Lent::Out(path, file);
+                        r.heard = now;
+                    }
+                    None => waits = true,
+                }
+            }
+        }
+        self.lend_at = now + if waits { LEND_RETRY } else { LOOK_EVERY };
+        self.tell_game();
+    }
+
+    /// What doesn't work, or nothing any more: then the remotes are back.
+    fn lender_says(&mut self, now: f64) {
+        let Some(l) = &mut self.lease else {
+            return;
+        };
+        let mut buf = [0u8; 256];
+        match l.helper.read(&mut buf) {
+            Ok(n) if n > 0 => {
+                let text = String::from_utf8_lossy(&buf[..n]);
+                for line in text.lines().filter(|l| !l.is_empty()) {
+                    log(&format!("Wii Remotes: {line}"));
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+            _ => {
+                log("Wii Remotes: the helper that lends them has ended");
+                self.lease = None;
+                self.lend_at = now + LEND_AGAIN;
+                for r in &mut self.remotes {
+                    if !matches!(r.lent, Lent::Ours) {
+                        r.lent = Lent::Between(now);
+                    }
+                }
+                self.tell_game();
+                self.scan_at = Some(now + LEND_RETRY);
+            }
+        }
+    }
+
+    /// Player 1 is the first one.
+    fn tell_game(&mut self) {
+        let mut all: Vec<(Id, &PathBuf)> = (self.remotes.iter())
+            .filter_map(|r| match &r.lent {
+                Lent::Out(path, _) => Some((r.id, path)),
+                _ => None,
+            })
+            .collect();
+        all.sort();
+        let all: Vec<PathBuf> = all.into_iter().map(|(_, p)| p.clone()).collect();
+        if all != self.told {
+            let runtime = self.status_path.parent().unwrap_or(Path::new("/"));
+            if let Err(e) = lend::tell(runtime, &all) {
+                log(&format!("Wii Remotes: the game can't be told: {e}"));
+            }
+            self.told = all;
+        }
+    }
+
+    /// A lent remote says something.
+    fn overhear(&mut self, serial: u64) {
+        let now = self.now();
+        let Some(i) = self.remotes.iter().position(|r| r.serial == serial) else {
+            return;
+        };
+        // All there is, a few at a time: it goes on saying things.
+        for _ in 0..8 {
+            let mut buf = [0u8; 64];
+            let r = &mut self.remotes[i];
+            let Lent::Out(_, file) = &mut r.lent else {
+                return;
+            };
+            let n = match file.read(&mut buf) {
+                Ok(n) if n > 0 => n,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    return;
+                }
+                // Out of reach, or taken back.
+                _ => {
+                    r.lent = Lent::Between(now);
+                    self.lend_at = now;
+                    self.scan_at = Some(now);
+                    return self.tell_game();
+                }
+            };
+            r.heard = now;
+            let Some(report) = raw::parse(&buf[..n]) else {
+                continue;
+            };
+            if let Some(percent) = report.battery.filter(|p| *p > 0) {
+                r.battery = Some(battery_bars(percent));
+            }
+            let id = r.id;
+            // A press must not go to what was in front a moment ago.
+            let held = self.seat.engine(id).map(|e| e.buttons());
+            if held.is_some_and(|h| report.down.iter().any(|b| !h.contains(*b))) {
+                self.look(now);
+                self.sink.pressed();
+            }
+            let outs = self.seat.with(id, now, |e| raw::feed(&report, e, now));
+            self.act(outs);
+            self.news = true;
+        }
+    }
+
     /// Open and close parts, and hold them, as what is on the screen asks
     /// for.
     fn needs(&mut self, now: f64) {
         let mut i = 0;
         while i < self.remotes.len() {
+            if self.remotes[i].part(Node::Core).is_none() {
+                i += 1;
+                continue;
+            }
             let Some(e) = self.seat.engine(self.remotes[i].id) else {
                 i += 1;
                 continue;
@@ -1193,7 +1472,11 @@ impl<S: Sink> Service<S> {
         if !self.remotes.is_empty() {
             at.push(self.look_at);
             at.extend(self.seat.next_deadline());
-            for r in self.remotes.iter().filter(|r| !r.asked) {
+            if self.lease.is_some() || self.seat.current_screen().game == Play::Wii {
+                at.push(self.lend_at);
+            }
+            let ours = |r: &&Remote| r.part(Node::Core).is_some();
+            for r in self.remotes.iter().filter(ours).filter(|r| !r.asked) {
                 at.push(r.battery_at);
                 if r.answers && self.seat.engine(r.id).is_some_and(|e| e.holds()) {
                     at.push(r.heard + SILENT);
@@ -1229,6 +1512,8 @@ impl<S: Sink> Service<S> {
             Sink(RawFd),
             Mouse,
             Part(u64, Node),
+            Lent(u64),
+            Lender,
         }
         let mut fds: Vec<(RawFd, From)> = Vec::new();
         if let Some(w) = &self.watch {
@@ -1245,6 +1530,12 @@ impl<S: Sink> Service<S> {
             for p in &r.parts {
                 fds.push((p.file.as_raw_fd(), From::Part(r.serial, p.reader.node())));
             }
+            if let Lent::Out(_, file) = &r.lent {
+                fds.push((file.as_raw_fd(), From::Lent(r.serial)));
+            }
+        }
+        if let Some(l) = &self.lease {
+            fds.push((l.helper.as_raw_fd(), From::Lender));
         }
         // After the remotes: one that has just said something is there, even
         // if the driver gave up on it.
@@ -1299,6 +1590,8 @@ impl<S: Sink> Service<S> {
                 }
                 From::Mouse => self.mice.read(now),
                 From::Part(serial, node) => self.read(serial, node),
+                From::Lent(serial) => self.overhear(serial),
+                From::Lender => self.lender_says(now),
             }
         }
         let now = self.now();
@@ -1328,7 +1621,10 @@ impl<S: Sink> Service<S> {
                 self.news = true;
             }
             self.silence(before);
+            self.lend(now);
             self.needs(now);
+        } else if self.lease.take().is_some() {
+            self.tell_game();
         }
         self.dress(now);
         self.publish(now);
@@ -1367,6 +1663,8 @@ fn serve(dev_dir: &Path, sys_dir: &Path) -> io::Result<()> {
             ))
         })
         .ok();
+    // From before, if that ended in the middle of a game.
+    let _ = lend::tell(&runtime, &[]);
     let mut service = Service::new(
         dev_dir,
         sys_dir,
@@ -1705,6 +2003,162 @@ mod tests {
         fn open(&self, i: usize, node: Node) -> bool {
             self.s.remotes[i].part(node).is_some()
         }
+
+        /// The kernel's Wii driver is taken from a remote with devices from
+        /// `eventN` on; the general one makes `/dev/NAME`.
+        fn general_driver(&mut self, n: u32, hid: &str, name: &str) -> File {
+            for n in n..n + 3 {
+                self.unplug(n);
+            }
+            self.write(&format!("hid/{hid}/hidraw/{name}/dev"), "");
+            let raw = self.dir.join(name);
+            let made = std::process::Command::new("mkfifo").arg(&raw).status();
+            assert!(made.unwrap().success());
+            let file = OpenOptions::new().read(true).write(true).open(&raw);
+            let link = self.dir.join(format!("hid/{hid}/driver"));
+            std::os::unix::fs::symlink("drivers/hid-generic", link).unwrap();
+            file.unwrap()
+        }
+
+        fn wii_driver(&mut self, n: u32, hid: &str, name: &str) {
+            for gone in [format!("hid/{hid}/driver"), name.to_string()] {
+                std::fs::remove_file(self.dir.join(gone)).unwrap();
+            }
+            self.remote(n, hid);
+        }
+
+        fn told_game(&self) -> Option<String> {
+            std::fs::read_to_string(self.dir.join(lend::LENT)).ok()
+        }
+
+        /// Where the helper would answer, as `wii-lend` does.
+        fn lender(&mut self) -> std::os::unix::net::UnixListener {
+            self.s.lender = self.dir.join("lender");
+            std::os::unix::net::UnixListener::bind(&self.s.lender).unwrap()
+        }
+    }
+
+    fn in_game(front: Front) -> Screen {
+        Screen {
+            game: Play::Wii,
+            ..screen(front, Some("dolphin"), true)
+        }
+    }
+
+    #[test]
+    fn a_game_gets_the_remotes_and_gives_them_back() {
+        let mut rig = Rig::new("lend");
+        let lender = rig.lender();
+        rig.remote(3, "a");
+        rig.remote(13, "b");
+        rig.until("both", |r| r.s.remotes.len() == 2);
+        // Still held when the game starts.
+        rig.button(3, Button::Right, true);
+        rig.until("a press", |r| r.did(&Out::Shell(ShellCommand::NavRight)));
+
+        *rig.screen.borrow_mut() = in_game(Front::App);
+        lender.set_nonblocking(true).unwrap();
+        let mut helper = None;
+        rig.until("somebody asks for it", |_| {
+            helper = lender.accept().ok().map(|(s, _)| s);
+            helper.is_some()
+        });
+        let mut helper = helper.unwrap();
+        helper.set_nonblocking(true).unwrap();
+        let mut named = String::new();
+        rig.until("both are named", |_| {
+            let _ = helper.read_to_string(&mut named);
+            named == "a\nb\n"
+        });
+        // The second one is faster, and player 1 still comes first.
+        let _b = rig.general_driver(13, "b", "hidraw7");
+        let b = rig.dir.join("hidraw7").display().to_string();
+        rig.until("one is there", |r| r.told_game() == Some(format!("{b}\n")));
+        let mut a = rig.general_driver(3, "a", "hidraw8");
+        let both = format!("{}\n{b}\n", rig.dir.join("hidraw8").display());
+        rig.until("both are there", |r| r.told_game().as_ref() == Some(&both));
+        assert_eq!(rig.s.remotes.len(), 2);
+        assert_eq!(rig.log.borrow().active, [true], "never gone");
+
+        // The game's buttons are the game's, except for Home when it is held.
+        rig.forget();
+        a.write_all(&[0x30, 0x04, 0x88]).unwrap();
+        rig.run(0.5);
+        assert_eq!(rig.log.borrow().outs, []);
+        rig.until("the way out", |r| r.did(&Out::Shell(ShellCommand::Quick)));
+        // Quick settings are moved through with what the game gets, too.
+        *rig.screen.borrow_mut() = in_game(Front::Shell);
+        a.write_all(&[0x30, 0, 0]).unwrap();
+        rig.run(0.1);
+        a.write_all(&[0x30, 0x04, 0]).unwrap();
+        rig.until("a step", |r| r.did(&Out::Shell(ShellCommand::NavDown)));
+        a.write_all(&[0x20, 0, 0, 0, 0, 0, 0xC8]).unwrap();
+        rig.until("the battery", |r| r.s.remotes[0].battery == Some(4));
+        assert!(rig.told_game().is_some(), "the game still has them");
+
+        // It ends.
+        rig.forget();
+        *rig.screen.borrow_mut() = screen(Front::App, Some("dolphin"), true);
+        let mut rest = [0; 8];
+        rig.until("the helper is let go", |_| {
+            matches!(helper.read(&mut rest), Ok(0))
+        });
+        assert_eq!(rig.told_game(), None);
+        rig.wii_driver(23, "a", "hidraw8");
+        rig.wii_driver(33, "b", "hidraw7");
+        rig.until("ours again", |r| {
+            r.open(0, Node::Core) && r.open(1, Node::Core)
+        });
+        assert_eq!(rig.log.borrow().active, [true]);
+        assert!(!rig.did(&Out::Shell(ShellCommand::Wake)), "not a new one");
+        *rig.screen.borrow_mut() = Screen::default();
+        rig.button(23, Button::Up, true);
+        rig.until("it works", |r| r.did(&Out::Shell(ShellCommand::NavUp)));
+    }
+
+    #[test]
+    fn a_remote_that_goes_while_it_is_lent_is_gone() {
+        let mut rig = Rig::new("lend-gone");
+        let lender = rig.lender();
+        rig.remote(3, "a");
+        rig.until("connected", |r| r.s.remotes.len() == 1);
+        *rig.screen.borrow_mut() = in_game(Front::App);
+        rig.until("it is asked for", |r| {
+            r.s.lease.as_ref().is_some_and(|l| !l.named.is_empty())
+        });
+        let helper = lender.accept().unwrap().0;
+        let raw = rig.general_driver(3, "a", "hidraw8");
+        rig.until("lent", |r| r.told_game().is_some());
+        // Its batteries are empty. (A pipe without writers reads as ended.)
+        std::fs::remove_dir_all(rig.dir.join("hid/a")).unwrap();
+        drop(raw);
+        rig.until("gone", |r| r.s.remotes.is_empty());
+        rig.until("the game knows", |r| r.told_game().is_none());
+        // The next one is a new one, and lent as well.
+        rig.remote(13, "b");
+        rig.until("connected", |r| r.s.remotes.len() == 1);
+        rig.until("asked for again", |r| {
+            r.s.lease.as_ref().is_some_and(|l| !l.named.is_empty())
+        });
+        // The helper ends, whyever: the remote has never left.
+        drop((helper, lender.accept().unwrap()));
+        rig.until("no lease", |r| r.s.lease.is_none());
+        assert!(rig.open(0, Node::Core));
+    }
+
+    #[test]
+    fn without_the_helper_the_remote_stays_what_it_is() {
+        let mut rig = Rig::new("lend-none");
+        rig.s.lender = rig.dir.join("nobody");
+        rig.remote(3, "a");
+        rig.until("connected", |r| r.s.remotes.len() == 1);
+        *rig.screen.borrow_mut() = in_game(Front::App);
+        rig.run(0.5);
+        assert!(rig.open(0, Node::Core) && rig.s.lease.is_none());
+        // And the way out is there all the same.
+        rig.button(3, Button::Home, true);
+        rig.until("the way out", |r| r.did(&Out::Shell(ShellCommand::Quick)));
+        assert!(rig.turns() < 20, "it doesn't try all the time");
     }
 
     #[test]

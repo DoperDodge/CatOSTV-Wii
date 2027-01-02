@@ -18,6 +18,8 @@
 //! | [`engine`]   | What a press or movement does, given what is on screen |
 //! | [`seat`]     | Several remotes, one screen |
 //! | [`parts`]    | The remotes' devices in `/dev/input` and `/sys`, and their events |
+//! | [`lend`]     | A game gets the remotes themselves, and CatosTV gets them back |
+//! | [`raw`]      | The reports of a remote that is lent |
 //! | [`pad`]      | The controller games see |
 //! | [`pairing`]  | Finding and connecting a new remote |
 //! | [`status`]   | Messages between the service and the shell |
@@ -32,12 +34,14 @@ pub mod button;
 pub mod config;
 pub mod device;
 pub mod engine;
+pub mod lend;
 mod lights;
 pub mod pad;
 pub mod pairing;
 pub mod parts;
 pub mod pointer;
 pub mod profile;
+pub mod raw;
 pub mod report;
 pub mod seat;
 #[cfg(test)]

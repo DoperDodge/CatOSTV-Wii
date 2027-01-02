@@ -261,15 +261,46 @@ using os, and replaces old dolphin app) the new version works directly with the 
 system of the os, and basically you should be able to navigate the main menu of the dolphin
 app, and when launching a game it switches into the actual wii remote mode."
 
-- [ ] **6.1 The remote reaches Dolphin at all.** With *Hands off* set by hand the remote gave
-      no input. Likely cause: nothing lets the TV account open the remote's `hidraw`
-      device. Prove it with the emulated remote, then the access rule, for Wii Remotes only.
-- [ ] **6.2 Menu and game.** In Dolphin's menus the hand, in a game the remote itself
-      (buttons, pointer, motion), without pairing again; the hand is back when the game
-      ends. Home held for 1.5 seconds always leads out.
-- [ ] **6.3 Our own build** from Dolphin's public source, with our changes as patches in this
+### What stands in the way
+
+* Nothing lets the TV account open a Wii Remote's `hidraw` device, and through that Dolphin
+  reads one that is already connected.
+* With that alone it would still not work well. The kernel's own Wii driver goes on talking
+  to the remote and switches it back to what *it* needs. Dolphin's source says so itself
+  ("we will be forever fighting with it", `IOhidapi.cpp`) and names the cure: for that time
+  the remote has to belong to the kernel's general driver. Only root can change that.
+* Dolphin also looks for remotes with Bluetooth searches of its own. Here BlueZ has them
+  connected, and the searches only disturb.
+
+### The design
+
+* **Lending.** A small helper, run by root only while it is needed, moves the connected Wii
+  Remotes to the general driver and back. The remote's service holds a connection to it
+  (like the hands inside Android, `catostv-android-hand.socket`). When that ends, however it
+  ends, the remotes go back. It can do nothing else. Bluetooth notices nothing, so nothing
+  has to be paired or connected again.
+* **When.** Dolphin says in a file when a Wii game runs and when it ends. The remotes are
+  lent while that game is in front, and only then. In Dolphin's menus there is the hand.
+* **The way out.** While a remote is lent, the service listens along. Home pressed shortly
+  belongs to the game. Home held for 1.5 seconds stops the game for the moment and opens
+  *Quick settings*, where one can go on, end the game, or go Home.
+* **GameCube games** know no Wii Remote. For them it becomes a game controller, as the
+  *Game controller* profile does it, and Dolphin's first controllers are set to that.
+* **Our Dolphin** is a certain commit of the public source and a few small patches in
+  `dolphin/`: the file about the running game, ending a game from outside, the list of
+  lent remotes instead of searches, one press to start a game. It is set up for a TV once,
+  at its first start: large, covers, full screen, no questions about statistics.
+
+### Steps
+
+- [ ] **6.1 Lending a remote**: the helper, the access rule for Wii Remotes only, the service
+      that lends, listens along and takes back. Tried with the emulated remote.
+- [ ] **6.2 Our own build** from Dolphin's public source, with our changes as patches in this
       repository, built by GitHub, its source published with it (GPL). No games and no
       Nintendo files.
+- [ ] **6.3 Menu and game.** In Dolphin's menus the hand, in a game the remote itself
+      (buttons, pointer, motion), without pairing again; the hand is back when the game
+      ends. Home held for 1.5 seconds always leads out.
 - [ ] **6.4 Moving in.** Saves, settings and game folders of the Store's Dolphin are copied,
       compared, and only then is the old app removed.
 
@@ -310,3 +341,5 @@ Comes together with group 5 or after it.
 - [ ] The whole list once more on the virtual TV, from a new ISO.
 - [ ] Release notes and the test report say what is tested, and how.
 - [ ] Ask the maintainer whether to merge and to publish the release with the ISO.
+- [ ] **Last of all: a review** of everything since the release. Not to be started before the
+      maintainer has set the effort for it and says go.

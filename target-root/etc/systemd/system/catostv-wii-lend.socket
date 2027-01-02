@@ -1,0 +1,19 @@
+# CatosTV: lend the Wii Remotes to a game that reads them itself (CatosTV's
+# Dolphin). catostv-inputd connects while such a game is in front; each
+# connection is one run of /usr/local/lib/catostv/wii-lend, and ends with it.
+
+[Unit]
+Description=CatosTV: lend Wii Remotes to a game
+
+[Socket]
+ListenStream=/run/catostv-wii-lend.sock
+SocketUser=catostv
+SocketMode=0600
+Accept=yes
+# The next one waits until the one before has given everything back.
+MaxConnections=2
+TriggerLimitIntervalSec=0
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

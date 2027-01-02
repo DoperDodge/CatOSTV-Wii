@@ -65,6 +65,17 @@ const PRESS_MOVED: f64 = 0.022;
 /// Wheel notches of a held scroll button, a second.
 const WHEEL_EVERY: f64 = 0.08;
 
+/// What a game in CatosTV's Dolphin wants of the remotes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Play {
+    #[default]
+    No,
+    /// The remotes themselves ([`super::lend`]).
+    Wii,
+    /// A controller.
+    GameCube,
+}
+
 /// What is on the screen.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Screen {
@@ -80,6 +91,8 @@ pub struct Screen {
     pub ours: bool,
     /// Its window is one of `gamepad::FOLLOWING`.
     pub follows: bool,
+    /// A game in CatosTV's Dolphin, here or under Quick settings.
+    pub game: Play,
     /// Width divided by height of the display the hand is on.
     pub aspect: f64,
 }
@@ -93,6 +106,7 @@ impl Default for Screen {
             keyboard: None,
             ours: false,
             follows: false,
+            game: Play::No,
             aspect: 16.0 / 9.0,
         }
     }
@@ -564,11 +578,21 @@ impl Engine {
     /// The profile for what is on the screen, as it is used: whatever it was
     /// picked with goes on to the next one.
     fn current(&self) -> Cow<'_, Profile> {
+        if self.lends() {
+            return Cow::Owned(Builtin::HandsOff.profile());
+        }
         let app = self.app();
         let picked = self.picked.get(&app);
         let profile = match picked.and_then(|p| self.config.get(&p.id)) {
             Some(picked) => picked,
             None => self.config.for_app(app.as_deref()),
+        };
+        // It knows no Wii Remote: the remote is a controller there.
+        let pad = self.screen.game == Play::GameCube && self.screen.front == Front::App;
+        let pads = || self.config.get(Builtin::Game.id());
+        let profile = match pad && profile.base != Builtin::Game {
+            true => pads().unwrap_or(profile),
+            false => profile,
         };
         let mut profile = if self.screen.front == Front::Shell && profile.base == Builtin::HandsOff
         {
@@ -657,6 +681,11 @@ impl Engine {
         let mut out = Vec::new();
         self.show_look(&mut out);
         out
+    }
+
+    /// The game in front has the remote, whatever its profile says.
+    fn lends(&self) -> bool {
+        self.screen.game == Play::Wii && self.screen.front != Front::Shell
     }
 
     /// The app reads the remote itself.
@@ -1750,7 +1779,11 @@ impl Engine {
                 out.push(Out::Shell(ShellCommand::NavBack));
             } else if self.capture == Capture::Test || self.hands_off() || self.home_lost {
                 out.extend(self.release(now));
-                out.push(Out::Home);
+                out.push(match self.lends() {
+                    // The game waits under it, and can be ended there.
+                    true => Out::Shell(ShellCommand::Quick),
+                    false => Out::Home,
+                });
             }
         }
         let mut longer = false;
@@ -4021,6 +4054,48 @@ mod tests {
         assert_eq!(rig.all(), vec![]);
         rig.down(Button::Home);
         rig.wait(WAY_HOME_SECS + 0.1);
+        assert_eq!(rig.did(), vec![Out::Home]);
+    }
+
+    #[test]
+    fn a_game_that_has_the_remote_is_left_by_holding_home() {
+        // Whatever the app is set up with: in its menus that is used.
+        let menus = in_app("dolphin", true);
+        let game = Screen {
+            game: Play::Wii,
+            ..menus.clone()
+        };
+        let mut rig = Rig::new(with_profile(Builtin::Standard), menus.clone());
+        assert!(!rig.e.hands_off() && rig.e.camera_wanted(rig.now));
+        rig.show(game.clone());
+        assert!(rig.e.hands_off() && !rig.e.camera_wanted(rig.now));
+        rig.tap(Button::A);
+        rig.tap(Button::Home);
+        assert_eq!(rig.did(), vec![]);
+        rig.down(Button::Home);
+        rig.wait(WAY_HOME_SECS + 0.1);
+        assert_eq!(rig.did(), vec![cmd(ShellCommand::Quick)]);
+        // Quick settings are CatosTV's, over the game.
+        rig.show(Screen {
+            game: Play::Wii,
+            ..in_shell()
+        });
+        rig.up(Button::Home);
+        assert_eq!(rig.did(), vec![]);
+        rig.tap(Button::A);
+        assert_eq!(rig.did(), vec![cmd(ShellCommand::NavOk)]);
+        rig.show(game);
+        rig.tap(Button::A);
+        assert_eq!(rig.did(), vec![]);
+        rig.show(menus.clone());
+        assert!(!rig.e.hands_off());
+        // A GameCube game knows controllers only.
+        rig.show(Screen {
+            game: Play::GameCube,
+            ..menus
+        });
+        assert_eq!(rig.e.profile().base, Builtin::Game);
+        rig.tap(Button::Home);
         assert_eq!(rig.did(), vec![Out::Home]);
     }
 

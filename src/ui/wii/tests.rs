@@ -780,6 +780,7 @@ fn the_volume_in_quick_settings_is_set_where_it_is_clicked() {
         mouse: Some(true),
         keyboard: true,
         larger: Some(true),
+        game: false,
     });
     // The buttons of an app push the bar down.
     for (over_app, y) in [(false, 516.0), (true, 612.0)] {

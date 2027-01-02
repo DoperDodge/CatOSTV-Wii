@@ -1,0 +1,28 @@
+# CatosTV: one connection of catostv-wii-lend.socket.
+
+[Unit]
+Description=CatosTV: Wii Remotes are lent to a game
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/local/lib/catostv/wii-lend
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+# It writes to a few files of the kernel's drivers, and nowhere else.
+CapabilityBoundingSet=CAP_SYS_MODULE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/run/lock
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectKernelLogs=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

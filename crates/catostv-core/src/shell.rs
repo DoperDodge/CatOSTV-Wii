@@ -326,6 +326,8 @@ pub enum EthRow {
 /// Controls for the app behind Quick settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickAppItem {
+    /// The game in Dolphin, not Dolphin itself (`crate::wiimote::lend`).
+    EndGame,
     /// Mouse mode for this app (`crate::cursor`): not for Android apps.
     Mouse,
     /// The on-screen keyboard over it (`crate::app_keyboard`).
@@ -348,6 +350,9 @@ pub struct QuickApp {
     /// Its picture is made as large as the TV. `None`: not offered, it is so
     /// by itself (`crate::desk::Desk::is_larger`).
     pub larger: Option<bool>,
+    /// A game runs in it that can be ended without closing the app. It has
+    /// the remotes, so a mouse or a keyboard are no use.
+    pub game: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1406,6 +1411,8 @@ pub enum Effect {
     AppMouse(bool),
     /// … and its picture as large as the TV, or not.
     AppLarger(bool),
+    /// End the game that runs in Dolphin, back to its list of games.
+    AppEndGame,
     /// Open the on-screen keyboard once the app is in front again.
     AppKeyboard,
     /// Open Catfyn (its Home tile).
@@ -1776,14 +1783,16 @@ impl Shell {
         }
     }
 
-    /// The app controls, in order: Mouse · Keyboard · Enlarge · Close, as far
-    /// as they are offered.
+    /// The app controls, in order: End game · Mouse · Keyboard · Enlarge ·
+    /// Close, as far as they are offered.
     pub fn quick_app_items(&self) -> Vec<QuickAppItem> {
         let app = self.quick_app.as_ref();
-        let mouse = app.is_some_and(|a| a.mouse.is_some());
-        let keyboard = app.is_some_and(|a| a.keyboard);
+        let game = app.is_some_and(|a| a.game);
+        let mouse = app.is_some_and(|a| a.mouse.is_some()) && !game;
+        let keyboard = app.is_some_and(|a| a.keyboard) && !game;
         let larger = app.is_some_and(|a| a.larger.is_some());
         [
+            game.then_some(QuickAppItem::EndGame),
             mouse.then_some(QuickAppItem::Mouse),
             keyboard.then_some(QuickAppItem::Keyboard),
             larger.then_some(QuickAppItem::Larger),
@@ -3733,6 +3742,9 @@ impl Shell {
                             self.overlays.pop();
                             self.quick_over_app = false;
                             return match item {
+                                QuickAppItem::EndGame => {
+                                    vec![Effect::AppEndGame, Effect::ReturnToApp]
+                                }
                                 QuickAppItem::Mouse => {
                                     vec![
                                         Effect::AppMouse(!mouse.unwrap_or(false)),

@@ -378,8 +378,9 @@ mod tests {
     fn only_a_wii_remotes_lights_are_opened_up() {
         let rules =
             include_str!("../../../../target-root/etc/udev/rules.d/70-catostv-wiimote.rules");
-        let rules: Vec<&str> = rules.lines().filter(|l| !l.starts_with('#')).collect();
-        assert_eq!(rules.len(), 1);
+        let rule = |l: &&str| !l.is_empty() && !l.starts_with('#');
+        let rules: Vec<&str> = rules.lines().filter(rule).collect();
+        assert_eq!(rules.len(), 2);
         for part in [
             "SUBSYSTEM==\"leds\"",
             "KERNEL==\"*:blue:p[0-3]\"",
@@ -390,6 +391,17 @@ mod tests {
             assert!(rules[0].contains(part), "{part}");
         }
         assert!(!rules[0].contains("MODE="));
+        // And what a game reads, of Nintendo's two kinds of remote alone.
+        let raw = rules[1];
+        assert!(
+            raw.contains("SUBSYSTEM==\"hidraw\"") && raw.contains("GROUP=\"input\", MODE=\"0660\"")
+        );
+        let which = raw.split("KERNELS==\"").nth(1).unwrap();
+        for one in which.split('"').next().unwrap().split('|') {
+            let ours = one.strip_suffix(".*").and_then(|o| o.split_once(":057E:"));
+            let (bus, product) = ours.unwrap();
+            assert!(["0005", "0003"].contains(&bus) && ["0306", "0330"].contains(&product));
+        }
     }
 
     #[test]

@@ -2,3 +2,8 @@
 # Settings can test them. They belong to root; group `input` (the TV account,
 # it reads the remote's buttons too) may switch these lights and nothing else.
 ACTION=="add", SUBSYSTEM=="leds", KERNEL=="*:blue:p[0-3]", DRIVERS=="wiimote", RUN+="/usr/bin/chgrp input /sys%p/brightness", RUN+="/usr/bin/chmod g+w /sys%p/brightness"
+
+# What a Wii Remote says and hears itself, for a game that reads it (CatosTV's
+# Dolphin, catostv-wii-lend.socket). Through a USB adapter such as the DolphinBar,
+# too. Only for these devices: a keyboard's passwords go through the same door.
+ACTION!="remove", SUBSYSTEM=="hidraw", KERNELS=="0005:057E:0306.*|0005:057E:0330.*|0003:057E:0306.*", GROUP="input", MODE="0660"

@@ -13,11 +13,11 @@ use catostv_core::touch::TouchScreen;
 use catostv_core::uinput::{
     self, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Front, KEY_ENTER, VirtualKeyboard,
 };
-use catostv_core::wiimote::engine::{MouseButton, Out, Screen};
+use catostv_core::wiimote::engine::{MouseButton, Out, Play, Screen};
 use catostv_core::wiimote::pad::Pad;
 use catostv_core::wiimote::seat::Id;
 use catostv_core::wiimote::{
-    status,
+    lend, status,
     theme::{self, Look},
 };
 use catostv_core::wlpointer::VirtualPointer;
@@ -694,6 +694,16 @@ pub fn look() -> Screen {
             .or_else(uinput::front_app),
     };
     let keyboard = app_keyboard::said();
+    let runtime = catostv_core::env::runtime_dir();
+    let game = match lend::game(&runtime, Path::new("/proc")) {
+        Some(g) if (app.clone().or_else(uinput::app_under)).as_ref() == Some(&g.app) => {
+            match g.wii {
+                true => Play::Wii,
+                false => Play::GameCube,
+            }
+        }
+        _ => Play::No,
+    };
     Screen {
         front,
         app,
@@ -702,6 +712,7 @@ pub fn look() -> Screen {
         ours: front == Front::App && gamepad::keys_on(),
         follows: front == Front::App
             && uinput::front_window().is_some_and(|w| gamepad::FOLLOWING.contains(&w.as_str())),
+        game,
         ..Screen::default()
     }
 }

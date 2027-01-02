@@ -1,0 +1,128 @@
+#!/usr/bin/python3 -I
+# CatosTV: lend connected Wii Remotes to a game that reads them itself.
+#
+# catostv-inputd connects (catostv-wii-lend.socket) and names remotes, one in a
+# line, as the kernel does: 0005:057E:0306.0004. Each is moved from the kernel's
+# Wii driver to its general one (hid-generic), which passes everything on and
+# sends nothing of its own. When the connection ends, for whatever reason, they
+# all go back. Runs as root, because nobody else may move a device to another
+# driver, and can do nothing else. Answers only what did not work.
+
+import fcntl
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import time
+
+HID = "/sys/bus/hid"
+# Without it the general driver doesn't take what a special one wants.
+SPECIAL = "/sys/module/hid/parameters/ignore_special_drivers"
+LOCK = "/run/lock/catostv-wii-lend"
+WII, GENERAL = "wiimote", "hid-generic"
+# Bluetooth, Nintendo, the two kinds of Wii Remote.
+NAME = re.compile(r"0005:057E:(0306|0330)\.[0-9A-F]{4,8}")
+LOOK = 2  # seconds between looks whether they still are where they should be
+
+
+def put(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def driver(name):
+    try:
+        return os.path.basename(os.readlink(f"{HID}/devices/{name}/driver"))
+    except OSError:
+        return None
+
+
+def there(name):
+    return os.path.exists(f"{HID}/devices/{name}")
+
+
+def move(name, to):
+    now = driver(name)
+    if now == to or not there(name):
+        return
+    if now:
+        put(f"{HID}/drivers/{now}/unbind", name)
+    with open(SPECIAL) as f:
+        before = f.read().strip()
+    try:
+        if to == GENERAL:
+            put(SPECIAL, "1")
+        put(f"{HID}/drivers/{to}/bind", name)
+    finally:
+        put(SPECIAL, before)
+
+
+def lend(name):
+    """Whether the game can have it now."""
+    try:
+        move(name, GENERAL)
+        return True
+    except OSError as e:
+        if there(name):
+            print(f"{name} can't be lent: {e}", flush=True)
+            back(name)
+        return False
+
+
+def back(name):
+    for _ in range(5):
+        try:
+            move(name, WII)
+            return
+        except OSError as e:
+            why = e
+        time.sleep(0.2)
+    if there(name):
+        print(f"{name} can't be taken back: {why}", file=sys.stderr)
+
+
+def names(connection):
+    """The names that come in; None where nothing came for a while."""
+    rest = b""
+    while True:
+        if not select.select([connection], [], [], LOOK)[0]:
+            yield None
+            continue
+        new = os.read(connection, 1024)
+        if not new:
+            return
+        *lines, rest = (rest + new).split(b"\n")
+        rest = rest[-64:]
+        yield from (line.decode("ascii", "replace") for line in lines)
+
+
+def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    subprocess.run(["/usr/bin/modprobe", "-q", "hid-generic"])
+    lent = []
+    # Somebody who was here before may still be giving them back.
+    with open(LOCK, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            for name in names(sys.stdin.fileno()):
+                if name is None:
+                    # A controller whose driver was just loaded makes the
+                    # kernel hand all devices out anew.
+                    for other in [n for n in lent if driver(n) == WII]:
+                        lend(other)
+                elif NAME.fullmatch(name) and name not in lent and there(name):
+                    lent.append(name)
+                    if not lend(name):
+                        lent.remove(name)
+        except (ConnectionError, BrokenPipeError):
+            pass
+        finally:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            for name in lent:
+                back(name)
+
+
+if __name__ == "__main__":
+    main()

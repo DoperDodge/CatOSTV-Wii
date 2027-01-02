@@ -9,7 +9,7 @@
 set -uo pipefail
 # Units that come with the overlay.
 systemctl enable catostv-android-watch.service catostv-debug-boot.service \
-  catostv-update-start.service 2>/dev/null || true
+  catostv-update-start.service catostv-wii-lend.socket 2>/dev/null || true
 # systemd would call a new version good as soon as it has started. CatosTV
 # waits until the interface runs (system-update start).
 systemctl mask systemd-bless-boot.service 2>/dev/null || true

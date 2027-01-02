@@ -210,6 +210,19 @@ pub fn front_app() -> Option<String> {
     name_in(&front_app_path())
 }
 
+/// The app under Quick settings or the volume, while those are open over one.
+pub fn app_under() -> Option<String> {
+    name_in(&under_path())
+}
+
+fn under_path() -> PathBuf {
+    crate::env::runtime_dir().join(crate::wiimote::lend::UNDER)
+}
+
+pub fn set_app_under(id: Option<&str>) {
+    write_name(&under_path(), id);
+}
+
 /// Write it (before [`set_front`], so that nobody sees the new state with
 /// the old app).
 pub fn set_front_app(id: Option<&str>) {

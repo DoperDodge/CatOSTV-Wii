@@ -40,6 +40,7 @@ use crate::ipc::ShellCommand;
 use crate::key_mapper;
 use crate::net::WifiNetwork;
 use crate::osk::{Edge, Osk, OskEvent};
+use crate::permissions::{Permission, Permissions, Permit};
 use crate::power::PowerAction;
 use crate::prefs;
 use crate::programs::Part;
@@ -395,6 +396,8 @@ pub enum AppOption {
     Resume,
     Restart,
     Close,
+    /// What an app from the Store may use ([`crate::permissions`]).
+    Permissions,
     Uninstall,
     Hide,
     Cancel,
@@ -410,6 +413,7 @@ impl AppOption {
             Self::Resume => "Resume",
             Self::Restart => "Restart",
             Self::Close => "Close",
+            Self::Permissions => "Permissions",
             Self::Uninstall => "Uninstall",
             Self::Hide => "Move to hidden apps",
             Self::Cancel => "Cancel",
@@ -434,6 +438,9 @@ pub fn app_options(ctx: &ShellContext, app: usize, movable: bool) -> Vec<AppOpti
     }
     if movable {
         v.push(AppOption::Move);
+    }
+    if matches!(view.entry.source, crate::apps::AppSource::Flatpak { .. }) {
+        v.push(AppOption::Permissions);
     }
     if removable && !running {
         v.push(AppOption::Uninstall);
@@ -1000,6 +1007,13 @@ pub enum Overlay {
         vpn: usize,
         index: usize,
     },
+    /// What the app may use ([`Shell::permissions`]); last, if something was
+    /// changed: as its maker made it.
+    Permissions {
+        app_id: String,
+        name: String,
+        index: usize,
+    },
     /// "Add a VPN": the VPN files found (`Shell::vpn_files`).
     VpnAdd {
         index: usize,
@@ -1124,6 +1138,7 @@ impl Overlay {
             | Overlay::BtScan { index }
             | Overlay::BtDevice { index, .. }
             | Overlay::VpnOptions { index, .. }
+            | Overlay::Permissions { index, .. }
             | Overlay::VpnAdd { index }
             | Overlay::QuickVpn { index }
             | Overlay::DisplayModes { index }
@@ -1315,6 +1330,9 @@ pub enum Effect {
         config: crate::net::IpConfig,
     },
     DebugSsh(crate::debug::SshMode),
+    /// What this app may use: change it, if asked to, and say how it is then
+    /// ([`Shell::on_permissions`]).
+    Permissions(String, Option<Permit>),
     SetKeyboardLayout(&'static str),
     SetHdmiProfile(crate::audio::ProfileSwitch),
     /// Set the `catostv` login's password.
@@ -1526,6 +1544,10 @@ pub struct Shell {
     pub wii_tried: wii::WiiTried,
     /// The VPN being turned on or off (its uuid), until the answer.
     pub vpn_busy: Option<String>,
+    /// For [`Overlay::Permissions`]: how it is, once that is known, and
+    /// whether a change is on its way.
+    pub permissions: Option<Result<Permissions, String>>,
+    pub permitting: bool,
     /// VPN files found for "Add a VPN".
     pub vpn_files: Scan<std::path::PathBuf>,
     pub search_osk: Osk,
@@ -1656,6 +1678,8 @@ impl Shell {
             wii_pages: Vec::new(),
             wii_tried: Default::default(),
             vpn_busy: None,
+            permissions: None,
+            permitting: false,
             vpn_files: Scan::Idle,
             search_osk: Osk::new(false, "Search"),
             search_focus: SearchFocus::Keyboard,
@@ -1893,6 +1917,12 @@ impl Shell {
             Overlay::BtScan { .. } => self.bt_scan.items().len() + 1,
             Overlay::BtDevice { .. } => BT_OPTIONS.len(),
             Overlay::VpnOptions { .. } => VPN_OPTIONS.len(),
+            Overlay::Permissions { .. } => match &self.permissions {
+                // (Until they are there the row stays.)
+                None => usize::MAX,
+                Some(Err(_)) => 1,
+                Some(Ok(p)) => Permission::ALL.len() + usize::from(p.changed),
+            },
             Overlay::VpnAdd { .. } => self.vpn_files.items().len().max(1),
             Overlay::QuickVpn { .. } => ctx.sys.vpns.len() + 1,
             Overlay::DisplayModes { .. } => self.menu_modes(ctx).len() + 1,
@@ -3432,6 +3462,22 @@ impl Shell {
     }
 
     /// A VPN was turned on or off (or failed to).
+    /// What the app may use, asked for or changed by [`Effect::Permissions`].
+    /// A change that failed: why, and what is so now.
+    pub fn on_permissions(
+        &mut self,
+        id: &str,
+        result: Result<Permissions, String>,
+        failed: Option<String>,
+    ) -> Vec<Effect> {
+        let open = |o: &Overlay| matches!(o, Overlay::Permissions { app_id, .. } if app_id == id);
+        if self.overlays.iter().any(open) {
+            self.permissions = Some(result);
+            self.permitting = false;
+        }
+        failed.into_iter().map(Effect::Toast).collect()
+    }
+
     pub fn on_vpn_done(&mut self, result: Result<String, String>) -> Vec<Effect> {
         self.vpn_busy = None;
         match result {
@@ -3841,6 +3887,21 @@ impl Shell {
                     AppOption::Resume => vec![Effect::Resume(app)],
                     AppOption::Restart => vec![Effect::Restart(app)],
                     AppOption::Close => vec![Effect::Close(app)],
+                    AppOption::Permissions => {
+                        let Some(view) = ctx.apps.get(app) else {
+                            return vec![];
+                        };
+                        let crate::apps::AppSource::Flatpak { app_id } = &view.entry.source else {
+                            return vec![];
+                        };
+                        (self.permissions, self.permitting) = (None, false);
+                        self.overlays.push(Overlay::Permissions {
+                            app_id: app_id.clone(),
+                            name: view.entry.name.clone(),
+                            index: 0,
+                        });
+                        vec![Effect::Permissions(app_id.clone(), None)]
+                    }
                     AppOption::Uninstall => {
                         // A website takes its sign-in with it: asked first.
                         if let Some(service) = Self::website_service(app, ctx) {
@@ -4138,6 +4199,36 @@ impl Shell {
                     BtOption::Forget => vec![Effect::BtForget(mac)],
                     BtOption::Cancel => vec![],
                 }
+            }
+            Overlay::Permissions { app_id, index, .. } => {
+                let (on, id) = (*index, app_id.clone());
+                // While something is changed it stays as it was.
+                let Some(Ok(now)) = self.permissions.as_ref().filter(|_| !self.permitting) else {
+                    vertical(index);
+                    return vec![];
+                };
+                let Some(&what) = Permission::ALL.get(on) else {
+                    if vertical(index) || !is_ok {
+                        return vec![];
+                    }
+                    self.permitting = true;
+                    return vec![Effect::Permissions(id, Some(Permit::Reset))];
+                };
+                let (last, level) = (what.choices().len() - 1, now.level(what));
+                let to = match action {
+                    Action::Left => level.saturating_sub(1),
+                    Action::Right => (level + 1).min(last),
+                    _ if is_ok => (level + 1) % (last + 1),
+                    _ => {
+                        vertical(index);
+                        return vec![];
+                    }
+                };
+                if to == level {
+                    return vec![];
+                }
+                self.permitting = true;
+                vec![Effect::Permissions(id, Some(Permit::Change(what, to)))]
             }
             Overlay::VpnOptions { vpn, index } => {
                 if vertical(index) || !is_ok {

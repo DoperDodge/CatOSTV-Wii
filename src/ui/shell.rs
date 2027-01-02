@@ -4211,6 +4211,59 @@ pub(super) fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
                 6,
             );
         }
+        Overlay::Permissions { name, index, .. } => {
+            use catostv_core::permissions::Permission;
+            let width = 620.0;
+            let changed = matches!(&s.permissions, Some(Ok(now)) if now.changed);
+            let n = Permission::ALL.len() + usize::from(changed);
+            let m = widgets::modal(c, width, list_modal_h(n, n) + 16.0);
+            c.hit(m, Target::Item(usize::MAX));
+            let (mx, my) = c.to_design(m.min);
+            let y = modal_header(c, mx, my, Some("lock"), name, width);
+            let now = match &s.permissions {
+                Some(Ok(now)) => now,
+                other => {
+                    let (text, busy) = match other {
+                        Some(Err(why)) => (why.clone(), false),
+                        _ => (tr("Looking at what the app may use…"), true),
+                    };
+                    let text = c.fit(&text, width - 72.0, 15.0, Weight::Regular);
+                    widgets::busy_line(c, mx + 36.0, y + 14.0, &text, busy, v.now);
+                    return;
+                }
+            };
+            c.text(
+                mx + 36.0,
+                y - 6.0,
+                Align2::LEFT_CENTER,
+                &tr("What the app may use, from its next start on"),
+                14.0,
+                theme::text3(),
+                Weight::Regular,
+            );
+            let texts = Permission::ALL.map(|p| (tr(p.label()), tr(p.choices()[now.level(p)])));
+            let back = tr("As its maker made it");
+            let mut rows: Vec<ListRow> = texts
+                .iter()
+                .map(|(title, value)| ListRow {
+                    value,
+                    ..ListRow::simple(title)
+                })
+                .collect();
+            if now.changed {
+                rows.push(ListRow::simple(&back));
+            }
+            modal_list(
+                c,
+                "permissions",
+                mx + 32.0,
+                y + 16.0,
+                width - 64.0,
+                &rows,
+                *index,
+                n,
+            );
+        }
         Overlay::DebugSsh { index } => {
             use catostv_core::debug::SshMode;
             let width = 460.0;

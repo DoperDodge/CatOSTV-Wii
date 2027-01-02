@@ -1,4 +1,5 @@
-//! Recents and the dialogs about what runs, drawn in every language.
+//! Recents, the dialogs about what runs, and what an app may use, drawn in
+//! every language.
 //!
 //! `CATOSTV_PICTURES=/tmp/open cargo test -p catostv --lib ui::running` leaves
 //! a picture of each.
@@ -11,6 +12,7 @@ use catostv_core::desk::{Card, Place};
 use catostv_core::display::DisplayPrefs;
 use catostv_core::fin;
 use catostv_core::input::Action::{self, *};
+use catostv_core::permissions::Permissions;
 use catostv_core::prefs::UiPrefs;
 use catostv_core::programs::Part;
 use catostv_core::running::{Running, programs};
@@ -235,6 +237,28 @@ fn scenes(mut show: impl FnMut(&str, World)) {
     one.sys.hidden_apps[0].running = true;
     one.shell.overlays.push(Overlay::HiddenApps { index: 0 });
     show("hidden-app-options", one.go(&[Options, Down]));
+    let asked = "[Context]\nshared=network;\nsockets=pulseaudio;\ndevices=all;\n\
+                 filesystems=xdg-download;\n";
+    let known = |changed| {
+        let mut now = Permissions::parse(asked);
+        now.changed = changed;
+        Some(Result::Ok(now))
+    };
+    for (name, permissions, index) in [
+        ("permissions", known(false), 0),
+        ("permissions-changed", known(true), 6),
+        ("permissions-asked", None, 0),
+        ("permissions-none", Some(Err("It isn't there".into())), 0),
+    ] {
+        let mut w = World::new();
+        w.shell.permissions = permissions;
+        w.shell.overlays.push(Overlay::Permissions {
+            app_id: "org.mozilla.firefox".into(),
+            name: "Firefox".into(),
+            index,
+        });
+        show(name, w);
+    }
 }
 
 fn draw(locale: &'static str) -> (Vec<String>, BTreeSet<String>) {
@@ -269,7 +293,10 @@ fn draw(locale: &'static str) -> (Vec<String>, BTreeSet<String>) {
                 });
             });
             // (A list that is scrolled down has left its first rows behind.)
-            let buttons = if name == "programs-last" { 0 } else { 2 };
+            let buttons = match name {
+                "programs-last" | "permissions-asked" | "permissions-none" => 0,
+                _ => 2,
+            };
             let faults = stage.faults(&hits, buttons);
             wrong.extend(faults.into_iter().map(|f| format!("{locale}, {name}: {f}")));
         });

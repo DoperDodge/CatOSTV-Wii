@@ -55,8 +55,8 @@ use catostv_core::windows::{Act, Window};
 use catostv_core::wlpointer::PAGE_STEP;
 use catostv_core::x11;
 use catostv_core::{
-    android, cec, compositor, cursor, desktop, env, hands, idle, kdeconnect, keyboard, power,
-    remote, steam, uinput, wait,
+    android, cec, compositor, cursor, desktop, env, hands, idle, kdeconnect, keyboard, permissions,
+    power, remote, steam, uinput, wait,
 };
 use eframe::egui::{self, Rect};
 use std::cell::RefCell;
@@ -120,6 +120,12 @@ enum Msg {
     BtScan(Result<Vec<Device>, String>),
     BtPaired(String, Result<String, String>),
     DebugSsh(catostv_core::debug::SshMode, Result<(), String>),
+    /// What an app may use, and why a change of that failed.
+    Permissions {
+        app_id: String,
+        now: Result<permissions::Permissions, String>,
+        failed: Option<String>,
+    },
     StoreResults(Result<Vec<StoreItem>, String>),
     StoreJob(String, Option<StoreJob>),
     StoreDone(String, Result<String, String>),
@@ -3629,6 +3635,19 @@ impl ShellApp {
                 );
                 Msg::DebugSsh(mode, result.map_err(|e| e.to_string()))
             }),
+            Effect::Permissions(app_id, permit) => {
+                let home = self.home.clone();
+                self.jobs.spawn(move || {
+                    let r = &mut SystemRunner;
+                    let done = permit.map_or(Ok(()), |p| permissions::apply(r, &app_id, p));
+                    let now = permissions::read(r, &home, &app_id);
+                    Msg::Permissions {
+                        app_id,
+                        now: now.map_err(|e| e.to_string()),
+                        failed: done.err().map(|e| e.to_string()),
+                    }
+                });
+            }
             Effect::SetKeyboardLayout(layout) => {
                 let paths = keyboard::environment_paths(&self.home);
                 self.job(move |r| keyboard::apply_layout(r, &paths, layout));
@@ -5092,6 +5111,15 @@ impl ShellApp {
             // The panel, Quick settings or Settings shows the level.
             Msg::Volume(Ok(v)) => self.sys.volume = Some(v),
             Msg::BtScan(r) => self.shell.on_bt_scan(r),
+            Msg::Permissions {
+                app_id,
+                now,
+                failed,
+            } => {
+                for e in self.shell.on_permissions(&app_id, now, failed) {
+                    self.apply(ctx, e);
+                }
+            }
             Msg::DebugSsh(mode, r) => {
                 self.shell.debug_ssh_busy = None;
                 match r {

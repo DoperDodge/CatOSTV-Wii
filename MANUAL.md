@@ -10,6 +10,7 @@ doesn't match your TV, please open an issue.
 - [CatTube (YouTube)](#cattube-youtube)
 - [Catfyn (Jellyfin and Plex)](#catfyn-jellyfin-and-plex)
 - [Apps that need a mouse](#apps-that-need-a-mouse)
+- [What Store apps may use](#what-store-apps-may-use)
 - [Android apps](#android-apps)
 - [Streaming services](#streaming-services)
 - [Wii Remote](#wii-remote)
@@ -202,6 +203,21 @@ and holding OK is a right click. **Back** puts the remote back to normal.
 It comes on by itself for apps that need it; **Mouse** in Quick settings,
 while the app is open, turns it on or off for that app for good. The hand of a
 [Wii Remote](#the-hand-in-apps) works in every app without it.
+
+---
+
+## What Store apps may use
+
+Every app from the Store comes with a list of what it may use, made by the people who made
+the app. Hold OK on it and choose **Permissions** to see and change that: the internet, your
+files, USB drives, controllers and other devices, sound, and Bluetooth. OK goes through the
+choices. A change counts from the next start of the app.
+
+Some apps see no files because their makers want it that way (Tor Browser, for example), and
+some games ask for *Devices* because they look for controllers themselves. If an app no longer
+works after a change, **As its maker made it** takes everything back.
+
+Android apps have their own page for this, in Android's settings.
 
 ---
 
@@ -501,6 +517,7 @@ first: otherwise anyone on your network can log in as administrator.
 | A game is small, or sits in a corner | Choose full screen in the game's own settings, or try [*Enlarge*](#old-games) in Quick settings. |
 | No sound from the TV | Sound comes from the TV whenever one is connected, and from the computer's own speakers while there is none. To see where it goes, press a volume key and then Left; *TV (HDMI)* is the TV. CatosTV remembers what you choose there. |
 | The TV stays silent or mutes itself | Press CatosTV's Mute. If its volume bar shows a crossed-out speaker, CatosTV was muted; press Mute once more. If not, the TV has muted itself, and only its own remote can change that. |
+| An app from the Store can't find your files or a USB drive | Hold OK on it, then [**Permissions**](#what-store-apps-may-use). |
 | An app froze | Press Home, then close it in Recents. If it stays, choose *All programs* there, the app, and *Stop at once*. |
 | CatosTV itself is stuck | Settings → Debug → *Restart the interface*, or Quick settings → Power → Restart. |
 | Android won't start or keeps crashing | Settings → Android → *Reset Android* (see [the Android guide](ANDROID.md)). |

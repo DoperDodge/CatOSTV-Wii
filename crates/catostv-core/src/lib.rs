@@ -87,6 +87,7 @@ pub mod first_party;
 pub mod flatpak;
 pub mod icon_theme;
 pub mod jellyfin;
+pub mod permissions;
 pub mod playback;
 pub mod plex;
 pub mod steam;

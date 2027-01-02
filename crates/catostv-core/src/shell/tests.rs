@@ -624,12 +624,67 @@ fn store_apps_can_be_uninstalled() {
     let mut s = Shell::new();
     press(&mut s, &f, &[Right, Right, Right, Options]);
     assert_eq!(
-        press(&mut s, &f, &[Down, Down, Ok]),
+        press(&mut s, &f, &[Down, Down, Down, Ok]),
         vec![Effect::Uninstall(3)]
     );
     // Not while it runs.
     f.apps[3].running = true;
     assert!(!app_options(&f.ctx(), 3, false).contains(&AppOption::Uninstall));
+}
+
+#[test]
+fn what_a_store_app_may_use_is_shown_and_changed() {
+    use crate::permissions::{Permission, Permissions, Permit};
+    let mut f = Fixture::new();
+    let id = "org.sober.Game";
+    f.apps[3].entry.source = AppSource::Flatpak { app_id: id.into() };
+    let ask = |permit| vec![Effect::Permissions(id.into(), permit)];
+    let change = |what, to| ask(Some(Permit::Change(what, to)));
+    let now = |text: &str, changed| {
+        let mut now = Permissions::parse(&format!("[Context]\n{text}\n"));
+        now.changed = changed;
+        now
+    };
+
+    let mut s = Shell::new();
+    press(&mut s, &f, &[Right, Right, Right, Options]);
+    assert_eq!(press(&mut s, &f, &[Down, Down, Ok]), ask(None));
+    assert!(press(&mut s, &f, &[Ok]).is_empty(), "not known yet");
+    s.on_permissions("org.other.App", Err("no".into()), None);
+    assert!(s.permissions.is_none(), "that is another app");
+    s.on_permissions(
+        id,
+        Result::Ok(now("shared=network;\ndevices=dri;", false)),
+        None,
+    );
+
+    // OK goes round, left and right go one step.
+    assert_eq!(press(&mut s, &f, &[Ok]), change(Permission::Internet, 0));
+    // One change after the other.
+    assert!(press(&mut s, &f, &[Down, Down, Down, Ok]).is_empty());
+    s.on_permissions(id, Result::Ok(now("devices=dri;", true)), None);
+    assert!(press(&mut s, &f, &[Left]).is_empty(), "no less than that");
+    assert_eq!(press(&mut s, &f, &[Right]), change(Permission::Devices, 1));
+    let said = s.on_permissions(
+        id,
+        Result::Ok(now("devices=dri;", true)),
+        Some("no room".into()),
+    );
+    assert_eq!(said, [Effect::Toast("no room".into())]);
+
+    // Back to what its maker asked for: only when something is changed.
+    assert_eq!(
+        press(&mut s, &f, &[Down, Down, Down, Down, Ok]),
+        ask(Some(Permit::Reset))
+    );
+    s.on_permissions(id, Result::Ok(now("shared=network;", false)), None);
+    s.clamp(&f.ctx());
+    assert!(matches!(
+        s.overlays.last(),
+        Some(Overlay::Permissions { index: 5, .. })
+    ));
+    press(&mut s, &f, &[Back]);
+    assert!(s.overlays.is_empty());
 }
 
 #[test]

@@ -179,6 +179,33 @@ pub fn processes(proc: &Path, known: &Known) -> Vec<Process> {
     all
 }
 
+/// A process, and when it started: numbers are given out again.
+pub type Id = (u32, u64);
+
+/// What runs of this app outside of this process group.
+pub fn apart(app: &str, group: u32) -> Vec<Id> {
+    let part = Part::App(app.into());
+    let all = pids(Path::new("/proc"), &part, &Known::default()).into_iter();
+    all.filter_map(|pid| {
+        let (its, started) = group_and_start(pid)?;
+        (its != group).then_some((pid, started))
+    })
+    .collect()
+}
+
+pub fn runs((pid, started): Id) -> bool {
+    group_and_start(pid).is_some_and(|(_, s)| s == started)
+}
+
+/// (`None` too if only its parent has still to take note of its end.)
+fn group_and_start(pid: u32) -> Option<(u32, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let f: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+    // After ")": state(0) ppid(1) group(2) … start(19).
+    let over = ["Z", "X"].contains(f.first()?);
+    (!over).then_some((f.get(2)?.parse().ok()?, f.get(19)?.parse().ok()?))
+}
+
 fn pids(proc: &Path, part: &Part, known: &Known) -> Vec<u32> {
     let all = processes(proc, known).into_iter();
     all.filter(|p| p.part == *part).map(|p| p.pid).collect()

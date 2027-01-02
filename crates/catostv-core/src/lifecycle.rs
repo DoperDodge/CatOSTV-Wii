@@ -6,6 +6,7 @@
 //! * know an app is still running even if its launcher process exits after
 //!   starting the real program (common for `steam`, `spotify-launcher`);
 //! * close the whole app (SIGTERM to the group, SIGKILL after a grace period);
+//!   of a Flatpak also what its portal has started apart from the group;
 //! * reap every child, so no zombie processes accumulate in the shell.
 //!
 //! Window focus is not handled here, see [`crate::compositor`] for how the
@@ -13,7 +14,8 @@
 
 use crate::apps::AppEntry;
 use crate::error::{Error, Result};
-use crate::process::{SIGKILL, SIGTERM, signal_group};
+use crate::process::{SIGKILL, SIGTERM, send_signal, signal_group};
+use crate::programs;
 use crate::wiimote;
 use std::collections::HashMap;
 use std::fs::File;
@@ -80,6 +82,13 @@ struct Tracked {
     /// Replaced by a new instance while it was closing: its end is not
     /// reported under the app's id (that is the new instance now).
     superseded: bool,
+    /// Flatpak's portal may have started it anew, as something of its own
+    /// (Steam does that the first time).
+    flatpak: bool,
+    /// What there was of that when it was asked to close. Its turn comes when
+    /// the group has gone: a browser ends such parts itself.
+    apart: Vec<programs::Id>,
+    apart_asked: bool,
 }
 
 impl Tracked {
@@ -93,6 +102,15 @@ impl Tracked {
             closing_since: None,
             killed: false,
             superseded: false,
+            flatpak: false,
+            apart: vec![],
+            apart_asked: false,
+        }
+    }
+
+    fn signal_apart(&self, signal: i32) {
+        for (pid, _) in &self.apart {
+            let _ = send_signal(*pid as i32, signal);
         }
     }
 }
@@ -231,8 +249,9 @@ impl AppManager {
         if let Some(old) = self.tracked.remove(&app.id) {
             self.tracked.insert(format!("{}#{}", app.id, old.pgid), old);
         }
-        self.tracked
-            .insert(app.id.clone(), Tracked::new(Some(child), pgid));
+        let mut tracked = Tracked::new(Some(child), pgid);
+        tracked.flatpak = app.flatpak().is_some();
+        self.tracked.insert(app.id.clone(), tracked);
         self.write_record();
         Ok(LaunchResult::Started)
     }
@@ -279,6 +298,9 @@ impl AppManager {
         };
         if t.closing_since.is_none() {
             t.closing_since = Some(Instant::now());
+            if t.flatpak {
+                t.apart = programs::apart(id, t.pgid as u32);
+            }
             let _ = signal_group(t.pgid, SIGTERM);
         }
         true
@@ -291,7 +313,11 @@ impl AppManager {
         };
         t.closing_since.get_or_insert_with(Instant::now);
         t.killed = true;
+        if t.flatpak {
+            t.apart = programs::apart(id, t.pgid as u32);
+        }
         let _ = signal_group(t.pgid, SIGKILL);
+        t.signal_apart(SIGKILL);
         true
     }
 
@@ -311,14 +337,23 @@ impl AppManager {
                 .retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_))));
             let leader_gone = t.child.is_none();
             if leader_gone && !group_alive(t.pgid) {
-                finished.push(key.clone());
-                continue;
+                t.apart.retain(|p| programs::runs(*p));
+                if t.apart.is_empty() {
+                    finished.push(key.clone());
+                    continue;
+                }
+                if !t.apart_asked && !t.killed {
+                    t.apart_asked = true;
+                    t.closing_since = Some(Instant::now());
+                    t.signal_apart(SIGTERM);
+                }
             }
             if let Some(since) = t.closing_since
                 && !t.killed
                 && since.elapsed() >= CLOSE_GRACE
             {
                 let _ = signal_group(t.pgid, SIGKILL);
+                t.signal_apart(SIGKILL);
                 t.killed = true;
             }
         }
@@ -391,6 +426,7 @@ fn describe_status(s: ExitStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::apps::AppSource;
 
     fn app(id: &str, command: &str) -> AppEntry {
         AppEntry {
@@ -437,6 +473,69 @@ mod tests {
             std::fs::read_to_string(dir.path().join("player.log")).unwrap(),
             "second-playback\n"
         );
+    }
+
+    /// A Flatpak that has itself started anew by Flatpak's portal: what it is
+    /// then is no child of what CatosTV has started.
+    fn restarts_itself(id: &str, pid_file: &std::path::Path, more: &str) -> AppEntry {
+        let wait = "while :; do sleep 60 & wait; done";
+        let inner = format!("{more} echo $$ > {}; {wait}", pid_file.display());
+        let command = format!("sh -c 'setsid sh -c \"$0\" & exec sleep 60' '{inner}'");
+        AppEntry {
+            source: AppSource::Flatpak {
+                app_id: "org.test.App".into(),
+            },
+            ..app(id, &command)
+        }
+    }
+
+    fn written(file: &std::path::Path) -> i32 {
+        for _ in 0..250 {
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            if let Ok(pid) = text.trim().parse() {
+                return pid;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("nothing in {}", file.display());
+    }
+
+    /// (What has ended can still wait for somebody to take note of it.)
+    fn runs(pid: i32) -> bool {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+        stat.is_ok_and(|s| !s.contains(") Z "))
+    }
+
+    #[test]
+    fn closing_a_flatpak_ends_it_where_it_has_restarted_itself() {
+        let dir = crate::testutil::TempDir::new("apart");
+        let file = dir.path().join("pid");
+        let mut m = AppManager::new(None);
+        m.launch(&restarts_itself("apart-ends", &file, "")).unwrap();
+        let inner = written(&file);
+        assert!(runs(inner));
+        assert!(m.close("apart-ends"));
+        let id = "apart-ends".to_string();
+        assert_eq!(poll_until(&mut m, 4), [LifecycleEvent::Closed { id }]);
+        assert!(!runs(inner));
+    }
+
+    #[test]
+    fn a_flatpak_is_closing_until_all_of_it_is_gone() {
+        let dir = crate::testutil::TempDir::new("apart-stays");
+        let file = dir.path().join("pid");
+        let mut m = AppManager::new(None);
+        // It has something to save, and never gets done with it.
+        let app = restarts_itself("apart-stays", &file, "trap : TERM;");
+        m.launch(&app).unwrap();
+        let inner = written(&file);
+        assert!(m.close(&app.id));
+        assert_eq!(poll_until(&mut m, 2), []);
+        assert_eq!(m.state(&app.id), AppState::Closing);
+        // … but not for ever.
+        let id = app.id.clone();
+        assert_eq!(poll_until(&mut m, 8), [LifecycleEvent::Closed { id }]);
+        assert!(!runs(inner));
     }
 
     #[test]

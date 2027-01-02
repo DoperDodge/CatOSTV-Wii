@@ -5,16 +5,16 @@ use crate::input::Action;
 use crate::shell::services::ServiceEffect;
 use crate::{jellyfin::Item, playback::Source, shell::Effect};
 
-pub fn hides_player(hidden: &[AppEntry], source: Source) -> bool {
-    match source {
-        Source::Catfyn => hidden
-            .iter()
-            .any(|app| app.command == crate::apps::FIN_COMMAND),
-        Source::CatTube => hidden
-            .iter()
-            .any(|app| app.command == crate::cattube::BINARY),
-        _ => false,
-    }
+/// Is this the player of a hidden app?
+pub fn hides_player<'a>(hidden: impl IntoIterator<Item = &'a AppEntry>, source: Source) -> bool {
+    let its = match source {
+        Source::Catfyn => crate::apps::FIN_COMMAND,
+        Source::CatTube => crate::cattube::BINARY,
+        Source::Player => crate::apps::FILES_COMMAND,
+        // From a phone.
+        Source::Cast => return false,
+    };
+    hidden.into_iter().any(|app| app.command == its)
 }
 pub fn hides_item(hidden: &[AppEntry], item: &Item) -> bool {
     hides_player(
@@ -223,6 +223,10 @@ mod tests {
         let files_only = [files];
         assert!(blocks_shortcut(&files_only, &Effect::OpenFiles));
         assert!(!blocks_shortcut(&files_only, &Effect::OpenFin));
+        let film = Effect::ResumeNowPlaying(Source::Player);
+        assert!(blocks_shortcut(&files_only, &film));
+        assert!(!blocks_shortcut(&fyn_only, &film));
+        assert!(!hides_player(&files_only, Source::Cast));
         assert!(!blocks_shortcut(&fyn_only, &Effect::OpenFiles));
         // A hidden Google Play doesn't open from a service's page either.
         let mut play = files_only[0].clone();

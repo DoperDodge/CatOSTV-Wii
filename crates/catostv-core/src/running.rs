@@ -4,6 +4,7 @@
 use crate::android;
 use crate::apps::AppSource;
 use crate::desk::{Card, Place};
+use crate::hidden_apps::hides_player;
 use crate::playback::Source;
 use crate::programs::{Known, Part, app_in_unit};
 use crate::settings::{AppView, ShellContext};
@@ -167,7 +168,10 @@ fn without_card(part: &Part, ctx: &ShellContext) -> Option<(Kind, Option<usize>,
         Part::Unit(unit) => app_in_unit(unit),
     };
     let is = |v: &&AppView| v.entry.id == id || flatpak(v) == Some(&id);
-    if ctx.sys.hidden_apps.iter().any(|v| is(&v)) {
+    let hidden = &ctx.sys.hidden_apps;
+    let player = Source::from_window(&id);
+    let plays = |source| hides_player(hidden.iter().map(|v| &v.entry), source);
+    if hidden.iter().any(|v| is(&v)) || player.is_some_and(plays) {
         return Some((Kind::Hidden, None, "Hidden apps".into()));
     }
     let entry = ctx.apps.iter().position(|app| is(&app));
@@ -183,7 +187,7 @@ fn without_card(part: &Part, ctx: &ShellContext) -> Option<(Kind, Option<usize>,
         }
     };
     let name = name
-        .or_else(|| Some(Source::from_window(&id)?.label().to_string()))
+        .or_else(|| Some(player?.label().to_string()))
         .unwrap_or(id);
     Some((Kind::Background, entry, name))
 }

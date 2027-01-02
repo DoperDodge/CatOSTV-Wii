@@ -263,6 +263,32 @@ fn hidden_apps_are_closed_behind_their_pin() {
 }
 
 #[test]
+fn a_hidden_apps_player_is_a_hidden_app() {
+    use crate::apps::{FILES_COMMAND, FIN_COMMAND};
+    use crate::playback::Source;
+    for (command, source) in [
+        (FIN_COMMAND, Source::Catfyn),
+        (FILES_COMMAND, Source::Player),
+    ] {
+        let mut f = Fixture::new();
+        let uses = AppUsage {
+            cpu: 1.0,
+            memory: 300,
+        };
+        f.running.usage.parts = [(Part::App(source.window().into()), uses)].into();
+        let names = |f: &Fixture| -> Vec<String> {
+            let all = programs(&f.ctx()).into_iter();
+            all.map(|p| p.name).collect()
+        };
+        assert_eq!(names(&f), [source.label()]);
+        let mut app = f.apps[0].clone();
+        app.entry.command = command.into();
+        f.sys.hidden_apps.push(app);
+        assert_eq!(names(&f), ["Hidden apps"]);
+    }
+}
+
+#[test]
 fn the_focus_stays_on_its_program() {
     let mut f = world();
     let mut s = open(&f);

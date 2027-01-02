@@ -394,9 +394,37 @@ before somebody has tried it on a real TV.
 | An app that never says that it wants text | *Keyboard* in Quick settings and the button *On-screen keyboard* open it |
 | Text from the phone remote while the keyboard is open | It arrives, in a website and in an Android app, and the keyboard closes |
 
+### Windows
+
+There is no Steam account and no real game here. What follows was tried with programs that
+behave like Steam's and like a launcher's windows, by hand; the first windows of the real
+Steam, up to its sign-in, were tried outside the virtual TV.
+
+| What | Result |
+| --- | --- |
+| A launcher opens a game of its own, *Quick settings* and *Back* | Back in the game, not in the launcher |
+| The same, then *Home* and the launcher's tile | The window that was in front last |
+| Android puts its window over an app that is just starting | CatosTV goes back to the app by itself |
+| *Recents* with four windows | A card each, with its picture, processor time and memory; switching and closing by hand |
+| *All programs* | Every window, a launcher's game with "Opened from …", Android, and the rest as one line |
+| A program from there: *Switch to it*, *Close*, *Stop at once* | Tried with a real Flatpak. It had its two seconds to save on *Close*, and was gone at once on *Stop at once*. |
+| *Restart Android* | Android ends and starts again by itself. The page stays open. |
+| A window of one size (700×440, like Steam's sign-in) | It keeps its size, in the middle of a plain screen. Pressing A on it or next to it doesn't bring anything else to the front. |
+| Its title: the **X**, and dragging it | By hand |
+| Two small windows of different apps, one after the other | Each alone. One that says only later that it is small gets its plain screen then. |
+| The real Steam: updater, loading, sign-in | Each in the middle, none of them stretched |
+
+Three faults were found by it and are fixed: two small windows that showed at the same time,
+memory that was counted several times over (6.1 GB for an Android that takes one), and every
+Store app listed twice.
+
 ### Still open
 
 - All of it on a real TV, with real remotes, a real graphics card and real sign-in pages.
+- Steam after the sign-in, games out of it, and whether a second press on its tile brings its
+  window back from the tray.
+- A window that changes its one size later isn't put in the middle again. A small window that
+  opens over an app fills the screen for a moment first.
 - Three and four hands at once were only tried in the automatic tests.
 - Other Android apps than these: some may listen to neither the hand nor the frame. The
   D-pad and A are there for them.

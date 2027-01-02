@@ -178,9 +178,11 @@ differently, and then it helps to know which.
 
 ## Group 3: Store, Steam and games
 
-- [ ] **3.1 Steam's page says Protontricks.** `parse_app_details` takes the first
+- [x] **3.1 Steam's page says Protontricks.** `parse_app_details` took the first
       `<id>` with the app's name anywhere; Protontricks recommends Steam and comes first.
-      Only a component's own `<id>` may count. Test with both orders.
+      Now an app is found by its Flatpak's name or a component's own `<id>`. In Flathub's
+      whole catalogue four more apps had another one's page, and 51 add-ons had their
+      release notes as description; all are right now.
 - [ ] **3.2 Steam's first start and Big Picture.** Find out what the Store's Steam does at
       its first start, and why Big Picture is slow on Intel graphics (size of the picture,
       drawing without the graphics chip, something else). Then: a choice between a normal

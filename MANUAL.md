@@ -100,9 +100,9 @@ can't save anything then. Hidden apps are one line without names; OK on it asks 
 the PIN.
 
 Programs fill the TV. A question, or a window that is made for one size (Steam's
-sign-in, for example), keeps its own, in the middle. Close it with the **X** above
-it if you have a Wii Remote or a mouse, and otherwise in Recents or with **Close**
-in Quick settings.
+sign-in, for example), keeps its own, in the middle. With a Wii Remote or a mouse
+you can close it with the **X** above it and move it by its title; otherwise close
+it in Recents or with **Close** in Quick settings.
 
 ---
 

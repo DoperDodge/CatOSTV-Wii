@@ -192,6 +192,19 @@ A="$PROFILE/airootfs"
 # The boot menu chooses the live driver. Keep nouveau available for the
 # open-driver entry; nvidia-utils otherwise blacklists it for every entry.
 install -Dm644 /dev/null "$A/etc/modprobe.d/nvidia-utils.conf"
+# The plain entry leaves it open: nouveau, unless catostv-live-gpu finds a card
+# for NVIDIA's own driver and puts a file of the same name into /run.
+install -Dm644 /dev/stdin "$A/usr/lib/modprobe.d/catostv-gpu.conf" <<'GPU'
+blacklist nvidia
+blacklist nvidia_modeset
+blacklist nvidia_uvm
+blacklist nvidia_drm
+GPU
+install -Dm755 "$ROOT/iso-overlay/usr-local-bin-catostv-live-gpu" "$A/usr/local/bin/catostv-live-gpu"
+install -Dm644 "$ROOT/iso-overlay/etc/systemd/system/catostv-live-gpu.service" \
+  "$A/etc/systemd/system/catostv-live-gpu.service"
+mkdir -p "$A/etc/systemd/system/sysinit.target.wants"
+ln -sf ../catostv-live-gpu.service "$A/etc/systemd/system/sysinit.target.wants/catostv-live-gpu.service"
 for b in "${BINARIES[@]}"; do
   install -Dm755 "$ROOT/target/release/$b" "$A/usr/local/bin/$b"
 done
@@ -223,7 +236,7 @@ rm -rf "$A/etc/systemd/system/getty@tty1.service.d"
 # target-root (the installer copies those into the new system).
 {
   echo 'file_permissions+=('
-  for b in "${BINARIES[@]}" catostv-live-session; do
+  for b in "${BINARIES[@]}" catostv-live-session catostv-live-gpu; do
     echo "  [\"/usr/local/bin/$b\"]=\"0:0:755\""
   done
   echo '  ["/root/.config/labwc/autostart"]="0:0:755"'

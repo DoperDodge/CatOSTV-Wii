@@ -1963,6 +1963,13 @@ impl ShellApp {
             app.shell.confirm_hdr();
             app.confirm_deadline = Some(Instant::now() + HDR_CONFIRM);
         }
+        // (`catostv-session` leaves this.)
+        if appliance && env::runtime_dir().join("catostv-basic-graphics").exists() {
+            app.show_toast(
+                &cc.egui_ctx,
+                "The graphics driver doesn't work. The picture comes without it, slowly",
+            );
+        }
         app
     }
 

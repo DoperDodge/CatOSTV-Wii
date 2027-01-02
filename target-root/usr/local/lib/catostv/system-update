@@ -46,6 +46,8 @@ FOLLOW = (".config/labwc/", ".config/catostv/catfyn", ".config/pipewire/",
 TRIES = 2  # starts a new version gets
 PROVE = 60  # seconds its interface has to run
 GIVE_UP = 5 * 60  # seconds after which the TV goes back by itself
+# The graphics driver failed, and the processor draws (catostv-session).
+BY_HAND = "/run/user/*/catostv-basic-graphics"
 EVERY_PERCENT = False  # print them: the installer reads along
 
 
@@ -775,8 +777,8 @@ class Stopped(Exception):
 
 
 def interface_runs():
-    """Whether the same process is there for a minute. None: the TV was
-    switched off before that was clear."""
+    """Whether the same process is there for a minute, and the graphics card
+    draws it. None: the TV was switched off before that was clear."""
     def stop(*_):
         raise Stopped
 
@@ -788,6 +790,8 @@ def interface_runs():
                         if read(c) == "catostv-shell"), None)
             if now != pid:
                 pid, since = now, time.monotonic()
+            elif glob.glob(BY_HAND):
+                since = time.monotonic()
             elif pid and time.monotonic() - since >= PROVE:
                 return True
             time.sleep(2)

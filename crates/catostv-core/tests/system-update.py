@@ -126,6 +126,31 @@ class Menu(Tv):
         self.assertTrue(self.has("boot/catostv/1.1-abc/initrd"))
 
 
+class Proof(Tv):
+    """Whether the interface runs, by a made-up clock."""
+
+    def runs(self, pid, mark=lambda now: False):
+        """`pid(now)`: the interface's process; `mark(now)`: drawn without the
+        graphics card. What comes out, and after how long."""
+        u, now = self.u, [0]
+        u.time = type("Time", (), {
+            "monotonic": lambda: now[0], "sleep": lambda s: now.__setitem__(0, now[0] + s)})
+        u.read = lambda path, default="": "catostv-shell"
+        u.glob = type("Glob", (), {"glob": lambda pattern: (
+            [f"/proc/{pid(now[0])}/comm"] if pattern.startswith("/proc") and pid(now[0])
+            else ["mark"] if pattern.startswith("/run/user") and mark(now[0]) else [])})
+        return u.interface_runs(), now[0]
+
+    def test_a_minute_of_the_same_process(self):
+        self.assertEqual(self.runs(lambda _: 7), (True, 60))
+        self.assertEqual(self.runs(lambda now: now > 99 and 7), (True, 160))
+        self.assertEqual(self.runs(lambda _: None)[0], False)
+        self.assertEqual(self.runs(lambda now: 7 + now // 20)[0], False, "crashes again and again")
+
+    def test_a_picture_without_the_graphics_card_is_no_proof(self):
+        self.assertEqual(self.runs(lambda _: 7, lambda now: now > 20), (False, 300))
+
+
 class Starting(Tv):
     def test_a_new_version_proves_itself(self):
         self.new_entry("+1-1")

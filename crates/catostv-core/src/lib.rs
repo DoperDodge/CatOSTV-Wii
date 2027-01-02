@@ -251,7 +251,10 @@ mod repo_consistency {
             assert!(line.contains(b), "build-iso.sh BINARIES lacks {b}");
         }
         // Their modes come from the same list (mkarchiso drops modes).
-        assert!(script.contains(r#"for b in "${BINARIES[@]}" catostv-live-session; do"#));
+        assert!(
+            script
+                .contains(r#"for b in "${BINARIES[@]}" catostv-live-session catostv-live-gpu; do"#)
+        );
         assert!(script.contains(r#"[\"/usr/local/bin/$b\"]=\"0:0:755\""#));
     }
 

@@ -38,7 +38,7 @@ first entry after ten seconds.
 | Entry | When to use it |
 |---|---|
 | **Install CatosTV** | Almost always. The installer picks the graphics drivers. |
-| **Install with NVIDIA's driver** | For GeForce GTX 16 / RTX 20 or newer. |
+| **Install with NVIDIA's driver** | For GeForce GTX 16 / RTX 20 or newer. *Install CatosTV* chooses it by itself when the picture comes from such a card. |
 | **Install with the open-source NVIDIA driver** | Older NVIDIA cards, or when NVIDIA's driver gives no picture. |
 | **Install with basic graphics** | The screen stays black or garbled with the others. Fine for installing, too slow for films. |
 | **Install with compatibility settings** | The PC freezes during installation. Disables Intel panel self-refresh and NVMe power saving. |

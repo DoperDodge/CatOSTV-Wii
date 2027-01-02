@@ -241,6 +241,119 @@ pub fn gpu_conf(plan: &DriverPlan) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::TempDir;
+
+    const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+
+    /// How a session's script starts labwc, which fails at once `fails` times and
+    /// then runs: the renderer it is told to use, per start.
+    fn starts(script: &str, fails: usize) -> (Vec<String>, TempDir) {
+        let t = TempDir::new("session");
+        // The stand-in ends the script with itself when it is done.
+        let labwc = format!(
+            "#!/bin/bash\necho \"${{WLR_RENDERER:-gpu}}${{LIBGL_ALWAYS_SOFTWARE:-}}\" >>'{0}/starts'\n\
+             [[ $(wc -l <'{0}/starts') -gt {fails} ]] && kill $PPID\nexit 1\n",
+            t.path().display()
+        );
+        for (name, text) in [("labwc", labwc.as_str()), ("sleep", "#!/bin/bash\n")] {
+            let path = t.write(&format!("bin/{name}"), text);
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::var("PATH").unwrap();
+        let mut cmd = std::process::Command::new("timeout");
+        cmd.args(["20", "bash", &format!("{REPO}/{script}")])
+            .env("PATH", format!("{}/bin:{path}", t.path().display()))
+            .env("HOME", t.path())
+            .env("XDG_RUNTIME_DIR", t.path())
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("WLR_RENDERER")
+            .env_remove("LIBGL_ALWAYS_SOFTWARE");
+        cmd.output().unwrap();
+        let starts = std::fs::read_to_string(t.path().join("starts")).unwrap();
+        (starts.lines().map(str::to_string).collect(), t)
+    }
+
+    #[test]
+    fn a_picture_comes_without_the_graphics_chip_if_need_be() {
+        for script in [
+            "target-root/usr/local/bin/catostv-session",
+            "iso-overlay/usr-local-bin-catostv-live-session",
+        ] {
+            let (few, t) = starts(script, 2);
+            assert_eq!(few, ["gpu"; 3], "{script}");
+            let mark = |t: &TempDir| t.path().join("catostv-basic-graphics").exists();
+            assert!(!mark(&t));
+            let (many, t) = starts(script, 5);
+            assert_eq!(
+                many,
+                ["gpu", "gpu", "gpu", "pixman1", "pixman1", "pixman1"],
+                "{script}"
+            );
+            assert_eq!(mark(&t), script.starts_with("target"));
+        }
+    }
+
+    /// What `catostv-live-gpu` decides for these cards: (vendor, device, the one
+    /// the firmware started on).
+    fn live(cmdline: &str, cards: &[(&str, &str, bool)]) -> Option<String> {
+        let t = TempDir::new("live-gpu");
+        t.write("proc/cmdline", cmdline);
+        for (n, (vendor, device, first)) in cards.iter().enumerate() {
+            let dir = format!("sys/bus/pci/devices/0000:0{n}:00.0");
+            t.write(&format!("{dir}/class"), "0x030000\n");
+            t.write(&format!("{dir}/vendor"), &format!("{vendor}\n"));
+            t.write(&format!("{dir}/device"), &format!("{device}\n"));
+            t.write(
+                &format!("{dir}/boot_vga"),
+                &format!("{}\n", u8::from(*first)),
+            );
+            // Its sound, and a disk.
+            t.write(
+                &format!("sys/bus/pci/devices/0000:0{n}:00.1/class"),
+                "0x040300\n",
+            );
+        }
+        let out = std::process::Command::new("bash")
+            .arg(format!("{REPO}/iso-overlay/usr-local-bin-catostv-live-gpu"))
+            .arg(t.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        std::fs::read_to_string(t.path().join("run/modprobe.d/catostv-gpu.conf")).ok()
+    }
+
+    #[test]
+    fn the_stick_takes_nvidias_driver_for_the_cards_it_is_for() {
+        let auto = "archisobasedir=arch quiet catostv.gpu=auto i915.enable_psr=0";
+        let chosen = |cards: &[(&str, &str, bool)]| live(auto, cards).is_some();
+        // RTX 3070 Ti; GTX 1660.
+        assert!(chosen(&[("0x10de", "0x2482", true)]));
+        assert!(chosen(&[("0x10de", "0x2184", true)]));
+        assert!(!chosen(&[("0x10de", "0x1b81", true)]), "GTX 1070");
+        assert!(!chosen(&[("0x1002", "0x73bf", true)]), "Radeon");
+        // A laptop's second card, or a card beside the one with the picture.
+        let intel = |first| ("0x8086", "0x9bc5", first);
+        assert!(!chosen(&[intel(true), ("0x10de", "0x2482", false)]));
+        assert!(chosen(&[intel(false), ("0x10de", "0x2482", true)]));
+        assert!(!chosen(&[]));
+        let wins = live(auto, &[("0x10de", "0x2482", true)]).unwrap();
+        assert!(wins.contains("\nblacklist nouveau\n") && !wins.contains("blacklist nvidia"));
+        // The other entries of the boot menu say what they want.
+        for other in ["catostv.gpu=open", "catostv.gpu=safe nomodeset", "quiet"] {
+            assert_eq!(live(other, &[("0x10de", "0x2482", true)]), None, "{other}");
+        }
+        // The plain entries leave the choice, and the same number decides here.
+        let grub = include_str!("../../../iso-overlay/grub/grub.cfg");
+        let entries = grub.lines().filter(|l| l.contains("linux $catostv_linux"));
+        for line in entries {
+            let auto = line.contains("catostv.gpu=auto");
+            assert_eq!(!line.contains("module_blacklist="), auto, "{line}");
+        }
+        let script = include_str!("../../../iso-overlay/usr-local-bin-catostv-live-gpu");
+        assert!(script.contains(">= 0x1e00") && nvidia_open_supported(0x1e00));
+        assert!(!nvidia_open_supported(0x1dff));
+    }
 
     #[test]
     fn old_intel_graphics_are_weak() {

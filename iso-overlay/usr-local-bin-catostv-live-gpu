@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Live ISO: which driver an NVIDIA card gets when the boot menu leaves it open
+# (catostv.gpu=auto). It runs before udev loads any driver. Without it nouveau
+# takes every card (/usr/lib/modprobe.d/catostv-gpu.conf); from the GTX 16 and
+# RTX 20 on, NVIDIA's own driver is the better one, and the one the installer
+# sets up (gpu.rs). Only for the card the firmware shows its picture on.
+# $1: another root, for the tests.
+set -u
+root=${1:-}
+grep -qw 'catostv.gpu=auto' "$root/proc/cmdline" || exit 0
+read1() { local v=; read -r v <"$1" && echo "$v"; } 2>/dev/null
+for d in "$root"/sys/bus/pci/devices/*; do
+  [[ "$(read1 "$d/class")" == 0x03* && "$(read1 "$d/boot_vga")" == 1 ]] || continue
+  [[ "$(read1 "$d/vendor")" == 0x10de ]] && (( $(read1 "$d/device") >= 0x1e00 )) || continue
+  mkdir -p "$root/run/modprobe.d"
+  printf '# %s\nblacklist nouveau\n' "From catostv-live-gpu" >"$root/run/modprobe.d/catostv-gpu.conf"
+done
+exit 0

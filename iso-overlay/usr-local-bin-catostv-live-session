@@ -20,8 +20,21 @@ if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -n "${XDG_RUNTIME_DIR:-}" && -S "$XD
   export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 fi
 
+# A graphics driver that can't draw must not leave the screen black: after three
+# quick ends in a row the processor draws, which needs no help from the card.
+quick=0
 while :; do
+  start=$SECONDS
   labwc >>/tmp/catostv-labwc.log 2>&1
   echo "$(date -Is) labwc exited with status $?" >>/tmp/catostv-labwc.log
+  if (( SECONDS - start < 10 )); then quick=$((quick + 1)); else quick=0; fi
+  if (( quick == 3 )); then
+    export WLR_RENDERER=pixman LIBGL_ALWAYS_SOFTWARE=1
+    echo "$(date -Is) drawing without the graphics card from now on" >>/tmp/catostv-labwc.log
+  elif (( quick == 6 )); then
+    # Not even that. A console may still be there.
+    printf '\n  CatosTV has no picture with this graphics driver.\n  Restart, and choose "Install with basic graphics" in the first menu.\n' \
+      2>/dev/null >/dev/tty1
+  fi
   sleep 1
 done

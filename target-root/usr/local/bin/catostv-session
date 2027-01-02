@@ -113,5 +113,14 @@ while :; do
     fails=0
     hdr_fails=0
   fi
+  if (( fails == 3 && !hdr && !SAFE_GRAPHICS )); then
+    # The graphics driver can't draw. The processor can, slowly: better than a
+    # black TV. Until the next restart, and with a mark: CatosTV says so, and
+    # an update that brought this doesn't count as good (system-update).
+    SAFE_GRAPHICS=1
+    export LIBGL_ALWAYS_SOFTWARE=1
+    : >"${XDG_RUNTIME_DIR:-/tmp}/catostv-basic-graphics"
+    echo "$(date -Is) drawing without the graphics card from now on" >>"$STATE/labwc.log"
+  fi
   sleep $(( fails > 5 ? 10 : 1 ))
 done

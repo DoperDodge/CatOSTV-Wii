@@ -1,0 +1,13 @@
+[Unit]
+Description=CatosTV: choose the driver for an NVIDIA card
+DefaultDependencies=no
+# Before anything loads a driver.
+Before=systemd-udevd.service systemd-udev-trigger.service systemd-modules-load.service
+ConditionKernelCommandLine=catostv.gpu=auto
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/catostv-live-gpu
+
+[Install]
+WantedBy=sysinit.target

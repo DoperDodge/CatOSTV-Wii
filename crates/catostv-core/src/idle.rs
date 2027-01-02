@@ -1,5 +1,5 @@
-//! Somebody is back: the compositor tells of the first key, click or movement
-//! after a quiet while (`ext_idle_notifier_v1`; labwc implements it).
+//! Is somebody there? The compositor tells of a quiet while, and of the first
+//! key, click or movement after it (`ext_idle_notifier_v1`; labwc implements it).
 //!
 //! Why: swayidle lights a dark display (labwc's autostart), but it goes by
 //! whether the TV is idle, and every player keeps the TV from being that while
@@ -62,13 +62,13 @@ impl Input {
         Ok(Self { conn, notification })
     }
 
-    /// Wait until somebody is back.
-    pub fn wait(&mut self) -> Result<()> {
+    /// Wait until somebody is back (`true`), or has touched nothing for a while.
+    pub fn wait_for_change(&mut self) -> Result<bool> {
         loop {
             let (obj, op, _) = self.conn.read_msg()?;
             // 0 is `idled`, 1 is `resumed`.
-            if (obj, op) == (self.notification, 1) {
-                return Ok(());
+            if obj == self.notification && op < 2 {
+                return Ok(op == 1);
             }
         }
     }
@@ -101,8 +101,8 @@ mod tests {
         let (tell, told) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut input = Input::on(s).unwrap();
-            while input.wait().is_ok() {
-                tell.send(()).unwrap();
+            while let Ok(somebody) = input.wait_for_change() {
+                tell.send(somebody).unwrap();
             }
         });
         welcome(&mut tv, 2);
@@ -117,11 +117,12 @@ mod tests {
         // `wl_display.delete_id`, after every sync: a 1 too, but not ours.
         tv.send(DISPLAY, 1, &[Arg::U(3)]);
         let soon = std::time::Duration::from_millis(50);
+        assert!(told.recv_timeout(soon).is_err());
         for _ in 0..2 {
             tv.send(id, 0, &[]);
-            assert!(told.recv_timeout(soon).is_err(), "nobody there yet");
+            assert_eq!(told.recv_timeout(20 * soon), Ok(false), "nobody there");
             tv.send(id, 1, &[]);
-            told.recv_timeout(20 * soon).unwrap();
+            assert_eq!(told.recv_timeout(20 * soon), Ok(true));
         }
         // Nobody may come for a day.
         assert_eq!(socket.read_timeout().unwrap(), None);

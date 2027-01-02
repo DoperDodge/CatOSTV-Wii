@@ -28,11 +28,12 @@ pub const SHELL: &str = "catostv-shell";
 
 /// Windows that ask something for the app in front (which file to open, may
 /// it do that): they count as that app's.
-const ASKING: [&str; 5] = [
+const ASKING: [&str; 6] = [
     "xdg-desktop-portal*",
     "org.freedesktop.impl.portal.*",
     "zenity",
     "kdialog",
+    "org.kde.kdialog",
     "polkit*",
 ];
 
@@ -59,15 +60,18 @@ pub fn names(app: &AppEntry, class: Option<&str>) -> Vec<String> {
         FILES_COMMAND => return vec![Source::Player.window().into()],
         _ => {}
     }
+    // "com.valvesoftware.Steam" calls its window "steam".
+    if let Some(id) = app.flatpak() {
+        let class = class.or_else(|| id.rsplit('.').next());
+        return [Some(id.as_str()), class]
+            .into_iter()
+            .flatten()
+            .map(String::from)
+            .collect();
+    }
     match &app.source {
-        AppSource::Android { .. } => vec![],
+        AppSource::Android { .. } | AppSource::Flatpak { .. } => vec![],
         AppSource::Website { .. } => vec![app.id.clone()],
-        // "com.valvesoftware.Steam" calls its window "steam".
-        AppSource::Flatpak { app_id } => {
-            let class = class.or_else(|| app_id.rsplit('.').next());
-            let all = [Some(app_id.as_str()), class];
-            all.into_iter().flatten().map(String::from).collect()
-        }
         AppSource::Configured => {
             let program = app.program();
             let name = program.rsplit('/').next().unwrap_or_default();
@@ -220,6 +224,8 @@ pub enum Place {
 pub struct Now<'a> {
     /// CatosTV's window is behind an app.
     pub behind: bool,
+    /// … not yet, but it has lost the keys: one is coming.
+    pub leaving: bool,
     pub apps: &'a [App],
     /// What counts as the app in front.
     pub front: Option<&'a str>,
@@ -498,7 +504,9 @@ impl Desk {
         let was = self.front.clone();
         let there = was.as_ref().is_some_and(|w| self.shows(w.window.id));
         if !now.behind {
-            self.away = !there;
+            if !now.leaving {
+                self.away = !there;
+            }
             events.extend(new.into_iter().map(Event::Opened));
             return events;
         }
@@ -896,6 +904,7 @@ mod tests {
         desk: Desk,
         apps: Vec<App>,
         behind: bool,
+        leaving: bool,
         front: Option<String>,
         starting: Option<String>,
     }
@@ -906,6 +915,7 @@ mod tests {
                 desk: Desk::default(),
                 apps: apps(),
                 behind: true,
+                leaving: false,
                 front: Some(front.into()),
                 starting: None,
             };
@@ -917,6 +927,7 @@ mod tests {
         fn look(&mut self, all: &[Window]) -> Vec<Event> {
             let now = Now {
                 behind: self.behind,
+                leaving: self.leaving,
                 apps: &self.apps,
                 front: self.front.as_deref(),
                 starting: self.starting.as_deref(),
@@ -1120,6 +1131,37 @@ mod tests {
     }
 
     #[test]
+    fn a_window_that_goes_while_it_is_coming_leaves_no_empty_screen() {
+        let mut tv = Tv::new(&[], "steam");
+        (tv.behind, tv.starting) = (false, Some("steam".into()));
+        assert_eq!(tv.look(&[window(1, "steam")]), [Event::Opened(1)]);
+        tv.desk.goes_to(1);
+        // The compositor has put it in front; CatosTV's last frame is not old
+        // enough yet to say that it is hidden. And the window is gone again.
+        tv.leaving = true;
+        assert_eq!(tv.look(&[]), []);
+        (tv.behind, tv.leaving) = (true, false);
+        let app = "steam".to_string();
+        let nothing = Event::Nothing {
+            app,
+            minimized: false,
+        };
+        assert_eq!(tv.look(&[]), [nothing]);
+    }
+
+    #[test]
+    fn a_window_that_was_gone_before_it_came_is_settled() {
+        let mut tv = Tv::new(&[], "steam");
+        (tv.behind, tv.starting) = (false, Some("steam".into()));
+        assert_eq!(tv.look(&[window(1, "steam")]), [Event::Opened(1)]);
+        tv.desk.goes_to(1);
+        // CatosTV still has the keys: nothing has happened.
+        assert_eq!(tv.look(&[]), []);
+        tv.behind = true;
+        assert_eq!(tv.look(&[]), []);
+    }
+
+    #[test]
     fn what_has_been_gone_for_long_does_not_matter() {
         let firefox = window(3, "org.mozilla.firefox");
         let mut tv = Tv::new(&[in_front(game()), firefox.clone()], "window:minecraft");
@@ -1279,6 +1321,9 @@ mod tests {
         let tube = ["cattube-player", "io.github.coderastic.CatTube"];
         assert_eq!(own("/usr/bin/cattube --tv"), tube);
         assert_eq!(own("kodi"), ["kodi-player", "kodi"]);
+        // A Flatpak that was entered by hand.
+        let steam = ["com.valvesoftware.Steam", "Steam"];
+        assert_eq!(own("flatpak run com.valvesoftware.Steam"), steam);
         assert_eq!(own(FIN_COMMAND), ["catfyn-player"]);
         assert_eq!(own(FILES_COMMAND), ["catostv-files-player"]);
         assert!(own("").is_empty());
@@ -1721,8 +1766,7 @@ mod tests {
             let now = Now {
                 behind,
                 apps: &apps(),
-                front: None,
-                starting: None,
+                ..Now::default()
             };
             tv.desk.look(&all, &now);
         };

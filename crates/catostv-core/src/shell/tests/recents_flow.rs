@@ -46,7 +46,7 @@ fn with_windows() -> (Fixture, impl FnMut(&mut Fixture, &[Window])) {
                 behind: true,
                 apps: &apps,
                 front: Some("steam"),
-                starting: None,
+                ..Now::default()
             },
         );
         f.running.cards = desk::cards(desk.open(), desk.used(), &apps, &f.apps);

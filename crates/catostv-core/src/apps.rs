@@ -108,6 +108,19 @@ impl AppEntry {
             .and_then(|a| a.into_iter().next())
             .unwrap_or_default()
     }
+
+    /// The Flatpak it is, also one that was entered by hand (`flatpak run ID`).
+    pub fn flatpak(&self) -> Option<String> {
+        if let AppSource::Flatpak { app_id } = &self.source {
+            return Some(app_id.clone());
+        }
+        let mut argv = self.argv().ok()?.into_iter();
+        let program = argv.next()?;
+        if program.rsplit('/').next() != Some("flatpak") || argv.next()? != "run" {
+            return None;
+        }
+        argv.find(|a| !a.starts_with('-'))
+    }
 }
 
 fn expand_home(arg: &str, home: &str) -> String {
@@ -458,6 +471,25 @@ mod tests {
         assert_eq!(expand_home("~", "/h"), "/h");
         assert_eq!(expand_home("--p=$HOME/y", "/h"), "--p=/h/y");
         assert_eq!(expand_home("a~b", "/h"), "a~b");
+    }
+
+    #[test]
+    fn a_flatpak_is_one_however_it_was_entered() {
+        let flatpak = |command: &str| {
+            let specs = vec![AppSpec {
+                name: "A".into(),
+                command: command.into(),
+                ..AppSpec::default()
+            }];
+            validate(specs).0[0].flatpak()
+        };
+        let steam = Some("com.valvesoftware.Steam".to_string());
+        assert_eq!(flatpak("flatpak run com.valvesoftware.Steam"), steam);
+        let long = "/usr/bin/flatpak run --branch=stable com.valvesoftware.Steam -silent";
+        assert_eq!(flatpak(long), steam);
+        for other in ["steam -gamepadui", "flatpak update", "flatpak", "run x"] {
+            assert_eq!(flatpak(other), None, "{other}");
+        }
     }
 
     #[test]

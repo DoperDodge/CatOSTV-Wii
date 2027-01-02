@@ -85,6 +85,7 @@ pub mod icon_theme;
 pub mod jellyfin;
 pub mod playback;
 pub mod plex;
+pub mod steam;
 pub mod sysinfo;
 
 pub mod audio;
@@ -95,6 +96,7 @@ pub mod compositor;
 pub mod display;
 pub mod idle;
 pub mod net;
+pub mod opening;
 pub mod outputs;
 pub mod overlay;
 pub mod power;

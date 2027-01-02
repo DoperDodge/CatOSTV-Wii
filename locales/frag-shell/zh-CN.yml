@@ -19,6 +19,11 @@
 # ------- 启动 / 打开应用
 "Starting Android": "正在启动安卓"
 "Still opening": "仍在打开"
+"The first start can take a few minutes": "首次启动可能需要几分钟"
+"You can go Home meanwhile. It comes up by itself": "你可以先返回主页，准备好后会自动显示"
+"Downloading: %1 of %2 MB": "正在下载：%1 / %2 MB"
+"Unpacking": "正在解压"
+"Installing": "正在安装"
 
 # ------- 音量面板
 "Sound output": "声音输出"

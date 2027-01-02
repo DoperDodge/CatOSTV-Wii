@@ -15,6 +15,7 @@ use crate::widgets::{self, ButtonStyle, ListRow};
 use catostv_core::apps::{AppEntry, AppSource};
 use catostv_core::desk::{Card, Place};
 use catostv_core::installer::Scan;
+use catostv_core::opening::Start;
 use catostv_core::playback::Source;
 use catostv_core::prefs;
 use catostv_core::providers;
@@ -25,11 +26,13 @@ use catostv_core::shell::{
     Shell, StoreCat, StoreItem, StoreJob, TOP_ITEMS, Target, TopItem, recents::InRecents,
     wii::WiiRow,
 };
+use catostv_core::steam::Step;
 use catostv_core::usage::{AppUsage, bytes_short};
 use eframe::egui::{Align2, Color32, Rect};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::time::Duration;
 
 pub(super) type C = Canvas<Target>;
 
@@ -55,8 +58,8 @@ pub struct ShellView<'a> {
     pub launching: Option<(&'a str, f32)>,
     /// The launch splash: (app id, seconds since OK, opacity).
     pub launch_splash: Option<(&'a str, f32, f32)>,
-    /// That launch also has to start Android.
-    pub launch_cold: bool,
+    /// What it says so far ([`opening_says`]).
+    pub launch_says: Vec<String>,
     /// Seconds since the shell started (start-up animation).
     pub since_start: f32,
     /// Page-change transition, 0 → 1 over a fraction of a second.
@@ -747,23 +750,45 @@ fn draw_launch_splash(c: &C, v: &ShellView, id: &str, secs: f32, fade: f32) {
     if fade >= 1.0 && secs > 0.6 {
         widgets::spinner(c, cx, cy + side / 2.0 + 118.0, 16.0, v.now);
     }
-    if fade >= 1.0 && secs > 3.0 {
-        let line = tr(if v.launch_cold {
-            "Starting Android"
-        } else {
-            "Still opening"
-        });
-        let t = ease((secs - 3.0) / 0.4);
+    let t = ease((secs - OPENING_SAYS) / 0.4);
+    for (line, n) in v.launch_says.iter().zip(0u8..) {
         c.text(
             cx,
-            cy + side / 2.0 + 156.0,
+            cy + side / 2.0 + 156.0 + 34.0 * f32::from(n),
             Align2::CENTER_TOP,
-            &line,
-            22.0,
+            line,
+            if n == 0 { 22.0 } else { 18.0 },
             theme::rgba(theme::INK, (150.0 * t) as u8),
             Weight::Regular,
         );
     }
+}
+
+/// An app that is there within this many seconds needs no words.
+const OPENING_SAYS: f32 = 3.0;
+
+/// What an app's opening picture says, this long after the press.
+pub fn opening_says(start: Start, step: Option<Step>, since: Duration) -> Vec<String> {
+    let secs = since.as_secs_f32();
+    if secs < OPENING_SAYS {
+        return vec![];
+    }
+    let long = secs >= 15.0 && (step.is_some() || start == Start::First);
+    let what = match (step, start) {
+        (Some(Step::Download { done, all }), _) => tr("Downloading: %1 of %2 MB")
+            .replace("%1", &done.to_string())
+            .replace("%2", &all.to_string()),
+        (Some(Step::Unpack), _) => tr("Unpacking"),
+        (Some(Step::Install), _) => tr("Installing"),
+        (None, Start::ColdAndroid) => tr("Starting Android"),
+        (None, _) if long => tr("The first start can take a few minutes"),
+        (None, _) => tr("Still opening"),
+    };
+    let mut lines = vec![what];
+    if long {
+        lines.push(tr("You can go Home meanwhile. It comes up by itself"));
+    }
+    lines
 }
 
 fn home_now_playing(
@@ -5045,6 +5070,27 @@ mod tests {
                 assert!(!t.rect.intersects(spinner), "{kind:?}: {}", t.text);
             }
         }
+    }
+
+    #[test]
+    fn an_opening_picture_says_what_takes_so_long() {
+        let says = |start, step, secs| opening_says(start, step, Duration::from_secs(secs));
+        assert!(says(Start::First, None, 2).is_empty());
+        for start in [Start::First, Start::Usual, Start::Android] {
+            assert_eq!(says(start, None, 5), ["Still opening"]);
+        }
+        assert_eq!(says(Start::Usual, None, 40), ["Still opening"]);
+        assert_eq!(says(Start::ColdAndroid, None, 40), ["Starting Android"]);
+        let home = "You can go Home meanwhile. It comes up by itself";
+        let long = ["The first start can take a few minutes", home];
+        assert_eq!(says(Start::First, None, 20), long);
+        // Steam, also if its first start was broken off.
+        let (done, all) = (120, 504);
+        let load = Some(Step::Download { done, all });
+        assert_eq!(says(Start::Usual, load, 5), ["Downloading: 120 of 504 MB"]);
+        let long = ["Downloading: 120 of 504 MB", home];
+        assert_eq!(says(Start::Usual, load, 200), long);
+        assert_eq!(says(Start::First, Some(Step::Unpack), 200)[0], "Unpacking");
     }
 
     #[test]

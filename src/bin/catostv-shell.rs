@@ -32,6 +32,7 @@ use catostv_core::jellyfin::{self as jf, Item};
 use catostv_core::key_mapper;
 use catostv_core::lifecycle::{AppManager, AppState, LaunchResult, LifecycleEvent};
 use catostv_core::net::{self, WifiNetwork};
+use catostv_core::opening::{Seen, Start, Started, Then};
 use catostv_core::playback::Source;
 use catostv_core::prefs::{self, UiPrefs};
 use catostv_core::process::{Cmd, Runner, SystemRunner, find_executable};
@@ -51,7 +52,7 @@ use catostv_core::wlpointer::PAGE_STEP;
 use catostv_core::x11;
 use catostv_core::{
     android, cec, compositor, cursor, desktop, env, hands, idle, kdeconnect, keyboard, power,
-    remote, uinput, wait,
+    remote, steam, uinput, wait,
 };
 use eframe::egui::{self, Rect};
 use std::cell::RefCell;
@@ -94,6 +95,8 @@ enum Msg {
     Usage(Usage),
     /// The app in front closed its window (it is on its way out).
     AppWindowGone(String),
+    /// It has closed a window to open the next one.
+    OpensAnother(String),
     /// CatosTV switched to an app: its launch screen is done.
     AppShown,
     /// Left the app in front for CatosTV (Back gesture, or the app asked);
@@ -225,8 +228,11 @@ struct Watch {
     /// The windows there are, and what was in front last, for Recents.
     open: Vec<desk::Open>,
     used: Vec<Place>,
-    /// The app started last, and when: its window may be called anything.
-    starting: Option<(String, Instant)>,
+    /// The app started last: its window may be called anything.
+    starting: Option<Started>,
+    seen: Seen,
+    /// Nobody has touched anything for a moment.
+    quiet: bool,
     /// Mouse mode was on when the app was last in front (Back in the app
     /// turns it off): what the Control Center's Mouse button shows.
     mouse_live: bool,
@@ -305,6 +311,12 @@ impl Watch {
         front != uinput::Front::Shell && !keys && self.keyboard.take().is_some()
     }
 
+    /// The last window of this app is gone.
+    fn after(&self, app: &str) -> Option<Then> {
+        let its = self.starting.as_ref().filter(|s| s.app == app)?;
+        Some(its.last_window_gone(!self.quiet, Instant::now()))
+    }
+
     /// Somebody presses something, and the display comes on.
     fn stirs(&mut self) {
         if self.dark == Dark::Yes {
@@ -330,11 +342,8 @@ const HIDDEN_AFTER: Duration = Duration::from_millis(1500);
 /// loading showed Android's home screen until the 1.5 s were over).
 const BEHIND_APP_AFTER: Duration = Duration::from_millis(200);
 
-/// An app this young may close its window only to open another one: Steam's
-/// updater, its sign-in, then Steam.
-const STILL_OPENING: Duration = Duration::from_secs(60);
-
-/// … and runs on for this long without one.
+/// An app that has closed its window is opening another one if it runs on for
+/// this long.
 const REOPENS: Duration = Duration::from_secs(1);
 
 /// With nothing else to be seen, a window may take this long to make room for
@@ -406,8 +415,10 @@ fn spawn_app_watcher(
         let mut front = None;
         // Since when the window in front is gone, with nothing after it.
         let mut gone_since: Option<Instant> = None;
-        // A young app that has closed its window, and when.
+        // An app that may be about to open another window, and since when.
         let mut reopens: Option<(String, Instant)> = None;
+        // A new window that CatosTV has asked to be put in front.
+        let mut comes: Option<u64> = None;
         // What mouse mode was last set for: (front, app, chosen). It is set
         // again only when one of them changes, so Back (which turns it off
         // in catostv-inputd) holds until you leave the app.
@@ -497,15 +508,17 @@ fn spawn_app_watcher(
                     screen.desk.android(app);
                 }
                 let keys = |w: &Window| w.activated && w.app_id == desk::SHELL;
+                let keys = all.iter().flatten().any(keys);
                 let now = desk::Now {
                     // (Right after the switch it may count as hidden still.)
-                    behind: hidden && !all.iter().flatten().any(keys),
+                    behind: hidden && !keys,
+                    leaving: !hidden && !keys,
                     apps: &apps,
                     front: fg.as_deref(),
                     starting: starting
                         .as_ref()
-                        .filter(|(_, t)| t.elapsed() < STILL_OPENING)
-                        .map(|(app, _)| app.as_str()),
+                        .filter(|s| s.is_young(Instant::now()))
+                        .map(|s| s.app.as_str()),
                 };
                 let news = all.as_deref().map(|all| screen.desk.look(all, &now));
                 (all, news.unwrap_or_default())
@@ -534,10 +547,29 @@ fn spawn_app_watcher(
             };
             {
                 let mut w = lock(&watch);
+                if let Some(s) = &mut w.starting {
+                    s.look(&open, Instant::now());
+                }
+                for o in open.iter().filter(|o| !desk::is_stranger(&o.app)) {
+                    if let Err(e) = w.seen.add(&o.app) {
+                        eprintln!("catostv: can't remember {}: {e}", o.app);
+                    }
+                }
                 if (&w.open, &w.used) != (&open, &used) {
                     (w.open, w.used) = (open, used);
                     ctx.request_repaint();
                 }
+            }
+            if let Some(id) = comes {
+                let window = all.iter().flatten().find(|w| w.id == id);
+                // The app is on screen: no launch screen to come back to. (One
+                // that was gone before it came: that screen stays.)
+                if window.is_some_and(|w| w.activated || hidden) {
+                    let _ = tx.send(Msg::AppShown);
+                    reopens = None;
+                    comes = None;
+                }
+                comes = comes.filter(|_| window.is_some());
             }
             let mut gone = None;
             for event in news {
@@ -549,13 +581,11 @@ fn spawn_app_watcher(
                     // app is what flashes up when it comes back.
                     desk::Event::Opened(id) => {
                         wait_for_blank(&watch, &ctx);
-                        if !lock(&screen).show(id) {
+                        if lock(&screen).show(id) {
+                            comes = Some(id);
+                        } else {
                             lock(&watch).blank = None;
                         }
-                        // The app is on screen: no launch screen to come back
-                        // to.
-                        let _ = tx.send(Msg::AppShown);
-                        reopens = None;
                     }
                     // A game out of its launcher is in front by itself: its
                     // own choices count now, and it is what Quick settings
@@ -604,13 +634,19 @@ fn spawn_app_watcher(
                 if minimized || !bare || since.elapsed() >= GONE {
                     gone_since = None;
                     lock(&screen).desk.away();
+                    let runs = lock(&manager).is_running(&app);
+                    let then = lock(&watch).after(&app).filter(|_| runs);
+                    reopens = (then == Some(Then::HomeFirst) && !minimized)
+                        .then(|| (app.clone(), Instant::now()));
                     // Handled before CatosTV draws again.
                     let _ = tx.send(if minimized {
                         eprintln!("catostv: {app} minimized; back to Home");
                         Msg::LeftApp
+                    } else if then == Some(Then::Picture) {
+                        eprintln!("catostv: {app} closed its window to open another one");
+                        Msg::OpensAnother(app)
                     } else {
                         eprintln!("catostv: {app} closed its window; back to Home");
-                        reopens = Some((app.clone(), Instant::now()));
                         Msg::AppWindowGone(app)
                     });
                     ctx.request_repaint();
@@ -648,11 +684,8 @@ fn spawn_app_watcher(
                 }
             }
             if let Some((app, _)) = reopens.take_if(|(_, t)| t.elapsed() >= REOPENS) {
-                let age = lock(&manager).age(&app);
-                if age.is_some_and(|t| t < STILL_OPENING) {
-                    let _ = tx.send(Msg::StillOpening(app));
-                    ctx.request_repaint();
-                }
+                let _ = tx.send(Msg::StillOpening(app));
+                ctx.request_repaint();
             }
             // An app or a cast has taken the screen while the display was off,
             // and the UI loop doesn't run to notice it.
@@ -1027,9 +1060,12 @@ fn light_when_somebody_is_back(watch: Arc<Mutex<Watch>>, light_up: impl Fn() + S
     let run = move || -> catostv_core::Result<()> {
         let mut input = idle::Input::connect()?;
         loop {
-            input.wait()?;
-            lock(&watch).stirs();
-            light_up();
+            let somebody = input.wait_for_change()?;
+            lock(&watch).quiet = !somebody;
+            if somebody {
+                lock(&watch).stirs();
+                light_up();
+            }
         }
     };
     let started = std::thread::Builder::new()
@@ -1128,9 +1164,10 @@ struct ShellApp {
     store_shots: HashMap<String, String>,
     /// The app being opened (launch bounce on its tile) and since when.
     launching: Option<(String, Instant)>,
-    /// The launch is an Android app while Android itself was not running
-    /// yet (the splash says "Starting Android" when it takes a while).
-    launch_cold: bool,
+    /// What kind of start that is: what its picture says, and for how long.
+    launch_start: Start,
+    /// What Steam's updater is doing meanwhile, and when that was looked up.
+    steam_step: Option<(Option<steam::Step>, Instant)>,
     /// The splash of a launch that just ended, fading out.
     launch_end: Option<(String, Instant)>,
     /// Android was last started again after its session ended.
@@ -1481,6 +1518,7 @@ impl ShellApp {
             screen: Arc::default(),
             watch: Arc::new(Mutex::new(Watch {
                 appliance,
+                seen: Seen::load(env::state_dir().join("seen-apps")),
                 ..Watch::default()
             })),
             sys: SystemSnapshot {
@@ -1505,7 +1543,8 @@ impl ShellApp {
             android_running: Vec::new(),
             store_shots: HashMap::new(),
             launching: None,
-            launch_cold: false,
+            launch_start: Start::default(),
+            steam_step: None,
             launch_end: None,
             android_kept_at: None,
             started: Instant::now(),
@@ -1814,11 +1853,8 @@ impl ShellApp {
     fn tell_apps(&self) {
         use catostv_core::playback::Source;
         let app = |a: &AppEntry, hidden: bool| {
-            let class = match &a.source {
-                AppSource::Flatpak { app_id } => desktop::of_flatpak(app_id)
-                    .and_then(|text| desktop::parse_desktop_entry(&text)?.wm_class),
-                _ => None,
-            };
+            let file = a.flatpak().and_then(|id| desktop::of_flatpak(&id));
+            let class = file.and_then(|text| desktop::parse_desktop_entry(&text)?.wm_class);
             desk::App {
                 id: a.id.clone(),
                 names: desk::names(a, class.as_deref()),
@@ -1890,9 +1926,8 @@ impl ShellApp {
                 let play = self.apps.iter().find(|a| {
                     matches!(&a.source, AppSource::Android { package } if package == android::PLAY_PACKAGE)
                 });
-                if let Some(play) = play {
-                    self.launch_cold = !self.sys.android.session;
-                    self.launching = Some((play.id.clone(), Instant::now()));
+                if let Some(play) = play.map(|a| a.id.clone()) {
+                    self.opens(&play);
                 }
                 self.android(ctx, AndroidTask::StorePage(package.into()));
             }
@@ -2377,6 +2412,47 @@ impl ShellApp {
         });
     }
 
+    /// What kind of start this is for the app.
+    fn start_of(&self, id: &str) -> Start {
+        let source = self.entry(id).map(|a| &a.source);
+        match (source, self.sys.android.session) {
+            (Some(AppSource::Android { .. }), true) => Start::Android,
+            (Some(AppSource::Android { .. }), false) => Start::ColdAndroid,
+            _ if lock(&self.watch).seen.has(id) => Start::Usual,
+            _ => Start::First,
+        }
+    }
+
+    /// Its opening picture shows until it has a window.
+    fn opens(&mut self, id: &str) {
+        self.launch_start = self.start_of(id);
+        self.launching = Some((id.to_string(), Instant::now()));
+        self.steam_step = None;
+        // What was pressed before is not meant for this picture.
+        self.pending_nav.clear();
+    }
+
+    /// The picture of an app that does not get a window ends some time, but not
+    /// while it is still downloading itself.
+    fn follow_opening(&mut self) {
+        let Some((id, since)) = &self.launching else {
+            return;
+        };
+        let (id, since) = (id.clone(), since.elapsed());
+        let known = self.steam_step.as_ref();
+        if known.is_none_or(|(_, at)| at.elapsed() >= Duration::from_millis(500)) {
+            self.steam_step = Some((self.updates_itself(&id), Instant::now()));
+        }
+        let at_work = matches!(self.steam_step, Some((Some(_), _)));
+        if since > self.launch_start.limit() && !at_work {
+            self.end_launch();
+        }
+    }
+
+    fn updates_itself(&self, id: &str) -> Option<steam::Step> {
+        steam::step(self.entry(id)?, &self.home)
+    }
+
     /// An app runs without a window: it is in the tray, or still starting.
     /// The launch screen shows until it has one.
     fn ask_for_a_window(&mut self, ctx: &egui::Context, app_id: &str) {
@@ -2384,14 +2460,14 @@ impl ShellApp {
         let (Some(app), Some(age)) = (app, age) else {
             return self.shell.go_home();
         };
-        if age >= STILL_OPENING {
+        let may_be_hidden = age >= self.start_of(&app.id).limit();
+        if may_be_hidden && self.updates_itself(&app.id).is_none() {
             let asked = self.mgr().start_again(&app);
             if let Err(e) = asked {
                 return self.show_toast(ctx, e.message());
             }
         }
-        self.launching = Some((app.id, Instant::now()));
-        self.launch_cold = false;
+        self.opens(&app.id);
     }
 
     /// Show Android's window once this app is in front there.
@@ -2500,6 +2576,15 @@ impl ShellApp {
         self.launch_entry_authorized(ctx, app);
     }
     fn launch_entry_authorized(&mut self, ctx: &egui::Context, app: &AppEntry) {
+        // Its picture until it is on screen. Not for CatosTV's own screens
+        // (they open at once), nor for an app that runs already.
+        let there = match &app.source {
+            AppSource::Android { package } => self.android_running.contains(package),
+            _ => app.is_builtin() || self.mgr().is_running(&app.id),
+        };
+        if !there {
+            self.opens(&app.id);
+        }
         if app.command == catostv_core::apps::FIN_COMMAND {
             return self.open_fin(ctx, None);
         }
@@ -2529,9 +2614,10 @@ impl ShellApp {
         match launched {
             // No "Opening…" banner: the app simply appears.
             Ok(LaunchResult::Started) => {
+                let start = self.start_of(&app.id);
                 let mut w = lock(&self.watch);
                 w.foreground = Some(app.id.clone());
-                w.starting = Some((app.id.clone(), Instant::now()));
+                w.starting = Some(Started::new(&app.id, Instant::now(), start));
             }
             // Tracked but not Running means it is still closing; never
             // call Resume here (Resume falls back to launch → recursion).
@@ -3002,22 +3088,6 @@ impl ShellApp {
         if catostv_core::hidden_apps::blocks_shortcut(&self.hidden_apps, &effect) {
             self.show_toast(ctx, "Open this app from Hidden apps in Settings");
             return;
-        }
-        // A splash until the app is on screen. Not for Catfyn (it opens at
-        // once) or an app that is already running.
-        if let Effect::Launch(i) = &effect
-            && let Some(app) = self.apps.get(*i)
-            && !app.is_builtin()
-            && !self.mgr().is_running(&app.id)
-            && !(matches!(app.source, AppSource::Android { .. })
-                && self
-                    .android_running
-                    .iter()
-                    .any(|p| matches!(&app.source, AppSource::Android { package } if package == p)))
-        {
-            self.launch_cold =
-                matches!(app.source, AppSource::Android { .. }) && !self.sys.android.session;
-            self.launching = Some((app.id.clone(), Instant::now()));
         }
         match effect {
             Effect::Launch(i) => self.launch(ctx, i),
@@ -4525,7 +4595,7 @@ impl ShellApp {
         match launched {
             Ok(_) => {
                 self.set_front(Some(entry.id.clone()));
-                self.launching = Some((entry.id, Instant::now()));
+                self.opens(&entry.id);
             }
             Err(e) => self.show_toast(ctx, e.message()),
         }
@@ -4863,8 +4933,7 @@ impl ShellApp {
                     && self.mgr().is_running(&id)
                 {
                     self.set_front(Some(id.clone()));
-                    self.launching = Some((id, Instant::now()));
-                    self.launch_cold = false;
+                    self.opens(&id);
                 }
             }
             Msg::AndroidAppsChanged => {
@@ -5144,6 +5213,10 @@ impl ShellApp {
             Msg::AppShown => {
                 self.launching = None;
                 self.launch_end = None;
+            }
+            Msg::OpensAnother(id) => {
+                self.set_front(Some(id.clone()));
+                self.opens(&id);
             }
             Msg::AppWindowGone(id) => {
                 if self.launching.as_ref().is_some_and(|(l, _)| *l == id) {
@@ -5546,10 +5619,8 @@ impl ShellApp {
         }
         // The app ended: its launch screen too (its window may never have
         // been noticed).
-        let mut opening = false;
         if self.launching.as_ref().is_some_and(|(l, _)| *l == id) {
             self.launching = None;
-            opening = true;
         }
         if self.launch_end.as_ref().is_some_and(|(l, _)| *l == id) {
             self.launch_end = None;
@@ -5564,10 +5635,6 @@ impl ShellApp {
         match ev {
             LifecycleEvent::Closed { .. } if self.pending_restart.remove(&id) => {
                 if let Some(i) = self.apps.iter().position(|a| a.id == id) {
-                    // Opened while it was closing: this start is that one.
-                    if opening {
-                        self.launching = Some((id.clone(), Instant::now()));
-                    }
                     self.launch(ctx, i);
                 }
             }
@@ -6025,6 +6092,7 @@ impl eframe::App for ShellApp {
             self.wake_display();
             self.last_input = Instant::now();
         }
+        self.follow_opening();
         if self.launching.is_some() {
             actions.append(&mut self.pending_nav);
             if std::mem::take(&mut p.back) {
@@ -6247,15 +6315,6 @@ impl eframe::App for ShellApp {
             let left = until.saturating_duration_since(now).as_secs_f32();
             (text.as_str(), (left / 0.3).clamp(0.0, 1.0))
         });
-        let limit = Duration::from_secs(if self.launch_cold { 60 } else { 30 });
-        if self
-            .launching
-            .as_ref()
-            .is_some_and(|(_, t)| t.elapsed() > limit)
-            && let Some((id, _)) = self.launching.take()
-        {
-            self.launch_end = Some((id, Instant::now()));
-        }
         if self
             .launch_end
             .as_ref()
@@ -6314,7 +6373,10 @@ impl eframe::App for ShellApp {
                             (k > 0.0).then_some((id.as_str(), 10.0, k))
                         })
                     }),
-                launch_cold: self.launch_cold,
+                launch_says: self.launching.as_ref().map_or(vec![], |(_, t)| {
+                    let step = self.steam_step.as_ref().and_then(|(step, _)| *step);
+                    view::opening_says(self.launch_start, step, t.elapsed())
+                }),
                 since_start: self.started.elapsed().as_secs_f32(),
                 shell: &self.shell,
                 ctx: &sctx,

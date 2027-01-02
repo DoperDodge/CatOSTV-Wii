@@ -33,7 +33,7 @@ pub fn view<R>(shell: &Shell, ctx: &ShellContext, now: f64, f: impl FnOnce(&Shel
         now,
         launching: None,
         launch_splash: None,
-        launch_cold: false,
+        launch_says: vec![],
         since_start: 100.0,
         page_t: 1.0,
         shots: &none,

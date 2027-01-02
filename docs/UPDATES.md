@@ -92,8 +92,8 @@ A new version that gets stuck counts as tried, too:
 
 | Where | What happens |
 | --- | --- |
-| The kernel gives up, or the start ends in the emergency shell | The computer starts again after 10 seconds, until the two tries are used up |
-| The system runs, but the interface doesn't, for 5 minutes | The TV goes back by itself and restarts |
+| The kernel or systemd gives up, or the start ends in the emergency shell | The computer starts again after 10 seconds, until the two tries are used up |
+| The system runs, but the interface doesn't, or only without the graphics chip, for 5 minutes | The TV goes back by itself and restarts |
 | Nothing moves at all | Switch the computer off and on. After the second time, the old version starts |
 
 ## Going back

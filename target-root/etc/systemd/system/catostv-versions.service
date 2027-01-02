@@ -1,0 +1,18 @@
+# CatosTV: put the version of the system in place that the boot menu's entry
+# names with catostv.version= (docs/UPDATES.md). Runs only in the start-up
+# image, before anything of the system itself: mkinitcpio's hook
+# "catostv-versions" puts it there.
+
+[Unit]
+Description=CatosTV: put the wanted version in place
+DefaultDependencies=no
+ConditionPathExists=/etc/initrd-release
+ConditionKernelCommandLine=catostv.version
+RequiresMountsFor=/sysroot
+Before=initrd-root-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/catostv-versions switch /sysroot
+StandardOutput=journal+console

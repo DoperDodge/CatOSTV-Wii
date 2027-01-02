@@ -65,6 +65,7 @@ pub const INSTALLED_BINARIES: &[&str] = &[
     "catostv-castd",
     "catostv-remoted",
     "catostv-wlfilter",
+    "catostv-versions",
 ];
 
 /// Overlay copy of the appliance user's labwc `environment` file. The plan

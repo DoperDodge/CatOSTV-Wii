@@ -1,0 +1,6 @@
+#!/usr/bin/ash
+# CatosTV: see ../install/catostv-versions. Only for images without systemd.
+
+run_latehook() {
+  /usr/local/bin/catostv-versions switch /new_root
+}

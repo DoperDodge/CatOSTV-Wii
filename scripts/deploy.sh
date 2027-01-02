@@ -68,7 +68,7 @@ if [[ -n "$ANDROID_IMAGE" && "$ANDROID_IMAGE" != stock ]]; then
 fi
 
 # Keep in sync with install::INSTALLED_BINARIES (a unit test checks).
-BINS=(catostv-shell catostv-overlay catostv-ctl catostv-diag catostv-inputd catostv-cecd catostv-castd catostv-remoted catostv-wlfilter)
+BINS=(catostv-shell catostv-overlay catostv-ctl catostv-diag catostv-inputd catostv-cecd catostv-castd catostv-remoted catostv-wlfilter catostv-versions)
 
 if (( BUILD )); then
   echo "==> cargo build --release"

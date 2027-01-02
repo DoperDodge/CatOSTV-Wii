@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# CatosTV, for mkinitcpio: puts the program into the start-up image that
+# swaps two versions of the system (docs/UPDATES.md). Switched on by
+# /etc/mkinitcpio.conf.d/50-catostv.conf.
+
+build() {
+  add_binary /usr/local/bin/catostv-versions
+  # An image with systemd, as the installer sets up, or the plain one.
+  if command -v add_systemd_unit >/dev/null; then
+    add_systemd_unit catostv-versions.service
+    add_symlink /etc/systemd/system/initrd-root-fs.target.wants/catostv-versions.service \
+      ../catostv-versions.service
+    add_file /etc/systemd/system/emergency.service.d/50-catostv.conf
+  else
+    add_runscript
+  fi
+}
+
+help() {
+  echo "Puts the version of CatosTV in place that the boot menu's entry names (catostv.version=)."
+}

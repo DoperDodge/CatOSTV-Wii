@@ -40,7 +40,7 @@ curl -fsI "https://archive.archlinux.org/repos/$DATE/core/os/x86_64/" >/dev/null
 VERSION="$(tr -d '[:space:]' < VERSION)"
 # TVs only take releases of their own edition (none for the original).
 EDITION="$(sed -n 's/^edition *= *//p' target-root/etc/catostv/updates.conf)"
-BINS=(catostv-shell catostv-overlay catostv-ctl catostv-diag catostv-inputd catostv-cecd catostv-castd catostv-remoted catostv-wlfilter)
+BINS=(catostv-shell catostv-overlay catostv-ctl catostv-diag catostv-inputd catostv-cecd catostv-castd catostv-remoted catostv-wlfilter catostv-versions)
 CATOSTV_COMMIT="$(git rev-parse --short HEAD)" cargo build --release --workspace --bins
 
 mkdir -p "$OUT"

@@ -39,3 +39,7 @@ path = "src/bin/catostv-remoted.rs"
 [[bin]]
 name = "catostv-wlfilter"
 path = "src/bin/catostv-wlfilter.rs"
+
+[[bin]]
+name = "catostv-versions"
+path = "src/bin/catostv-versions.rs"

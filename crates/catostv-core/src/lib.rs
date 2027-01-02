@@ -137,6 +137,7 @@ pub mod mpv;
 pub mod kdeconnect;
 pub mod remote;
 pub mod screensaver;
+pub mod versions;
 pub mod volume_panel;
 pub mod vpn;
 
@@ -253,18 +254,20 @@ mod repo_consistency {
     }
 
     #[test]
-    fn deploy_script_pushes_every_installed_binary() {
-        let script = repo_file("scripts/deploy.sh");
-        let line = script
-            .lines()
-            .find(|l| l.starts_with("BINS=("))
-            .expect("BINS= line in deploy.sh");
-        let listed: Vec<&str> = line
-            .trim_start_matches("BINS=(")
-            .trim_end_matches(')')
-            .split_whitespace()
-            .collect();
-        assert_eq!(listed, crate::install::INSTALLED_BINARIES);
+    fn deploy_and_update_scripts_take_every_installed_binary() {
+        for script in ["deploy.sh", "make-update.sh"] {
+            let text = repo_file(&format!("scripts/{script}"));
+            let line = text
+                .lines()
+                .find(|l| l.starts_with("BINS=("))
+                .unwrap_or_else(|| panic!("BINS= line in {script}"));
+            let listed: Vec<&str> = line
+                .trim_start_matches("BINS=(")
+                .trim_end_matches(')')
+                .split_whitespace()
+                .collect();
+            assert_eq!(listed, crate::install::INSTALLED_BINARIES, "{script}");
+        }
     }
 
     #[test]

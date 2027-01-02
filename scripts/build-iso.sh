@@ -11,7 +11,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE="$ROOT/build/archiso"
 OUT="$ROOT/out"
 WORK="$ROOT/build/work"
-BINARIES=(catostv-shell catostv-overlay catostv-installer catostv-ctl catostv-diag catostv-inputd catostv-cecd catostv-castd catostv-remoted catostv-wlfilter)
+BINARIES=(catostv-shell catostv-overlay catostv-installer catostv-ctl catostv-diag catostv-inputd catostv-cecd catostv-castd catostv-remoted catostv-wlfilter catostv-versions)
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "Missing: $1" >&2; exit 1; }; }
 need cargo

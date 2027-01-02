@@ -53,7 +53,7 @@ pub fn load_apps(path: &Path) -> (Vec<AppEntry>, Vec<String>) {
         Err(_) => return (apps::defaults(), vec![]),
     };
     match parse_apps(&text) {
-        Ok((list, warnings)) if !list.is_empty() => (list, warnings),
+        Ok((list, warnings)) if !list.is_empty() => (apps::with_new_ones(list), warnings),
         Ok((_, mut warnings)) => {
             warnings.push("apps.toml has no usable apps; using defaults".into());
             (apps::defaults(), warnings)
@@ -86,6 +86,12 @@ mod tests {
         let (apps, warnings) = load_apps(&p);
         assert_eq!(apps, catostv_core::apps::defaults());
         assert_eq!(warnings.len(), 1);
+        // A changed file from before CatosTV had its own Dolphin.
+        std::fs::write(&p, "[[app]]\nname = \"Mine\"\ncommand = \"mine\"").unwrap();
+        let (apps, warnings) = load_apps(&p);
+        let names: Vec<_> = apps.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["Mine", "Dolphin Emulator"]);
+        assert!(warnings.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

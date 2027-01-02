@@ -46,6 +46,14 @@ icon = "stream"
 accent = "sky"
 command = "moonlight"
 
+# CatosTV's own build of Dolphin. Its games get the Wii Remotes themselves.
+[[app]]
+name = "Dolphin Emulator"
+subtitle = "GameCube & Wii"
+icon = "game"
+accent = "green"
+command = "catostv-dolphin"
+
 # Files is CatosTV's own file browser, built into the shell.
 [[app]]
 name = "Files"

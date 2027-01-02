@@ -278,6 +278,9 @@ pub fn validate(specs: Vec<AppSpec>) -> (Vec<AppEntry>, Vec<String>) {
     (apps, warnings)
 }
 
+/// Starts CatosTV's own build of Dolphin (`dolphin/` in the repository).
+pub const DOLPHIN: &str = "catostv-dolphin";
+
 /// Built-in registry used when `apps.toml` is missing, empty or invalid.
 /// Keep in sync with `target-root/home/catostv/.config/catostv/apps.toml`
 /// (a unit test in the GUI crate enforces this).
@@ -309,6 +312,15 @@ pub fn default_specs() -> Vec<AppSpec> {
         // No Spotify by default (the Linux app is a web
         // wrapper); it stays available in the Store.
         spec("Moonlight", "PC streaming", "stream", "sky", "moonlight"),
+        // CatosTV's own build. Called like the one from the Store, whose
+        // place it takes (`merge`).
+        spec(
+            "Dolphin Emulator",
+            "GameCube & Wii",
+            "game",
+            "green",
+            DOLPHIN,
+        ),
         // CatosTV's own file browser, GNOME Files was unusable with
         // a remote.
         spec(
@@ -325,6 +337,24 @@ pub fn default_specs() -> Vec<AppSpec> {
 
 pub fn defaults() -> Vec<AppEntry> {
     validate(default_specs()).0
+}
+
+/// An `apps.toml` with changes of the user's stays as it is when CatosTV is
+/// updated, so what came with the update is not in it.
+pub fn with_new_ones(mut apps: Vec<AppEntry>) -> Vec<AppEntry> {
+    if !apps.iter().any(|a| a.command == DOLPHIN) {
+        apps.extend(defaults().into_iter().filter(|a| a.command == DOLPHIN));
+    }
+    apps
+}
+
+/// Where an app is now that was known under another id: its place on Home
+/// stays.
+pub fn now_called(id: &str) -> &str {
+    match id {
+        "flatpak-org-dolphinemu-dolphin-emu" => "dolphin-emulator",
+        _ => id,
+    }
 }
 
 /// The app list the shell shows: configured apps first, then discovered
@@ -432,6 +462,14 @@ mod tests {
         let m = merge(&conf, &disc, |_| true);
         assert_eq!(m.len(), conf.len() + 1);
         assert!(m.contains(&other));
+        // Dolphin is CatosTV's own, and has the place of the one before it.
+        let mut dolphin = flat.clone();
+        dolphin.id = format!("flatpak-{}", slug("org.DolphinEmu.dolphin-emu"));
+        dolphin.name = "Dolphin Emulator".into();
+        let ours = now_called(&dolphin.id);
+        let m = merge(&conf, std::slice::from_ref(&dolphin), |_| true);
+        assert_eq!(m.len(), conf.len());
+        assert!(m.iter().any(|a| a.id == ours && a.command == DOLPHIN));
         // Not installed natively: the Flatpak copy takes its place.
         let m = merge(&conf, &disc, |_| false);
         assert_eq!(m.len(), conf.len() + 1);
@@ -543,9 +581,9 @@ mod tests {
     fn defaults_are_valid_and_unique() {
         let (apps, warnings) = validate(default_specs());
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(apps.len(), 5);
+        assert_eq!(apps.len(), 6);
         let ids: std::collections::HashSet<_> = apps.iter().map(|a| a.id.clone()).collect();
-        assert_eq!(ids.len(), 5);
+        assert_eq!(ids.len(), 6);
         // A ready-made file manager.
         assert!(apps.iter().any(|a| a.command == FILES_COMMAND));
         // No browser apps in the drawer.

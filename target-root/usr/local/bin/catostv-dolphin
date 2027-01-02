@@ -1,0 +1,374 @@
+#!/usr/bin/python3 -I
+"""CatosTV's Dolphin: GameCube and Wii games with the system's Wii Remotes.
+
+catostv-dolphin [GAME]   start it
+catostv-dolphin --move   bring over saves, settings and folders of the Dolphin
+                         from the Store, then remove that one
+
+The program is the one of https://dolphin-emu.org with the changes in
+`dolphin/` of CatosTV's repository. This puts its settings in place, those for
+a TV at the first start and the few that the remotes need at every start.
+"""
+
+import configparser
+import contextlib
+import fcntl
+import filecmp
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+PROGRAM = "/opt/catostv/dolphin/bin/dolphin-emu"
+STORE_APP = "org.DolphinEmu.dolphin-emu"
+NAME = "dolphin-emu"
+HOME = Path(os.environ.get("HOME") or "/home/catostv")
+SHARE = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share")
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
+STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "catostv"
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+GAMES = HOME / "Games"
+# What stays free on the disk.
+RESERVE = 1 << 30
+
+# The game waits while something of CatosTV is over it. Remotes are connected
+# by the system alone. Not written to the settings.
+ALWAYS = {
+    "Dolphin.Interface.PauseOnFocusLost": "True",
+    "Dolphin.Core.WiimoteContinuousScanning": "False",
+    "Dolphin.Core.WiimoteControllerInterface": "False",
+}
+# For a TV, where there is no choice of the user's yet: file, section, key.
+ON_A_TV = {
+    "Dolphin.ini": {
+        "Display": {"Fullscreen": "True", "RenderToMain": "True"},
+        "Interface": {"ConfirmStop": "False"},
+        "DSP": {"Backend": "Pulse"},
+    },
+    "Qt.ini": {
+        "General": {"PreferredView": "false"},
+        "userstyle": {"styletype": "2", "enabled": "false"},
+        "gridview": {"scale": "1.5"},
+    },
+}
+# The remotes of players 1 to 4 are real ones.
+REMOTES = {"WiimoteNew.ini": {f"Wiimote{n}": {"Source": "2"} for n in range(1, 5)}}
+# A GameCube controller out of the one that CatosTV makes of a Wii Remote
+# (profile "Game controller"): held sideways, with a Nunchuk, or a Classic
+# Controller. Axes: 0 1 left stick, 2 5 triggers, 3 4 right stick, 6 7 D-pad.
+PAD = {
+    "Device": "evdev/{n}/CatosTV Wii gamepad",
+    "Buttons/A": "`SOUTH`",
+    "Buttons/B": "`NORTH`",
+    "Buttons/X": "`EAST`",
+    "Buttons/Y": "`WEST`",
+    "Buttons/Z": "`TR`",
+    "Buttons/Start": "`START`",
+    "Main Stick/Up": "`Axis 1-`|(!`SELECT`&`Axis 7-`)",
+    "Main Stick/Down": "`Axis 1+`|(!`SELECT`&`Axis 7+`)",
+    "Main Stick/Left": "`Axis 0-`|(!`SELECT`&`Axis 6-`)",
+    "Main Stick/Right": "`Axis 0+`|(!`SELECT`&`Axis 6+`)",
+    "C-Stick/Up": "`Axis 4-`",
+    "C-Stick/Down": "`Axis 4+`",
+    "C-Stick/Left": "`Axis 3-`",
+    "C-Stick/Right": "`Axis 3+`",
+    "Triggers/L": "`Full Axis 2+`",
+    "Triggers/R": "`Full Axis 5+`|`TL`",
+    "Triggers/L-Analog": "`Full Axis 2+`",
+    "Triggers/R-Analog": "`Full Axis 5+`|`TL`",
+    "D-Pad/Up": "`SELECT`&`Axis 7-`",
+    "D-Pad/Down": "`SELECT`&`Axis 7+`",
+    "D-Pad/Left": "`SELECT`&`Axis 6-`",
+    "D-Pad/Right": "`SELECT`&`Axis 6+`",
+}
+
+
+NOTES = {
+    "done": ("Dolphin is a part of CatosTV now",
+             "The one from the Store is gone. Its saves, settings and folders are in the new one."),
+    "runs": ("Close the Dolphin from the Store first",
+             "Then open Dolphin again: it brings over your saves."),
+    "full": ("The disk is too full for Dolphin",
+             "It needs room for a second copy of your saves before it can move them. Nothing is lost."),
+    "fault": ("Your saves could not be moved to the new Dolphin",
+              "Nothing is lost. To start without them, remove the old Dolphin in the Store."),
+}
+NOTES_ZH = {
+    "done": ("Dolphin 现在是 CatosTV 的一部分", "商店版已移除，存档、设置和文件夹都已转移到新版中。"),
+    "runs": ("请先关闭商店版 Dolphin", "然后再次打开 Dolphin，它会转移你的存档。"),
+    "full": ("磁盘空间不足，无法打开 Dolphin", "转移存档前需要为其副本腾出空间。没有任何数据丢失。"),
+    "fault": ("无法将存档转移到新版 Dolphin", "没有任何数据丢失。若要不带存档启动，请在商店中移除旧版 Dolphin。"),
+}
+
+
+class Moving(Exception):
+    """Why the old Dolphin stays where it is: for the log, and for the TV."""
+
+    def __init__(self, why, note="fault"):
+        super().__init__(why)
+        self.note = note
+
+
+def log(text):
+    print(f"catostv-dolphin: {text}", file=sys.stderr, flush=True)
+
+
+def tell(note):
+    chinese = False
+    with contextlib.suppress(OSError):
+        chinese = re.search(r"^lang *= *zh", (CONFIG / "catostv/ui.conf").read_text("utf-8", "replace"), re.M)
+    title, text = (NOTES_ZH if chinese else NOTES)[note]
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        subprocess.run(["notify-send", "-a", "CatosTV", "-t", "9000", title, text],
+                       timeout=5, check=False)
+
+
+# ------------------------------------------------------------------ settings
+
+def ini(path):
+    """Dolphin's and Qt's files as they are: names with capitals, `%` as is."""
+    c = configparser.RawConfigParser(
+        strict=False, delimiters=("=",), comment_prefixes=("#", ";"),
+        inline_comment_prefixes=None, allow_no_value=True, empty_lines_in_values=False)
+    c.optionxform = str
+    with contextlib.suppress(OSError):
+        c.read_string(path.read_text("utf-8", "surrogateescape"), str(path))
+    return c
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    new = path.with_name(path.name + ".new")
+    with open(new, "w", encoding="utf-8", errors="surrogateescape") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    new.replace(path)
+
+
+def put(path, settings, replace=False):
+    """Add what is not there yet, or replace it."""
+    try:
+        c = ini(path)
+    except configparser.Error as e:
+        return log(f"{path.name} is left as it is: {e}")
+    changed = False
+    for section, values in settings.items():
+        if not c.has_section(section):
+            c.add_section(section)
+        for key, value in values.items():
+            if c.get(section, key, fallback=None) != value and (replace or not c.has_option(section, key)):
+                c.set(section, key, value)
+                changed = True
+    if not changed:
+        return None
+    lines = []
+    for section in c.sections():
+        lines.append(f"[{section}]")
+        # Qt writes `key=value`, Dolphin reads either.
+        lines += [k if v is None else f"{k}={v}" for k, v in c.items(section)]
+        lines.append("")
+    return write(path, "\n".join(lines))
+
+
+def first_start():
+    """What a Dolphin on a TV starts with. Done once, whatever is there then."""
+    config = CONFIG / NAME
+    done = STATE / "dolphin-set-up"
+    if done.exists():
+        return
+    for file, settings in ON_A_TV.items():
+        put(config / file, settings)
+    # Whoever had another Dolphin used the remotes as something else there.
+    put(config / "WiimoteNew.ini", REMOTES["WiimoteNew.ini"], replace=True)
+    pads = config / "GCPadNew.ini"
+    if not pads.exists():
+        put(pads, {f"GCPad{n + 1}": {k: v.format(n=n) for k, v in PAD.items()} for n in range(4)})
+    folders = ini(config / "Dolphin.ini")
+    if not folders.get("General", "ISOPath0", fallback=None):
+        GAMES.mkdir(exist_ok=True)
+        put(config / "Dolphin.ini", {"General": {
+            "ISOPaths": "1", "ISOPath0": str(GAMES), "RecursiveISOPaths": "True"}}, replace=True)
+    write(done, "")
+
+
+def sensor_bar():
+    """Where Settings → Wii Remote says it is, as the Wii calls it."""
+    with contextlib.suppress(OSError):
+        text = (CONFIG / "catostv/wiimote.conf").read_text("utf-8", "replace")
+        if m := re.search(r"^bar *= *(above|below)$", text, re.M):
+            return {"SYSCONF.BT.BAR": "1" if m[1] == "above" else "0"}
+    return {}
+
+
+def size():
+    """Dolphin is made for a desk. On a TV it is drawn larger."""
+    try:
+        out = subprocess.run(["wlr-randr"], capture_output=True, text=True, timeout=3, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return 1.0
+    heights, now = [], 0
+    for line in out.splitlines():
+        if m := re.match(r" +\d+x(\d+) px.*current", line):
+            now = int(m[1])
+        elif m := re.match(r" +Scale: ([\d.]+)", line):
+            heights.append(now / max(float(m[1]), 0.1))
+    return min(max(round(max(heights, default=720) / 720 * 4) / 4, 1.0), 4.0)
+
+
+def start(args):
+    first_start()
+    options = []
+    for key, value in {**ALWAYS, **sensor_bar()}.items():
+        options += ["-C", f"{key}={value}"]
+    env = dict(os.environ, QT_SCALE_FACTOR=str(size()), QT_AUTO_SCREEN_SCALE_FACTOR="0")
+    for game in args[:1]:
+        options += ["-e", game]
+    os.execve(PROGRAM, [PROGRAM, *options], env)
+
+
+# ---------------------------------------------------- the one from the Store
+
+def files(folder):
+    """Everything below it: name → (kind, size or target)."""
+    found = {}
+    for at, folders, names in os.walk(folder):
+        for name in folders + names:
+            path = Path(at) / name
+            rel = str(path.relative_to(folder))
+            if path.is_symlink():
+                found[rel] = ("link", os.readlink(path))
+            elif path.is_dir():
+                found[rel] = ("folder", 0)
+            elif path.is_file():
+                found[rel] = ("file", path.stat().st_size)
+    return found
+
+
+def copy(old, new):
+    """A copy that is known to be the same and on the disk."""
+    if new.exists():
+        shutil.rmtree(new)
+    shutil.copytree(old, new, symlinks=True,
+                    ignore=lambda at, names: [n for n in names if not (Path(at) / n).is_symlink()
+                                              and not (Path(at) / n).is_dir() and not (Path(at) / n).is_file()])
+    os.sync()
+    there = files(new)
+    for name, what in files(old).items():
+        if there.get(name) != what:
+            raise Moving(f"{name} did not arrive")
+        if what[0] == "file" and not filecmp.cmp(old / name, new / name, shallow=False):
+            raise Moving(f"{name} arrived with other contents")
+
+
+def documents():
+    """Folders that the old one got through a file dialog have made-up names:
+    /run/user/1000/doc/1a2b3c4d/Games."""
+    try:
+        out = subprocess.run(["flatpak", "documents", "--columns=id,origin"],
+                             capture_output=True, text=True, timeout=20, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    pairs = (line.split("\t", 1) for line in out.splitlines() if "\t" in line)
+    return {i.strip(): path.strip() for i, path in pairs}
+
+
+def translate(folder, old):
+    """The settings name files by their whole path."""
+    places = {f"{old / 'data' / NAME}": f"{SHARE / NAME}", f"{old / 'config' / NAME}": f"{CONFIG / NAME}"}
+    real = documents()
+
+    def chosen(m):
+        path = real.get(m[1])
+        if path is None:
+            return m[0]
+        # The name after the number is the chosen folder's own.
+        return path
+
+    for file in folder.rglob("*.ini"):
+        if file.is_symlink() or not file.is_file():
+            continue
+        text = before = file.read_text("utf-8", "surrogateescape")
+        for a, b in places.items():
+            text = re.sub(re.escape(a) + r"(?=/|$)", lambda _, b=b: b, text, flags=re.M)
+        text = re.sub(r"/run/(?:user/\d+|flatpak)/doc/([0-9a-f]+)/[^/\n]+", chosen, text)
+        if text != before:
+            write(file, text)
+
+
+def installed():
+    return any((base / "app" / STORE_APP).is_dir() for base in
+               (SHARE / "flatpak", Path("/var/lib/flatpak")))
+
+
+def runs():
+    out = subprocess.run(["flatpak", "ps", "--columns=application"],
+                         capture_output=True, text=True, timeout=20, check=False).stdout
+    return STORE_APP in out.split()
+
+
+def move():
+    """Returns whether something was moved. Can be cut off anywhere."""
+    old = HOME / ".var/app" / STORE_APP
+    steps = [(CONFIG / NAME, old / "config" / NAME), (SHARE / NAME, old / "data" / NAME)]
+    copied = STATE / "dolphin-copied"
+    if not copied.exists():
+        if not installed():
+            return False
+        if runs():
+            raise Moving("it is running", "runs")
+        here = [(new, was) for new, was in steps if was.is_dir()]
+        if any(new.exists() for new, _ in steps):
+            raise Moving("there are saves of CatosTV's Dolphin already")
+        need = sum(w[1] for _, was in here for w in files(was).values() if w[0] == "file")
+        if here and shutil.disk_usage(HOME).free < need + RESERVE:
+            raise Moving("the disk is too full for a copy of its saves", "full")
+        for new, was in here:
+            new.parent.mkdir(parents=True, exist_ok=True)
+            copy(was, new.with_name(NAME + ".moving"))
+        if (config := CONFIG / (NAME + ".moving")).is_dir():
+            translate(config, old)
+        os.sync()
+        write(copied, "")
+    # From here on the copy counts.
+    for new, _ in steps:
+        moving = new.with_name(NAME + ".moving")
+        if moving.is_dir() and not new.exists():
+            moving.rename(new)
+    with contextlib.suppress(FileNotFoundError):
+        (STATE / "dolphin-set-up").unlink()
+    first_start()
+    os.sync()
+    if installed():
+        # Its own folder stays, as a second copy of the saves.
+        subprocess.run(["flatpak", "uninstall", "--user", "--noninteractive", "-y", STORE_APP],
+                       timeout=300, check=True, stdout=subprocess.DEVNULL)
+    copied.unlink()
+    return True
+
+
+def main(args):
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(RUNTIME / "catostv-dolphin.lock", "w") as lock:
+        # A start waits until everything is moved.
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            if move():
+                tell("done")
+        except (Moving, OSError, subprocess.SubprocessError, shutil.Error) as e:
+            log(f"the Dolphin from the Store stays: {e}")
+            # A start without the saves would look as if they were gone, and
+            # leave new ones in their place.
+            fresh = not any((folder / NAME).exists() for folder in (SHARE, CONFIG))
+            if args[:1] != ["--move"] and fresh:
+                tell(getattr(e, "note", "fault"))
+                return 1
+    if args[:1] != ["--move"]:
+        start(args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

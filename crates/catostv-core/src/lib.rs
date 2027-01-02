@@ -345,6 +345,51 @@ mod repo_consistency {
     }
 
     #[test]
+    fn lending_wii_remotes_is_a_helper_of_its_own() {
+        let units = "target-root/etc/systemd/system";
+        let socket = repo_file(&format!("{units}/catostv-wii-lend.socket"));
+        let at = format!("ListenStream={}\n", crate::wiimote::lend::SOCKET);
+        assert!(socket.contains(&at) && socket.contains("SocketUser=catostv\nSocketMode=0600"));
+        let service = repo_file(&format!("{units}/catostv-wii-lend@.service"));
+        let program = "usr/local/lib/catostv/wii-lend";
+        assert!(service.contains(&format!("ExecStart=/{program}\n")));
+        // It may load a driver and nothing else, and reaches nobody.
+        for line in [
+            "CapabilityBoundingSet=CAP_SYS_MODULE",
+            "NoNewPrivileges=yes",
+            "ProtectSystem=strict",
+            "ProtectHome=yes",
+            "PrivateNetwork=yes",
+        ] {
+            assert!(service.contains(&format!("\n{line}\n")), "{line}");
+        }
+        let setup = repo_file("target-root/usr/local/lib/catostv/post-install");
+        assert!(setup.contains(" catostv-wii-lend.socket "));
+        let test = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/wii-lend.py");
+        let out = std::process::Command::new("python3")
+            .args(["-I", "-B", test])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}");
+    }
+
+    #[test]
+    fn dolphin_starts_set_up_and_takes_over_from_the_one_of_the_store() {
+        let test = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/dolphin.py");
+        let out = std::process::Command::new("python3")
+            .args(["-I", "-B", test])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}");
+        // The controller it sets up is the one a Wii Remote makes.
+        let starter = repo_file("target-root/usr/local/bin/catostv-dolphin");
+        let pad = format!("evdev/{{n}}/{}\"", crate::cursor::WII_PAD_NAME);
+        assert!(starter.contains(&pad));
+    }
+
+    #[test]
     fn a_release_says_which_edition_it_is() {
         // Without this line a release of the original, or of a fork of this
         // one, could replace what is on a TV.

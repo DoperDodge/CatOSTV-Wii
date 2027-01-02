@@ -377,9 +377,15 @@ impl UiPrefs {
                 "pad_nintendo_device" if !v.is_empty() && v.len() <= 128 => {
                     p.pad_nintendo_devices.push(v.to_string())
                 }
-                "app" if !v.is_empty() && v.len() <= 256 => p.app_order.push(v.to_string()),
+                "app" if !v.is_empty() && v.len() <= 256 => {
+                    let id = crate::apps::now_called(v);
+                    if !p.app_order.iter().any(|a| a == id) {
+                        p.app_order.push(id.to_string());
+                    }
+                }
                 "hidden_pin_hash" => p.hidden_pin_hash = Some(v.to_owned()),
                 "hidden_app" if !v.is_empty() && v.len() <= 256 => {
+                    let v = crate::apps::now_called(v);
                     if !p.hidden_apps.iter().any(|id| id == v) {
                         p.hidden_apps.push(v.to_string());
                     }

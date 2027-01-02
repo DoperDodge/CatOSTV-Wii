@@ -34,6 +34,9 @@ supervise() {
 supervise wlfilter 2 /usr/local/bin/catostv-wlfilter
 # The TV interface. "Restart the interface" exits it; it comes back here.
 supervise shell 1 env CATOSTV_RENDERER="${CATOSTV_RENDERER:-glow}" /usr/local/bin/catostv-shell
+# The Dolphin from the Store moves into CatosTV's own, once and where there is
+# one.
+(sleep 20; nice catostv-dolphin --move) >>"$STATE/dolphin.log" 2>&1 &
 # The Wii Remotes' hands, over every app.
 supervise overlay 2 /usr/local/bin/catostv-overlay
 # Escape gesture: Back ×3 or hold Back inside an app → CatosTV Home.

@@ -64,6 +64,7 @@ fn aliases(program: &str) -> &'static [&'static str] {
         "moonlight" => &["moonlight", "com.moonlight_stream.Moonlight"],
         "steam" => &["steam"],
         "kodi" => &["kodi"],
+        "catostv-dolphin" => &["dolphin-emu"],
         _ => &[],
     }
 }

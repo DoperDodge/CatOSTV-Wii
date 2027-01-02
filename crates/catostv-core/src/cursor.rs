@@ -136,6 +136,8 @@ impl Told {
 pub fn starts_on(app: &crate::apps::AppEntry) -> bool {
     let app_id = match &app.source {
         crate::apps::AppSource::Website { .. } => return true,
+        // Its menus. (A game in it gets no mouse: the shell sees to that.)
+        crate::apps::AppSource::Configured => return app.command == crate::apps::DOLPHIN,
         crate::apps::AppSource::Flatpak { app_id } => app_id,
         _ => return false,
     };

@@ -183,12 +183,6 @@ pub const CURATED: &[CuratedApp] = &[
         "Play",
     ),
     c(
-        "org.DolphinEmu.dolphin-emu",
-        "Dolphin",
-        "GameCube and Wii games",
-        "Play",
-    ),
-    c(
         "org.ppsspp.PPSSPP",
         "PPSSPP",
         "PlayStation Portable games",
@@ -323,7 +317,7 @@ pub fn parse_search(text: &str) -> Vec<StoreApp> {
         }
         let c = cells(line);
         let id = c[0].clone();
-        if !is_valid_app_id(&id) || is_addon_id(&id) {
+        if !is_valid_app_id(&id) || is_addon_id(&id) || id == OWN_DOLPHIN {
             continue;
         }
         let get = |i: usize| c.get(i).cloned().unwrap_or_default();
@@ -379,6 +373,10 @@ pub fn search_cmd(query: &str) -> Result<Cmd> {
         ])
         .timeout(SEARCH_TIMEOUT))
 }
+
+/// A part of CatosTV ([`crate::apps::DOLPHIN`]). A second one would share
+/// neither saves nor the Wii Remotes with it, so the Store doesn't show it.
+const OWN_DOLPHIN: &str = "org.DolphinEmu.dolphin-emu";
 
 /// Search Flathub (and any other configured remote). Results containing
 /// [`REMOTE`] come first, otherwise flatpak's relevance order is kept.

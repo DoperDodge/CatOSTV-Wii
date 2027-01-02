@@ -337,14 +337,19 @@ too.
     sign-in. Did Home come up in between, and how long did it take? The small windows
     should keep their own size in the middle, on a plain dark background. Try their X by
     hand.
-17. **Running programs**: Recents → *All programs*, with Steam, a browser and an Android
+17. **An old game**: the Command & Conquer that was too small, full screen by its own
+    settings first, then in a window if it has that. Is it as high as the TV, in the
+    middle, and not stretched? Does the mouse, or the hand, point where it should? In a
+    window, try *Enlarge* in Quick settings. Write down which one it is, and which Proton
+    runs it (in Steam: the game's *Properties* → *Compatibility*).
+18. **Running programs**: Recents → *All programs*, with Steam, a browser and an Android
     app open. Is everything there under its own name? Close one, stop another.
-18. **Let it rest** on the table, once pointing at the bar. The hand should leave after
+19. **Let it rest** on the table, once pointing at the bar. The hand should leave after
     about ten seconds, and the remote switch itself off after 15 minutes. Press a button.
-19. **Sleep** and wake the TV, then restart it. One button press should be enough
+20. **Sleep** and wake the TV, then restart it. One button press should be enough
     each time.
-20. **The others**: keyboard, controller, phone remote, the TV's own remote.
-21. **Another resolution**: Settings → Display, with 4K if the screen has it.
+21. **The others**: keyboard, controller, phone remote, the TV's own remote.
+22. **Another resolution**: Settings → Display, with 4K if the screen has it.
 
 Then write down:
 
@@ -427,13 +432,36 @@ Store app listed twice. A code review found eleven more, which are fixed and hav
 worst: a game that came up late could be taken for another app for good, and a film from a
 hidden app could go on behind the PIN.
 
+### Old games
+
+"Command & Conquer isn't sized well on the TV at all": about 1024×768, near the top left.
+No such game can be had here. What follows was tried with a real SDL 2 program, and with a
+small Windows program in the real Proton (GE-Proton11-20), which do what such games do.
+
+| What | Result |
+| --- | --- |
+| A Windows game full screen at 1024×768, with GDI, DirectDraw or Direct3D 9 | Proton makes it as high as the TV by itself, in the middle and in its shape |
+| A Windows game in a window of that one size | In the first build the compositor stretched the window, and the game went on drawing 1024×768 at its top left: just what the photo of the TV shows. Now it keeps its size, in the middle, with a title. |
+| *Enlarge* for that one | Proton 11 makes its windows smaller by as much as the display is drawn larger, so nothing is won. CatosTV notices it within half a second, gives the game its size back and says what to do instead. With a Wine that doesn't do so, the game is as high as the TV, and stays that way. |
+| A game for Linux that asks for 1024×768, by way of X11 | At the top left before. Now as high as the TV, in the middle, in its shape. So are 640×480, 1280×720, a 4K TV and a 1366×768 one. |
+| The same by way of Wayland, which SDL prefers here | SDL enlarged it, but stretched it to the TV's shape. It keeps its own now. |
+| Quick settings over it, *Home*, another app, back, *Enlarge* off and on | Only the game is drawn larger, everything else as usual. The choice is kept. |
+| It changes between a window and full screen | It follows |
+| The hand and the keyboard over it, by hand | As large as always, and A presses where it points |
+| Firefox behind it | It fills the TV again afterwards. (At first it came back too small: the compositor forgets the size of a hidden window.) |
+| CatosTV is killed while a game is enlarged | It starts in its usual size |
+
 ### Still open
 
 - All of it on a real TV, with real remotes, a real graphics card and real sign-in pages.
+- Old games: which Command & Conquer it was, and whether it ran in a window. With the
+  newest Proton a game in a window stays small; `gamescope` could enlarge it, but doesn't
+  run here. Very old games for Linux that take the screen without asking the compositor
+  stay as they are.
 - Steam after the sign-in, games out of it, and whether a second press on its tile brings its
   window back from the tray.
-- A window that changes its one size later isn't put in the middle again. A small window that
-  opens over an app fills the screen for a moment first.
+- A window that changes its one size later isn't put in the middle again, unless it is a
+  game's. A small window that opens over an app fills the screen for a moment first.
 - Which app has opened a window is certain for X11 programs, such as Steam and most games. For
   Wayland programs it is a guess: the one that was in front, or was started last.
 - While a Wii hand is there, CatosTV can't tell that a window was closed with the keyboard.

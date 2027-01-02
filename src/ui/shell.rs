@@ -3178,6 +3178,7 @@ pub(super) fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
                     name: tr("App"),
                     mouse: None,
                     keyboard: false,
+                    larger: None,
                 });
                 c.text(
                     870.0,
@@ -3196,6 +3197,7 @@ pub(super) fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
                     let (icon, label_, on) = match item {
                         QuickAppItem::Mouse => ("pointer", "Mouse", app.mouse == Some(true)),
                         QuickAppItem::Keyboard => ("keyboard", "Keyboard", false),
+                        QuickAppItem::Larger => ("expand", "Enlarge", app.larger == Some(true)),
                         QuickAppItem::Close => ("close", "Close", false),
                     };
                     let label = tr(label_);

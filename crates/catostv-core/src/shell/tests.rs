@@ -1671,6 +1671,7 @@ fn a_click_on_the_volume_in_quick_settings_sets_it() {
             name: "FreeTube".into(),
             mouse: Some(false),
             keyboard: true,
+            larger: None,
         });
         s.open_quick(over_app);
         let row = s.quick_offset() + QUICK_ITEMS.len();
@@ -1762,6 +1763,7 @@ fn quick_settings_over_an_app_return_to_it() {
         name: "Catfyn".into(),
         mouse: None,
         keyboard: false,
+        larger: None,
     });
     s.open_quick(true);
     assert!(matches!(s.overlay(), Some(Overlay::Quick { index: 1 })));
@@ -1781,6 +1783,7 @@ fn quick_settings_over_an_app_return_to_it() {
         name: "Jellyfin".into(),
         mouse: None,
         keyboard: true,
+        larger: None,
     });
     s.open_quick(true);
     assert_eq!(s.quick_offset(), 2);
@@ -1793,6 +1796,7 @@ fn quick_settings_over_an_app_return_to_it() {
         name: "FreeTube".into(),
         mouse: Some(false),
         keyboard: true,
+        larger: None,
     });
     s.open_quick(true);
     assert_eq!(s.quick_offset(), 3);
@@ -1817,6 +1821,16 @@ fn quick_settings_over_an_app_return_to_it() {
         press(&mut s, &f, &[Up, Right, Right, Ok]),
         vec![Effect::AppWindow(crate::toplevel::WindowAction::Close)]
     );
+    // A game's picture can be as large as the TV, or as it is.
+    for on in [false, true] {
+        s.quick_app.as_mut().unwrap().larger = Some(on);
+        s.open_quick(true);
+        assert_eq!(s.quick_offset(), 4);
+        assert_eq!(
+            press(&mut s, &f, &[Up, Right, Right, Ok]),
+            vec![Effect::AppLarger(!on), Effect::ReturnToApp]
+        );
+    }
     // Opened inside CatosTV: Back just closes it, the page stays.
     s.page = Page::Apps;
     s.open_quick(false);

@@ -12,9 +12,8 @@ use crate::backdrop::{self, Backdrop};
 use crate::error::{Error, Result};
 use crate::toplevel::MANAGER_INTERFACE;
 use crate::wayland::{Arg, Conn, connect, rd_str, rd_u32, rd_u32_array};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
 
 // zwlr_foreign_toplevel_handle_v1, its `state` values.
 const MAXIMIZED: u32 = 0;
@@ -224,14 +223,6 @@ impl Windows {
         Ok(std::mem::take(&mut self.list.changed))
     }
 
-    /// … or wait for it, at most this long.
-    pub fn wait(&mut self, most: Duration) -> Result<bool> {
-        if !self.list.changed {
-            crate::wait::readable(&[self.conn.as_fd().as_raw_fd()], Some(most))?;
-        }
-        self.update()
-    }
-
     /// Do that to window `id`. `Ok(false)`: it is gone.
     pub fn act(&mut self, id: u64, act: Act) -> Result<bool> {
         let Some(e) = self.list.all.iter().find(|e| e.now.id == id) else {
@@ -291,6 +282,7 @@ mod tests {
     use crate::wayland::fake::{Fake, pair};
     use crate::wayland::{DISPLAY, REGISTRY};
     use std::thread;
+    use std::time::Duration;
 
     const SEAT: u32 = 4;
     const MANAGER: u32 = 5;
@@ -589,16 +581,17 @@ mod tests {
     }
 
     #[test]
-    fn waiting_ends_as_soon_as_something_happens() {
-        let (mut w, mut fake) = two();
-        assert!(!w.wait(Duration::from_millis(10)).unwrap());
-        let run = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(30));
-            fake.state(A, &[ACTIVATED]);
-            fake
-        });
-        assert!(w.wait(Duration::from_secs(5)).unwrap());
-        drop(run.join().unwrap());
-        assert!(w.wait(Duration::from_secs(5)).is_err(), "it has hung up");
+    fn a_compositor_that_hangs_up_is_noticed() {
+        let (mut w, fake) = two();
+        assert!(!w.update().unwrap(), "nothing has happened");
+        drop(fake);
+        // (A program that another test starts may hold on to it for a moment.)
+        for _ in 0..500 {
+            if w.update().is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("it has hung up");
     }
 }

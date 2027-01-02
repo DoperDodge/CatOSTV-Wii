@@ -132,6 +132,10 @@ pub struct UiPrefs {
     /// Mouse mode chosen per app (app id, on) in the Control Center; apps
     /// not listed follow `cursor::starts_on`.
     pub mouse_apps: Vec<(String, bool)>,
+    /// Games and other X11 programs (by [`crate::desk::stranger`]) whose
+    /// picture is to be as large as the TV, or not. For others
+    /// [`crate::desk`] knows.
+    pub larger_apps: Vec<(String, bool)>,
     /// Streaming services' websites added in the Store.
     pub websites: Vec<Website>,
     /// Settings → Navigation & controllers → Key Mapper: remote key code → action.
@@ -218,6 +222,7 @@ impl Default for UiPrefs {
             hidden_pin_hash: None,
             home_background: DEFAULT_HOME_BACKGROUND.into(),
             mouse_apps: Vec::new(),
+            larger_apps: Vec::new(),
             websites: Vec::new(),
             key_map: BTreeMap::new(),
         }
@@ -253,6 +258,18 @@ pub fn cycle_accent(name: &str, delta: i32) -> &'static str {
 
 pub fn accent_label(name: &str) -> &'static str {
     ACCENTS[accent_index(name)].1
+}
+
+/// What was chosen for an app: `org.videolan.VLC off`.
+fn chosen(v: &str) -> Option<(&str, bool)> {
+    let (id, on) = v.rsplit_once(' ')?;
+    let id = id.trim();
+    let on = match on {
+        "on" => true,
+        "off" => false,
+        _ => return None,
+    };
+    (!id.is_empty() && id.len() <= 256).then_some((id, on))
 }
 
 impl UiPrefs {
@@ -299,6 +316,11 @@ impl UiPrefs {
     pub fn set_mouse_choice(&mut self, id: &str, on: bool) {
         self.mouse_apps.retain(|(a, _)| a != id);
         self.mouse_apps.push((id.to_string(), on));
+    }
+
+    pub fn set_larger(&mut self, name: &str, on: bool) {
+        self.larger_apps.retain(|(a, _)| a != name);
+        self.larger_apps.push((name.to_string(), on));
     }
 
     pub fn website(&self, service: &str) -> Option<&Website> {
@@ -352,12 +374,13 @@ impl UiPrefs {
                     }
                 }
                 "mouse_app" => {
-                    if let Some((id, on)) = v.rsplit_once(' ')
-                        && !id.trim().is_empty()
-                        && id.len() <= 256
-                        && (on == "on" || on == "off")
-                    {
-                        p.set_mouse_choice(id.trim(), on == "on");
+                    if let Some((id, on)) = chosen(v) {
+                        p.set_mouse_choice(id, on);
+                    }
+                }
+                "larger_app" => {
+                    if let Some((name, on)) = chosen(v) {
+                        p.set_larger(name, on);
                     }
                 }
                 "website" => {
@@ -452,12 +475,15 @@ impl UiPrefs {
             let id: String = id.chars().filter(|c| !c.is_control()).collect();
             s.push_str(&format!("hidden_app = {id}\n"));
         }
-        for (id, on) in &self.mouse_apps {
-            let id: String = id.chars().filter(|c| !c.is_control()).collect();
-            s.push_str(&format!(
-                "mouse_app = {id} {}\n",
-                if *on { "on" } else { "off" }
-            ));
+        for (key, apps) in [
+            ("mouse_app", &self.mouse_apps),
+            ("larger_app", &self.larger_apps),
+        ] {
+            for (id, on) in apps {
+                let id: String = id.chars().filter(|c| !c.is_control()).collect();
+                let on = if *on { "on" } else { "off" };
+                s.push_str(&format!("{key} = {id} {on}\n"));
+            }
         }
         for site in &self.websites {
             s.push_str(&format!("website = {}\n", site.conf()));
@@ -575,6 +601,19 @@ mod tests {
     }
 
     #[test]
+    fn a_games_picture_is_as_it_was_chosen() {
+        let mut p = UiPrefs::default();
+        p.set_larger("window:ra3.exe", true);
+        p.set_larger("window:red-alert", true);
+        p.set_larger("window:ra3.exe", false);
+        let back = UiPrefs::from_conf(&p.to_conf());
+        let is = |name: &str, on| (name.to_string(), on);
+        let all = [is("window:red-alert", true), is("window:ra3.exe", false)];
+        assert_eq!(back.larger_apps, all);
+        assert!(back.mouse_apps.is_empty());
+    }
+
+    #[test]
     fn round_trip_and_junk() {
         assert_eq!(UiPrefs::from_conf("accent = teal\n").theme, Theme::Glassy);
         assert_eq!(UiPrefs::from_conf("theme = unknown\n").theme, Theme::Glassy);
@@ -604,6 +643,7 @@ mod tests {
             hidden_pin_hash: Some("$argon2id$v=19$test".into()),
             home_background: "photos".into(),
             mouse_apps: vec![("io.freetubeapp.FreeTube".into(), true)],
+            larger_apps: vec![("window:ra3.exe".into(), false)],
             websites: vec![
                 Website {
                     id: "netflix".into(),

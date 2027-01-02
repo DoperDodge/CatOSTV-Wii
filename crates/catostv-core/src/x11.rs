@@ -7,8 +7,8 @@
 //!   left behind.
 //! * Their windows ([`windows`]): which process one belongs to, whether its
 //!   size may be changed, and what it says it is. The compositor passes none
-//!   of that on. And only an X11 program can say where one of them should be
-//!   ([`put`]).
+//!   of that on, and not that a game has asked for another resolution. Only an
+//!   X11 program can say where one of them should be ([`put`]).
 //!
 //! Just enough of the X11 protocol for that, without a library.
 
@@ -128,6 +128,11 @@ pub struct Window {
     pub app: Option<String>,
     /// The one size it is made for.
     pub fixed: Option<(i32, i32)>,
+    /// The resolution it has asked for. The TV keeps its own: Xwayland lets
+    /// only this program believe it.
+    pub switched: Option<(i32, i32)>,
+    /// A game, going by its name or its process.
+    pub game: bool,
     /// Older programs don't say.
     pub kind: Option<Kind>,
     /// It belongs to another window.
@@ -142,24 +147,60 @@ pub struct Window {
 /// The windows there are now, the oldest first. Only while the server runs
 /// ([`is_running`]).
 pub fn windows() -> Result<Vec<Window>> {
-    let mut all = windows_on(connect()?)?;
+    look(None)
+}
+
+/// One of them, as it is now. `None`: it is gone.
+pub fn window(id: u32) -> Result<Option<Window>> {
+    Ok(look(Some(id))?.pop())
+}
+
+fn look(only: Option<u32>) -> Result<Vec<Window>> {
+    let mut all = windows_on(connect()?, only)?;
     for w in &mut all {
         w.app = w.pid.and_then(programs::mark);
+        let of_steam = || w.pid.is_some_and(programs::is_of_steam);
+        let program = w.pid.and_then(programs::name).unwrap_or_default();
+        let before = comes_before(&w.title) || comes_before(&program);
+        w.game = !before && (is_wines(&w.class) || of_steam());
     }
     Ok(all)
 }
 
-/// Move a window, as the program it belongs to would. The compositor has the
-/// last word.
-pub fn put(window: u32, x: i32, y: i32) -> Result<()> {
-    put_on(connect()?, window, x, y)
+/// Wine calls a window what its program is called. Steam's Proton, which is
+/// Wine, calls it after the game's number.
+pub fn is_wines(class: &str) -> bool {
+    let class = class.to_ascii_lowercase();
+    class.starts_with("steam_app_") || class.ends_with(".exe")
 }
 
-fn put_on(s: UnixStream, window: u32, x: i32, y: i32) -> Result<()> {
+/// Many games have a small program that comes before them. If the TV seems
+/// smaller while that one is there, the game believes it, too.
+fn comes_before(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["launch", "setup", "install", "config", "crash"]
+        .iter()
+        .any(|word| name.contains(word))
+}
+
+/// Give a window its place, and its size (`sized`), as the program it belongs
+/// to would. The compositor has the last word.
+pub fn put(window: u32, at: Area, sized: bool) -> Result<()> {
+    put_on(connect()?, window, at, sized)
+}
+
+fn put_on(s: UnixStream, window: u32, at: Area, sized: bool) -> Result<()> {
     let mut server = Server::on(s)?;
-    // Which values follow: the first two, x and y.
-    let mut ask = vec![CONFIGURE_WINDOW, 0, 5, 0];
-    for n in [window, 0b11, x as u32, y as u32] {
+    // Which values follow: x and y, and then width and height.
+    let (which, values) = match sized {
+        true => (0b1111, vec![at.x, at.y, at.w, at.h]),
+        false => (0b11, vec![at.x, at.y]),
+    };
+    let mut ask = vec![CONFIGURE_WINDOW, 0, 3 + values.len() as u8, 0];
+    for n in [window, which] {
+        ask.extend(n.to_le_bytes());
+    }
+    for n in values {
         ask.extend(n.to_le_bytes());
     }
     // It only answers if that went wrong; this one it always does.
@@ -167,16 +208,20 @@ fn put_on(s: UnixStream, window: u32, x: i32, y: i32) -> Result<()> {
     server.ask(&ask).map(drop)
 }
 
-fn windows_on(s: UnixStream) -> Result<Vec<Window>> {
+fn windows_on(s: UnixStream, only: Option<u32>) -> Result<Vec<Window>> {
     let mut x = Server::on(s)?;
     let list = x.atom("_NET_CLIENT_LIST")?;
     let name = x.atom("_NET_WM_NAME")?;
     let kind = x.atom("_NET_WM_WINDOW_TYPE")?;
     let frame = x.atom("_MOTIF_WM_HINTS")?;
+    let switched = x.atom("_XWAYLAND_RANDR_EMU_MONITOR_RECTS")?;
     // (Without it nothing is said about processes.)
     let resources = x.extension("X-Resource").ok();
     let screens = x.screens()?;
-    let all = numbers(&x.property(x.root, list)?);
+    let all = match only {
+        Some(id) => vec![id],
+        None => numbers(&x.property(x.root, list)?),
+    };
     let mut found = Vec::new();
     for id in all {
         // One that is gone by now is an error, and no window any more.
@@ -198,6 +243,12 @@ fn windows_on(s: UnixStream) -> Result<Vec<Window>> {
                 pid: resources.and_then(|r| x.process(r, id).ok().flatten()),
                 app: None,
                 fixed: fixed(&hints),
+                // Where it is, and how large, for each display.
+                switched: match numbers(&x.property(id, switched)?)[..] {
+                    [_, _, w, h, ..] if w > 0 && h > 0 => Some((w as i32, h as i32)),
+                    _ => None,
+                },
+                game: false,
                 // The one it would like best comes first.
                 kind: kinds.iter().find_map(|k| called(&x.name(*k).ok()?)),
                 belongs: numbers(&x.property(id, WM_TRANSIENT_FOR)?)
@@ -521,7 +572,8 @@ mod tests {
     /// Windows, as Steam, an old game and an installer have them.
     #[test]
     fn windows_say_what_they_are() {
-        const NAMES: [&str; 8] = [
+        const NAMES: [&str; 9] = [
+            "_XWAYLAND_RANDR_EMU_MONITOR_RECTS",
             "_MOTIF_WM_HINTS",
             "_NET_CLIENT_LIST",
             "_NET_WM_NAME",
@@ -563,6 +615,9 @@ mod tests {
             (8, WM_CLASS) => text("game.exe\0game.exe\0"),
             (8, WM_NAME) => text("Red Alert\0"),
             (8, WM_NORMAL_HINTS) => hints(0x30, [640, 480], [0, 0]),
+            (8, n) if n == atom("_XWAYLAND_RANDR_EMU_MONITOR_RECTS") => {
+                words(&[0, 0, 640, 480, 1920, 0, 640, 480])
+            }
             (10, n) if n == atom("_NET_WM_WINDOW_TYPE") => words(&[
                 atom("_NET_WM_WINDOW_TYPE_DIALOG"),
                 atom("_NET_WM_WINDOW_TYPE_NORMAL"),
@@ -643,7 +698,7 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         });
-        let found = windows_on(ours).unwrap();
+        let found = windows_on(ours, None).unwrap();
         let area = |x, y, w, h| Area { x, y, w, h };
         let (tv, laptop) = (area(0, 0, 1920, 1080), area(-1366, 0, 1366, 768));
         let steam = Window {
@@ -654,15 +709,15 @@ mod tests {
             app: None,
             fixed: Some((700, 440)),
             kind: Some(Kind::Normal),
-            belongs: false,
-            titled: false,
             at: tv,
             screen: tv,
+            ..Window::default()
         };
         let game = Window {
             id: 8,
             class: "game.exe".into(),
             title: "Red Alert".into(),
+            switched: Some((640, 480)),
             titled: true,
             at: area(-1366, 0, 640, 480),
             screen: laptop,
@@ -688,6 +743,56 @@ mod tests {
         run.join().unwrap();
     }
 
+    /// Only the one that was asked for is looked at.
+    #[test]
+    fn one_window_says_what_it_is_now() {
+        let (ours, run) = serve(move |asks| match (asks[0], asks[1]) {
+            (QUERY_EXTENSION, _) => says(&[u32::from_le_bytes([1, 139, 0, 0])], &[]),
+            (139, RANDR_MONITORS) => says(&[0, 0, 0], &[]),
+            (GET_PROPERTY, _) => {
+                let window = number(asks, 4).unwrap();
+                assert_eq!(window, 8, "nothing else");
+                let mut a = says(&[1, 0, 4], b"game");
+                a[1] = 8;
+                a
+            }
+            _ => says(&[0], &[]),
+        });
+        let found = windows_on(ours, Some(8)).unwrap();
+        assert_eq!(found.iter().map(|w| w.id).collect::<Vec<_>>(), [8]);
+        run.join().unwrap();
+    }
+
+    #[test]
+    fn games_are_known_by_what_their_windows_are_called() {
+        for game in [
+            "steam_app_2229830",
+            "RA3.exe",
+            "game.EXE",
+            "steam_app_default",
+        ] {
+            assert!(is_wines(game), "{game}");
+        }
+        for other in ["steam", "steamwebhelper", "", "exe", "Minecraft* 1.21.4"] {
+            assert!(!is_wines(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn what_comes_before_a_game_is_none() {
+        for name in [
+            "REDlauncher.exe",
+            "Paradox Launcher",
+            "SETUP.EXE",
+            "RA2 Config",
+        ] {
+            assert!(comes_before(name), "{name}");
+        }
+        for name in ["", "RA3.exe", "Command & Conquer™ Generals", "cncs105.dll"] {
+            assert!(!comes_before(name), "{name}");
+        }
+    }
+
     #[test]
     fn an_answer_that_comes_too_late_is_no_answer_to_the_next_question() {
         for late in [true, false] {
@@ -711,7 +816,7 @@ mod tests {
                 _ => says(&[1], &[]),
             });
             // One window, and nobody knows in time what its process is.
-            assert_eq!(windows_on(ours).is_err(), late);
+            assert_eq!(windows_on(ours, None).is_err(), late);
             run.join().unwrap();
         }
     }
@@ -730,17 +835,33 @@ mod tests {
             })
         };
         let (ours, run) = answers(0);
-        put_on(ours, 0x140_0036, 290, -5).unwrap();
+        let at = Area {
+            x: 290,
+            y: -5,
+            w: 1024,
+            h: 768,
+        };
+        put_on(ours, 0x140_0036, at, true).unwrap();
         let asked = run.join().unwrap();
         let numbers = |i: usize| number(&asked[1], 4 * i).unwrap();
-        assert_eq!(asked[1][..4], [12, 0, 5, 0]);
+        assert_eq!(asked[1][..4], [12, 0, 7, 0]);
         assert_eq!(
-            [1, 2, 3, 4].map(numbers),
-            [0x140_0036, 3, 290, -5i32 as u32]
+            [1, 2, 3, 4, 5, 6].map(numbers),
+            [0x140_0036, 15, 290, -5i32 as u32, 1024, 768]
+        );
+        // It keeps the size it has.
+        let (ours, run) = answers(0);
+        put_on(ours, 0x140_0036, at, false).unwrap();
+        let asked = run.join().unwrap();
+        assert_eq!(asked[1].len(), 20);
+        let numbers = |i: usize| number(&asked[1], 4 * i).unwrap();
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(numbers),
+            [0x5_000c, 0x140_0036, 3, 290, -5i32 as u32]
         );
         // It has closed meanwhile.
         let (ours, run) = answers(3);
-        assert!(put_on(ours, 7, 0, 0).is_err());
+        assert!(put_on(ours, 7, Area::default(), true).is_err());
         run.join().unwrap();
     }
 

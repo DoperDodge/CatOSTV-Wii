@@ -28,6 +28,10 @@
 //! |                 | `wlpointer` (moves the pointer), `overlay` (pictures  |
 //! |                 | over the apps), `outputs`, `fdpass`, `idle` (input   |
 //! |                 | after a quiet while)                                 |
+//! | Windows         | `windows` (the compositor's list), `x11` (what        |
+//! |                 | Xwayland knows), `desk` (whose each one is, and how   |
+//! |                 | large), `zoom`, `heads` (old games as large as the    |
+//! |                 | TV)                                                  |
 //! | Devices         | `display` (wlr-randr), `cec` (HDMI-CEC → keys)       |
 //! | IPC             | `ipc` (compositor shortcuts → shell), `hands` (Wii   |
 //! |                 | Remotes → overlay)                                   |
@@ -94,6 +98,7 @@ pub mod brightness;
 pub mod cec;
 pub mod compositor;
 pub mod display;
+pub mod heads;
 pub mod idle;
 pub mod net;
 pub mod opening;
@@ -115,6 +120,7 @@ pub mod windows;
 pub mod wlfilter;
 pub mod wlpointer;
 pub mod x11;
+pub mod zoom;
 
 pub mod hands;
 pub mod ipc;

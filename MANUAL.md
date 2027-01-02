@@ -109,6 +109,21 @@ sign-in, for example), keeps its own, in the middle. With a Wii Remote or a mous
 you can close it with the **X** above it and move it by its title; otherwise close
 it in Recents or with **Close** in Quick settings.
 
+### Old games
+
+A game made for 640×480 or 1024×768 is drawn as large as the TV, in the middle, and
+keeps its shape. **Enlarge** in Quick settings, while the game is open, turns that on or
+off for it, and CatosTV remembers your choice. It is also there for other programs that
+fill only a corner of the TV.
+
+- **Windows games from Steam:** choose full screen in the game's own settings. Proton,
+  the part of Steam that runs them, then makes them as large as the TV. One that runs
+  in a window stays small, in the middle. You can try *Enlarge* there as well: if it
+  doesn't work with this game, CatosTV puts everything back and says so the next time
+  you open Quick settings.
+- While a game is enlarged, its own list of resolutions ends at the one it has. To give
+  it a higher one, turn *Enlarge* off first.
+
 ---
 
 ## The on-screen keyboard
@@ -415,6 +430,7 @@ first: otherwise anyone on your network can log in as administrator.
 | Black screen after choosing *Install* | Wait for the CatosTV start-up screen; if it never comes, use *Install with basic graphics*. |
 | No picture after installing on an NVIDIA card | Reinstall with *Install with the open-source NVIDIA driver*. |
 | The edges of the picture are cut off | Settings → Display → *Picture fit*. |
+| A game is small, or sits in a corner | Choose full screen in the game's own settings, or try [*Enlarge*](#old-games) in Quick settings. |
 | No sound over HDMI | Settings → Sound → choose the HDMI output, or turn on *Use TV speakers (HDMI)*. |
 | An app froze | Press Home, then close it in Recents. If it stays, choose *All programs* there, the app, and *Stop at once*. |
 | CatosTV itself is stuck | Settings → Debug → *Restart the interface*, or Quick settings → Power → Restart. |

@@ -83,10 +83,34 @@ pub fn mark(pid: u32) -> Option<String> {
 }
 
 fn marked(environ: &[u8]) -> Option<String> {
-    const KEY: &[u8] = b"CATOSTV_APP_ID=";
-    let mut vars = environ.split(|b| *b == 0);
-    let id = vars.find_map(|var| var.strip_prefix(KEY).filter(|id| !id.is_empty()))?;
+    let id = var(environ, b"CATOSTV_APP_ID=").filter(|id| !id.is_empty())?;
     Some(String::from_utf8_lossy(id).into_owned())
+}
+
+fn var<'a>(environ: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let mut vars = environ.split(|b| *b == 0);
+    vars.find_map(|var| var.strip_prefix(key))
+}
+
+/// The program's own name. (Wine's have a path of Windows.)
+pub fn name(pid: u32) -> Option<String> {
+    named(&std::fs::read(format!("/proc/{pid}/cmdline")).ok()?)
+}
+
+fn named(cmdline: &[u8]) -> Option<String> {
+    let first = cmdline.split(|b| *b == 0).next()?;
+    let name = first.rsplit(|b| b"/\\".contains(b)).next()?;
+    (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
+}
+
+/// Steam has started this process as a game: it says which one.
+pub fn is_of_steam(pid: u32) -> bool {
+    let environ = std::fs::read(format!("/proc/{pid}/environ"));
+    environ.is_ok_and(|e| a_game(&e))
+}
+
+fn a_game(environ: &[u8]) -> bool {
+    var(environ, b"SteamAppId=").is_some_and(|n| !n.is_empty() && n != b"0")
 }
 
 /// The app that carries this process along, or an Android package named by its
@@ -300,6 +324,25 @@ mod tests {
         // 300 of 2048 pages are shared with others.
         assert_eq!(parse_statm_pages("123456 2048 300 1 0 9000 0"), Some(1748));
         assert_eq!(parse_statm_pages("9 2"), None);
+    }
+
+    #[test]
+    fn steams_games_say_so() {
+        let game = |environ: &str| a_game(environ.replace(' ', "\0").as_bytes());
+        assert!(game("HOME=/home/a SteamAppId=2229830 SteamGameId=2229830"));
+        // (Steam's own programs, and one of another app.)
+        for other in ["", "SteamAppId=", "SteamAppId=0", "NoSteamAppId=7"] {
+            assert!(!game(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_program_has_a_name() {
+        let name = |cmdline: &str| named(cmdline.replace(' ', "\0").as_bytes());
+        assert_eq!(name("/usr/bin/foot -a x").as_deref(), Some("foot"));
+        let wine = r"Z:\home\tv\common\RA3.exe -ui";
+        assert_eq!(name(wine).as_deref(), Some("RA3.exe"));
+        assert_eq!((name(""), name("/usr/")), (None, None));
     }
 
     #[test]

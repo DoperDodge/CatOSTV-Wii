@@ -11,17 +11,24 @@
 //! one size, keep theirs. Behind a small one stands a large one of its app, or
 //! nothing ([`Desk::under`]): never the app that happens to be open, too.
 //!
+//! The picture of an old game is made for one size, too, and is to be as large
+//! as the TV all the same. Its window keeps its size, and the display it is on
+//! is drawn larger as long as it is in front ([`Desk::picture`]).
+//!
 //! Android is not part of this: all its apps show in one window, and which of
 //! them is in front only Android knows.
 
 use crate::apps::{AppEntry, AppSource, FILES_COMMAND, FIN_COMMAND};
 use crate::cattube;
+use crate::display;
 use crate::playback::Source;
 use crate::settings::AppView;
 use crate::toplevel::matches;
 use crate::windows::{Act, Window, Windows};
-use crate::x11;
+use crate::x11::{self, Area};
+use crate::zoom::{Picture, Zoom};
 use std::os::fd::{AsFd, OwnedFd};
+use std::time::{Duration, Instant};
 
 /// CatosTV's own window.
 pub const SHELL: &str = "catostv-shell";
@@ -135,7 +142,7 @@ pub enum Fit {
     /// The whole TV.
     Fill,
     /// Its own size, and this place.
-    Own(Option<(i32, i32)>),
+    Own(Option<Area>),
 }
 
 /// Room for the title above a small window: as high as in CatosTV's theme for
@@ -155,25 +162,64 @@ pub fn fit(w: &Window, x: &x11::Window) -> Option<Fit> {
     if !small {
         return (!w.maximized).then_some(Fit::Fill);
     }
-    let Some((wide, high)) = x.fixed.or((!w.maximized).then_some((x.at.w, x.at.h))) else {
+    let Some(size) = x.fixed.or((!w.maximized).then_some((x.at.w, x.at.h))) else {
         return Some(Fit::Own(None));
     };
     let tv = x.screen;
     // A game without a frame around it, or there is no room for it.
-    if (wide, high) == (tv.w, tv.h) {
+    if size == (tv.w, tv.h) {
         return (!w.maximized).then_some(Fit::Fill);
     }
-    if wide > tv.w || high > tv.h {
+    if size.0 > tv.w || size.1 > tv.h {
         return None;
     }
+    middle(w, x, size, tv)
+}
+
+/// This size, in the middle of the TV, with its title if there is room for it.
+fn middle(w: &Window, x: &x11::Window, (wide, high): (i32, i32), tv: Area) -> Option<Fit> {
+    let splash = x.kind == Some(x11::Kind::Splash);
     let title = if x.titled && !splash && high + TITLE <= tv.h {
         TITLE
     } else {
         0
     };
-    let x_y = (tv.x + (tv.w - wide) / 2, tv.y + (tv.h - high + title) / 2);
-    let there = (x.at.x - x_y.0).abs() < 3 && (x.at.y - x_y.1).abs() < 3;
-    (w.maximized || !there).then_some(Fit::Own(Some(x_y)))
+    let at = Area {
+        x: tv.x + (tv.w - wide) / 2,
+        y: tv.y + (tv.h - high + title) / 2,
+        w: wide,
+        h: high,
+    };
+    let near = |a: i32, b: i32| (a - b).abs() < 3;
+    let there =
+        near(x.at.x, at.x) && near(x.at.y, at.y) && near(x.at.w, wide) && near(x.at.h, high);
+    (w.maximized || !there).then_some(Fit::Own(Some(at)))
+}
+
+/// A game's picture has the shape of a display, and is not smaller than they
+/// were. A box with settings may have any size.
+fn is_picture((w, h): (i32, i32)) -> bool {
+    let like = |(a, b): (i32, i32)| (w * b - h * a).abs() * 50 <= h * a;
+    w >= 640 && h >= 400 && [(4, 3), (5, 4), (16, 10), (16, 9)].into_iter().any(like)
+}
+
+/// How large a window is by itself, and how large its display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Sizes {
+    own: (i32, i32),
+    display: (i32, i32),
+}
+
+impl Sizes {
+    /// The window has changed because its display has: by about as much, or
+    /// only a little, where the compositor holds on to its size and it takes
+    /// itself for larger than the TV.
+    fn gives_way(was: Self, is: Self) -> bool {
+        let part = |is: i32, was: i32| is as f32 / was.max(1) as f32;
+        let (w, h) = (part(is.own.0, was.own.0), part(is.own.1, was.own.1));
+        let about = |n: f32| (w - n).abs() < 0.04 && (h - n).abs() < 0.04;
+        is.own != was.own && (about(1.0) || about(part(is.display.1, was.display.1)))
+    }
 }
 
 /// What has to be behind a small window.
@@ -196,10 +242,18 @@ pub struct Open {
     pub app: String,
     /// The app that was in front when it came, if it is another one.
     pub from: Option<String>,
-    /// Its number on the X server, and its process if that is known there
-    /// ([`Desk::hears`]).
-    x11: Option<u32>,
+    /// What the X server has said about it last ([`Desk::hears`]), and its
+    /// process if that is known there.
+    x11: Option<x11::Window>,
+    /// … before the display was drawn in another size.
+    before: Option<Sizes>,
+    /// … for the first time.
+    heard: Option<Instant>,
     pub pid: Option<u32>,
+    /// A game's, by its name or by what it has done.
+    game: bool,
+    /// So much may still be asked of it: some have a will of their own.
+    patience: u8,
     /// A message in the corner, a box with tools: nobody has to look at it.
     pub aside: bool,
     /// The first one of an app that was just started: that one has to be
@@ -212,6 +266,21 @@ pub struct Open {
 /// Most windows are none of the X server's, and a new one may still be
 /// getting its title: so often it is asked about one.
 const ASKS: u8 = 8;
+
+/// So often a window is put in its place. Taking it out of full screen counts
+/// for more: the two of them would be seen arguing.
+const PATIENCE: u8 = 60;
+const LEAVES: u8 = 20;
+
+/// Many games open a small window before they go full screen, and take the TV
+/// for as large as it is then: so long it stays as it is.
+const YOUNG: Duration = Duration::from_millis(1500);
+
+/// So long after the display was set to another size a window may have changed
+/// because of that.
+const CHANGES: Duration = Duration::from_secs(2);
+/// … and by then it has.
+const ANSWERS: Duration = Duration::from_millis(500);
 
 /// Something that can be gone back to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -243,7 +312,7 @@ pub enum Event {
     /// A new window while CatosTV is in front: go there ([`Desk::sift`]).
     Opened(u64),
     /// Another window is in front, or it counts as another app now.
-    Front(Open),
+    Front(Box<Open>),
     /// The window in front is gone or put away: this one comes next.
     Next(u64),
     /// … nothing does. Said again and again, until [`Desk::away`]: some
@@ -274,6 +343,44 @@ pub struct Desk {
     named: Vec<String>,
     /// The first look only says what there is.
     looked: bool,
+    /// What was chosen for a game or another X11 program (by [`stranger`]):
+    /// its picture as large as the TV, or not.
+    larger: Vec<(String, bool)>,
+    /// Those that keep their share of the display, as the games of Proton 11
+    /// do. To draw the display larger makes them no larger.
+    steady: Vec<String>,
+}
+
+impl Open {
+    fn is_young(&self) -> bool {
+        self.heard.is_some_and(|at| at.elapsed() < YOUNG)
+    }
+
+    /// The size of what it shows, if that is to be as large as the TV.
+    /// `chosen`: somebody has said so, or the opposite.
+    fn picture(&self, chosen: Option<bool>) -> Option<(i32, i32)> {
+        let x = self.x11.as_ref().filter(|x| !x.belongs)?;
+        let none = matches!(x.kind, Some(x11::Kind::Aside | x11::Kind::Splash));
+        if none || chosen == Some(false) {
+            return None;
+        }
+        // It believes that the TV has the resolution it has asked for.
+        if x.switched.is_some() || self.window.fullscreen {
+            return x.switched;
+        }
+        if self.is_young() {
+            return None;
+        }
+        match chosen {
+            Some(_) => x
+                .fixed
+                .or((!fills(&self.window)).then_some((x.at.w, x.at.h))),
+            // (With Windows' games it may go wrong: somebody has to ask for it.)
+            None => x
+                .fixed
+                .filter(|size| self.game && !x11::is_wines(&x.class) && is_picture(*size)),
+        }
+    }
 }
 
 impl Desk {
@@ -386,12 +493,13 @@ impl Desk {
     }
 
     /// What the X server says ([`x11::windows`]): about these windows it is
-    /// known from now on, and what they need ([`fit`]).
-    pub fn hears(&mut self, all: &[x11::Window]) -> Vec<(u64, x11::Window, Fit)> {
+    /// known from now on, and with it what they need ([`Self::needs`]).
+    pub fn hears(&mut self, all: &[x11::Window]) -> Vec<u64> {
         // Both lists are in the order in which the windows came. Of those with
         // the same name the last one here is the last one there.
         let name = |o: &Open| (o.window.app_id.clone(), o.window.title.clone());
-        let known: Vec<u32> = self.open.iter().filter_map(|o| o.x11).collect();
+        let known = self.open.iter().filter_map(|o| o.x11.as_ref());
+        let known: Vec<u32> = known.map(|x| x.id).collect();
         let waits = self.open.iter().filter(|o| o.asked < ASKS);
         let waits: Vec<_> = waits.map(|o| (o.window.id, name(o))).collect();
         let mut found = Vec::new();
@@ -410,21 +518,155 @@ impl Desk {
             }
             if let Some(x) = all().nth(later) {
                 o.asked = ASKS;
-                (o.x11, o.pid) = (Some(x.id), x.pid);
+                o.pid = x.pid;
                 found.push((o.window.id, x.clone()));
             }
         }
-        let mut needs = Vec::new();
+        let ids = found.iter().map(|(id, _)| *id).collect();
         for (id, x) in found {
             if let Some(app) = &x.app {
                 self.was_opened_by(id, app);
             }
             if let Some(o) = self.open.iter_mut().find(|o| o.window.id == id) {
+                o.heard = Some(Instant::now());
                 o.aside = x.kind == Some(x11::Kind::Aside) && !o.first;
-                needs.extend(fit(&o.window, &x).map(|fit| (id, x, fit)));
             }
+            self.sees(id, x, false);
         }
-        needs
+        ids
+    }
+
+    /// What it says about one of them now. `fresh`: its display has only just
+    /// been set to another size. Its name ([`stranger`]), if it turns out that
+    /// it can't be made larger that way.
+    pub fn sees(&mut self, id: u64, x: x11::Window, fresh: bool) -> Option<String> {
+        let o = self.open.iter_mut().find(|o| o.window.id == id)?;
+        o.game |= x.game || x.switched.is_some();
+        if x.switched.is_some() {
+            // It is full screen already.
+            o.heard = None;
+        }
+        let own = (!fills(&o.window)).then_some((x.at.w, x.at.h));
+        let display = (x.screen.w, x.screen.h);
+        let is = x.fixed.or(own).map(|own| Sizes { own, display });
+        let wines = x11::is_wines(&x.class);
+        o.x11 = Some(x);
+        let (Some(was), Some(is), true) = (o.before, is, fresh) else {
+            o.before = is;
+            return None;
+        };
+        let name = stranger(&o.window);
+        let new = wines && Sizes::gives_way(was, is) && !self.steady.contains(&name);
+        new.then(|| {
+            self.steady.push(name.clone());
+            name
+        })
+    }
+
+    /// The window in front and its number on the X server, if it has to be
+    /// looked at again and again: games change their picture.
+    pub fn watched(&self) -> Option<(u64, u32)> {
+        let o = self.open.iter().find(|o| o.window.activated)?;
+        let x = o.x11.as_ref()?;
+        let may = o.game || o.window.fullscreen || self.chosen(o) == Some(true);
+        may.then_some((o.window.id, x.id))
+    }
+
+    /// Whether what this window shows is as large as the TV, if that can be
+    /// chosen for it. (Steam's own windows are made for every size.)
+    pub fn is_larger(&self, id: u64) -> Option<bool> {
+        let o = self.get(id)?;
+        let x = o.x11.as_ref()?;
+        let steam = x.class.eq_ignore_ascii_case("steam");
+        let fills = o.window.fullscreen && x.switched.is_none();
+        let chosen = self.chosen(o);
+        let is = o.picture(chosen).is_some() || chosen == Some(true);
+        (!x.belongs && !o.aside && !steam && !fills && !self.is_steady(o)).then_some(is)
+    }
+
+    /// A program that changes its windows with the display.
+    fn may_change(&self, id: u64) -> bool {
+        let x = self.get(id).and_then(|o| o.x11.as_ref());
+        x.is_some_and(|x| x11::is_wines(&x.class))
+    }
+
+    fn is_steady(&self, o: &Open) -> bool {
+        self.steady.contains(&stranger(&o.window))
+    }
+
+    fn chosen(&self, o: &Open) -> Option<bool> {
+        if self.is_steady(o) {
+            return Some(false);
+        }
+        let name = stranger(&o.window);
+        let choice = self.larger.iter().find(|(of, _)| *of == name)?;
+        Some(choice.1)
+    }
+
+    /// What was chosen ([`crate::prefs::Prefs::larger`]).
+    pub fn choose(&mut self, larger: &[(String, bool)]) {
+        self.larger = larger.to_vec();
+        for o in &mut self.open {
+            o.patience = PATIENCE;
+        }
+    }
+
+    /// What is to be as large as its display while this window is in front:
+    /// its own picture, or that of the game it belongs to.
+    pub fn picture(&self, id: u64) -> Option<Picture> {
+        let it = self.get(id)?;
+        let own = |o: &Open| {
+            let (w, h) = o.picture(self.chosen(o))?;
+            let screen = o.x11.as_ref()?.screen;
+            let display = (screen.x, screen.y);
+            Some(Picture { w, h, display })
+        };
+        let game = |o: &&Open| {
+            let of = [Some(&it.app), it.from.as_ref()].contains(&Some(&o.app));
+            of && !fills(&it.window) && !o.window.minimized
+        };
+        own(it).or_else(|| self.ranked().filter(game).find_map(own))
+    }
+
+    /// What an X11 window needs now. `tv`: the display it is on has this size
+    /// for it, whatever the X server has heard. `None`: it is right as it is,
+    /// or does what it wants.
+    pub fn needs(&mut self, id: u64, tv: Option<Area>) -> Option<Fit> {
+        let o = self.get(id)?;
+        let fit = self.need(o, tv)?;
+        let argues = o.window.fullscreen || self.size_before(o).is_some();
+        let costs = if argues { LEAVES } else { 1 };
+        let o = self.open.iter_mut().find(|o| o.window.id == id)?;
+        o.patience = o.patience.checked_sub(costs)?;
+        Some(fit)
+    }
+
+    fn need(&self, o: &Open, tv: Option<Area>) -> Option<Fit> {
+        let x = o.x11.as_ref()?;
+        let chosen = self.chosen(o);
+        let picture = o.picture(chosen);
+        // (Full screen it is as large as the TV already.)
+        if o.window.fullscreen {
+            return picture.is_some().then_some(Fit::Own(None));
+        }
+        // Its own size shows only when it is no longer as large as the TV.
+        let hides = chosen == Some(true) && !x.belongs && !o.is_young();
+        match picture {
+            Some(size) => middle(&o.window, x, size, tv.unwrap_or(x.screen)),
+            None if hides => o.window.maximized.then_some(Fit::Own(None)),
+            None => match self.size_before(o) {
+                Some(size) => middle(&o.window, x, size, x.screen),
+                None => fit(&o.window, x),
+            },
+        }
+    }
+
+    /// The size it had, if it has lost that because it was to be larger.
+    fn size_before(&self, o: &Open) -> Option<(i32, i32)> {
+        let (x, was) = (o.x11.as_ref()?, o.before?);
+        let back = was.display == (x.screen.w, x.screen.h);
+        let lost = self.is_steady(o) && back && x.fixed.is_some_and(|size| size != was.own);
+        lost.then_some(was.own)
     }
 
     /// The process of this window was started by this app. That counts for
@@ -461,9 +703,13 @@ impl Desk {
     }
 
     /// … and this one has got it.
-    fn is_now(&mut self, id: u64, maximized: bool) {
+    fn is_now(&mut self, id: u64, fit: Fit) {
         if let Some(o) = self.open.iter_mut().find(|o| o.window.id == id) {
-            o.window.maximized = maximized;
+            o.window.maximized = fit == Fit::Fill;
+            o.window.fullscreen = false;
+            if let (Fit::Own(Some(at)), Some(x)) = (fit, &mut o.x11) {
+                x.at = at;
+            }
         }
     }
 
@@ -472,9 +718,14 @@ impl Desk {
     /// itself.
     pub fn under(&self, id: u64) -> Option<Under> {
         let small = self.get(id).filter(|o| !fills(&o.window))?;
+        let picture = |o: &Open| o.picture(self.chosen(o)).is_some();
+        if picture(small) {
+            return Some(Under::Plain);
+        }
         let its = |o: &&Open| {
             let of = [Some(&small.app), small.from.as_ref()];
-            fills(&o.window) && !o.window.minimized && of.contains(&Some(&o.app))
+            let large = fills(&o.window) || picture(o);
+            large && !o.window.minimized && of.contains(&Some(&o.app))
         };
         let large = self.ranked().find(its);
         Some(large.map_or(Under::Plain, |o| Under::Window(o.window.id)))
@@ -488,7 +739,7 @@ impl Desk {
             if let Event::Front(o) = e
                 && let Some(now) = self.get(o.window.id)
             {
-                *o = now.clone();
+                **o = now.clone();
             }
         }
         let mut done = false;
@@ -569,8 +820,12 @@ impl Desk {
                     |o| o.first,
                 ),
                 app,
-                x11: old.and_then(|o| o.x11),
+                x11: old.and_then(|o| o.x11.clone()),
+                before: old.and_then(|o| o.before),
+                heard: old.and_then(|o| o.heard),
                 pid: old.and_then(|o| o.pid),
+                game: old.is_some_and(|o| o.game),
+                patience: old.map_or(PATIENCE, |o| o.patience),
                 aside: old.is_some_and(|o| o.aside),
                 asked: old
                     .filter(|o| !renamed || o.x11.is_some())
@@ -624,7 +879,7 @@ impl Desk {
             let same = was.is_some_and(|w| w.window.id == o.window.id && w.app == o.app);
             self.goes_to(o.window.id);
             if !same || now.front != Some(&o.app) {
-                events.push(Event::Front(o));
+                events.push(Event::Front(Box::new(o)));
             }
         }
         events
@@ -756,6 +1011,7 @@ pub struct Screen {
     /// The window put in front last, if it seemed to fill the TV.
     alone: Option<u64>,
     pub desk: Desk,
+    pub zoom: Zoom,
 }
 
 impl Screen {
@@ -766,6 +1022,8 @@ impl Screen {
             self.desk = Desk {
                 seen: std::mem::take(&mut self.desk.seen),
                 named: std::mem::take(&mut self.desk.named),
+                larger: std::mem::take(&mut self.desk.larger),
+                steady: std::mem::take(&mut self.desk.steady),
                 ..Desk::default()
             };
             self.windows = Windows::open(self.last_id).ok();
@@ -795,9 +1053,20 @@ impl Screen {
     /// `false`: it is gone.
     pub fn show(&mut self, id: u64) -> bool {
         self.desk.goes_to(id);
+        // (Before anybody sees it.)
+        self.zooms(Some(id));
+        self.settle(id);
+        self.raise(id)
+    }
+
+    fn raise(&mut self, id: u64) -> bool {
         let under = self.desk.under(id);
         self.alone = under.is_none().then_some(id);
         match under {
+            // (Behind a game's picture there is nothing.)
+            Some(Under::Window(large)) if self.desk.under(large).is_some() => {
+                self.raise(large);
+            }
             Some(Under::Window(large)) => {
                 self.act(large, Act::Show);
             }
@@ -823,16 +1092,68 @@ impl Screen {
         self.show(id) || next.is_some_and(|id| self.show(id))
     }
 
-    /// Give an X11 window the size it needs. Its place comes after that
-    /// ([`x11::put`]): the compositor moves no window that fills the TV.
-    pub fn resize(&mut self, id: u64, fit: Fit) {
+    /// This window is in front, or nothing of the apps' (`None`): the display
+    /// is drawn as large as its picture needs it, or as usual. `false`: it is.
+    pub fn zooms(&mut self, front: Option<u64>) -> bool {
+        let picture = front.and_then(|id| self.desk.picture(id));
+        if self.zoom.is_for(picture) {
+            return false;
+        }
+        let prefs = display::load_prefs();
+        if let Err(e) = self.zoom.to(&prefs, picture) {
+            eprintln!("catostv: can't draw the display as large as a game: {e}");
+        }
+        true
+    }
+
+    /// What the X server says about the window in front now ([`Desk::sees`]).
+    pub fn sees(&mut self, id: u64, x: x11::Window) -> Option<String> {
+        self.zoom.sees(x.screen);
+        self.desk.sees(id, x, self.is_fresh())
+    }
+
+    /// The display was set to another size a moment ago. Windows may change
+    /// with it.
+    pub fn is_fresh(&self) -> bool {
+        self.zoom.changed_within(CHANGES)
+    }
+
+    /// Give an X11 window the size and the place it needs. `false`: it has
+    /// them.
+    pub fn settle(&mut self, id: u64) -> bool {
+        // (One that is moved while it changes takes the wrong size for its own.)
+        if self.zoom.changed_within(ANSWERS) && self.desk.may_change(id) {
+            return false;
+        }
+        let its = self.zoom.is_for(self.desk.picture(id));
+        let tv = self.zoom.screen().filter(|_| its);
+        let Some(fit) = self.desk.needs(id, tv) else {
+            return false;
+        };
+        let was = self.desk.get(id).and_then(|o| o.x11.as_ref());
+        let was = was.map(|x| (x.id, (x.at.w, x.at.h)));
+        self.resize(id, fit);
+        // The compositor moves no window that fills the TV.
+        if let (Fit::Own(Some(at)), Some((window, size))) = (fit, was)
+            && let Err(e) = x11::put(window, at, size != (at.w, at.h))
+        {
+            eprintln!("catostv: can't move a window: {e}");
+        }
+        true
+    }
+
+    fn resize(&mut self, id: u64, fit: Fit) {
         let fill = fit == Fit::Fill;
-        self.desk.is_now(id, fill);
+        let full = self.desk.get(id).is_some_and(|o| o.window.fullscreen);
+        self.desk.is_now(id, fit);
+        if full {
+            self.act(id, Act::Fullscreen(false));
+        }
         self.act(id, Act::Maximize(fill));
         // The X server may say so when the window is in front already.
         let front = self.desk.get(id).is_some_and(|o| o.window.activated);
         if !fill && front && self.alone == Some(id) {
-            self.show(id);
+            self.raise(id);
         }
     }
 
@@ -1849,6 +2170,10 @@ mod tests {
 
     const TV: [i32; 4] = [1366, 0, 1920, 1080];
 
+    fn own(x: i32, y: i32, w: i32, h: i32) -> Option<Fit> {
+        Some(Fit::Own(Some(Area { x, y, w, h })))
+    }
+
     #[test]
     fn x11_windows_get_the_size_they_are_made_for() {
         let normal = Some(Kind::Normal);
@@ -1858,10 +2183,10 @@ mod tests {
         sign_in.fixed = Some((700, 440));
         let middle = 1366 + (1920 - 700) / 2;
         let top = (1080 - 440 + TITLE) / 2;
-        assert_eq!(fit(&steam, &sign_in), Some(Fit::Own(Some((middle, top)))));
+        assert_eq!(fit(&steam, &sign_in), own(middle, top, 700, 440));
         // It draws its title itself, so nothing is above it.
         sign_in.titled = false;
-        assert_eq!(fit(&steam, &sign_in), Some(Fit::Own(Some((middle, 320)))));
+        assert_eq!(fit(&steam, &sign_in), own(middle, 320, 700, 440));
         // At its own size it is right, if it is in the middle.
         let small = small(1, "steam");
         sign_in.at = Area {
@@ -1872,11 +2197,11 @@ mod tests {
         };
         assert_eq!(fit(&small, &sign_in), None);
         sign_in.at.x = 1366;
-        assert_eq!(fit(&small, &sign_in), Some(Fit::Own(Some((middle, 320)))));
+        assert_eq!(fit(&small, &sign_in), own(middle, 320, 700, 440));
         // No room for a title: the picture comes first.
         let mut old = x11(&steam, None, TV);
         old.fixed = Some((1440, 1080));
-        assert_eq!(fit(&steam, &old), Some(Fit::Own(Some((1606, 0)))));
+        assert_eq!(fit(&steam, &old), own(1606, 0, 1440, 1080));
         // As large as the TV: that one fills it. Larger: nobody can help it.
         old.fixed = Some((1920, 1080));
         assert_eq!(fit(&steam, &old), None);
@@ -1902,13 +2227,13 @@ mod tests {
         assert_eq!(fit(&large, &x11(&large, None, TV)), None);
         assert_eq!(fit(&large, &x11(&large, Some(Kind::Normal), TV)), None);
         // A question, by what it says or by whose it is.
-        let middle = Some(Fit::Own(Some((1366 + 718, (1080 - 316 + TITLE) / 2))));
+        let middle = own(1366 + 718, (1080 - 316 + TITLE) / 2, 484, 316);
         let asks = x11(&small, Some(Kind::Dialog), at);
         assert_eq!(fit(&small, &asks), middle);
         // A picture while it starts has no title.
         let splash = x11(&small, Some(Kind::Splash), at);
-        let higher = Fit::Own(Some((1366 + 718, (1080 - 316) / 2)));
-        assert_eq!(fit(&small, &splash), Some(higher));
+        let higher = own(1366 + 718, (1080 - 316) / 2, 484, 316);
+        assert_eq!(fit(&small, &splash), higher);
         let mut its = x11(&small, None, at);
         its.belongs = true;
         assert_eq!(fit(&small, &its), middle);
@@ -1927,6 +2252,289 @@ mod tests {
         assert_eq!(fit(&large, &toast), Some(Fit::Own(None)));
     }
 
+    /// Steam, and a game from it that has just come. The X server says this
+    /// about the game.
+    fn playing(game: &Window, says: &x11::Window) -> Tv {
+        let steam = window(1, "steam");
+        let mut tv = Tv::new(&[in_front(steam.clone())], "steam");
+        tv.look(&[in_front(game.clone()), steam.clone()]);
+        assert_eq!(
+            tv.desk.hears(&[x11(&steam, None, TV), says.clone()]),
+            [2, 1]
+        );
+        assert_eq!(tv.desk.picture(2).is_some(), says.switched.is_some());
+        // It has been there for a while.
+        for o in &mut tv.desk.open {
+            o.heard = None;
+        }
+        tv
+    }
+
+    /// An old game's window.
+    fn old_game(w: i32, h: i32) -> (Window, x11::Window) {
+        let window = small(2, "ja2");
+        let says = x11::Window {
+            id: 7,
+            fixed: Some((w, h)),
+            game: true,
+            ..x11(&window, Some(Kind::Normal), [1366, 0, w, h])
+        };
+        (window, says)
+    }
+
+    /// The TV as it is while that picture is as large as it can be.
+    fn tv_for(w: i32, h: i32) -> Option<Area> {
+        let (x, y) = (1366, 0);
+        Some(Area { x, y, w, h })
+    }
+
+    #[test]
+    fn an_old_games_picture_is_to_be_as_large_as_the_tv() {
+        let (window, says) = old_game(1024, 768);
+        let mut tv = playing(&window, &says);
+        let picture = Picture {
+            w: 1024,
+            h: 768,
+            display: (1366, 0),
+        };
+        assert_eq!(tv.desk.picture(2), Some(picture));
+        assert_eq!(tv.desk.picture(1), None, "Steam fills the TV by itself");
+        // In the middle of the TV as it is then. There is no room for a title.
+        let now = tv_for(1365, 768);
+        assert_eq!(tv.desk.needs(2, now), own(1366 + 170, 0, 1024, 768));
+        // There is nothing behind it, least of all Steam.
+        assert_eq!(tv.desk.under(2), Some(Under::Plain));
+        // It has its place now.
+        let mut placed = says.clone();
+        placed.at = Area { x: 1536, ..says.at };
+        tv.desk.sees(2, placed.clone(), false);
+        assert_eq!(tv.desk.needs(2, now), None);
+        assert_eq!(tv.desk.watched(), Some((2, 7)), "the next level may differ");
+        // As wide as the TV: it is exactly that, and no window that fills it.
+        placed.fixed = Some((1280, 720));
+        placed.at.w = 1280;
+        tv.desk.sees(2, placed, false);
+        let wide = tv.desk.needs(2, tv_for(1280, 720));
+        assert_eq!(wide, own(1366, 0, 1280, 720));
+        // What it asks is as large as the rest of it, and the game stays there.
+        let asks = Window {
+            parent: Some(2),
+            ..small(3, "ja2")
+        };
+        tv.look(&[
+            in_front(asks.clone()),
+            window,
+            super::tests::window(1, "steam"),
+        ]);
+        let question = x11::Window {
+            id: 8,
+            belongs: true,
+            game: true,
+            ..x11(&asks, Some(Kind::Dialog), [1400, 50, 400, 200])
+        };
+        tv.desk.hears(&[question]);
+        assert_eq!(tv.desk.picture(3).map(|p| (p.w, p.h)), Some((1280, 720)));
+        assert_eq!(tv.desk.under(3), Some(Under::Window(2)));
+    }
+
+    #[test]
+    fn only_games_and_only_their_pictures_are_drawn_larger() {
+        let picture = |w, h, change: fn(&mut x11::Window)| {
+            let (window, mut says) = old_game(w, h);
+            change(&mut says);
+            let tv = playing(&window, &says);
+            tv.desk.picture(2).map(|p| (p.w, p.h))
+        };
+        let shown = |w, h| picture(w, h, |_| {}) == Some((w, h));
+        let sizes = [
+            (640, 480),
+            (800, 600),
+            (1280, 1024),
+            (1366, 768),
+            (816, 624),
+        ];
+        for (w, h) in sizes {
+            assert!(shown(w, h), "{w}×{h}");
+        }
+        // Questions, and programs that come before the game.
+        for (w, h) in [(400, 300), (600, 400), (900, 600), (500, 700)] {
+            assert!(!shown(w, h), "{w}×{h}");
+        }
+        assert_eq!(picture(1024, 768, |x| x.game = false), None);
+        assert_eq!(picture(1024, 768, |x| x.belongs = true), None);
+        assert_eq!(picture(1024, 768, |x| x.kind = Some(Kind::Splash)), None);
+        // One that can have any size is asked to fill the TV.
+        assert_eq!(picture(1024, 768, |x| x.fixed = None), None);
+        // The resolution it has asked for is its picture, whatever that is.
+        let asked = picture(1024, 768, |x| {
+            (x.game, x.fixed, x.switched) = (false, None, Some((720, 480)));
+        });
+        assert_eq!(asked, Some((720, 480)));
+    }
+
+    #[test]
+    fn a_game_that_only_believes_it_has_the_whole_tv_is_put_in_its_middle() {
+        // (SDL. It draws in the corner.)
+        let (mut window, mut says) = old_game(1024, 768);
+        window.fullscreen = true;
+        (says.fixed, says.game) = (None, false);
+        (says.at.w, says.at.h) = (1920, 1080);
+        // One with the TV's own resolution is right as it is.
+        let mut tv = playing(&window, &says);
+        assert_eq!((tv.desk.picture(2), tv.desk.needs(2, None)), (None, None));
+        assert_eq!(tv.desk.watched(), Some((2, 7)), "it may ask for one later");
+        says.switched = Some((1024, 768));
+        let mut tv = playing(&window, &says);
+        // Taken out of full screen it is a window of that size. It has made up
+        // its mind by then: there is nothing to wait for.
+        let mut tv_now = Tv::new(&[], "steam");
+        tv_now.look(&[in_front(window.clone())]);
+        tv_now.desk.hears(&[says.clone()]);
+        let mut out = says.clone();
+        (out.switched, out.fixed) = (None, Some((1024, 768)));
+        tv_now.desk.is_now(2, Fit::Own(None));
+        tv_now.desk.sees(2, out, true);
+        assert!(tv_now.desk.picture(2).is_some());
+        assert_eq!(tv.desk.needs(2, None), Some(Fit::Own(None)));
+        tv.desk.is_now(2, Fit::Own(None));
+        // Whatever size it has got by that: it draws that much.
+        says.at = Area {
+            x: 1366,
+            y: 0,
+            w: 800,
+            h: 600,
+        };
+        tv.desk.sees(2, says.clone(), false);
+        let now = tv_for(1365, 768);
+        assert_eq!(tv.desk.needs(2, now), own(1536, 0, 1024, 768));
+        // It insists. So be it: the picture is in the corner, but large.
+        let asked = (0..200).filter(|_| {
+            for w in tv.desk.open.iter_mut().filter(|o| o.window.id == 2) {
+                w.window.fullscreen = true;
+            }
+            tv.desk.needs(2, now).is_some()
+        });
+        assert!((1..5).contains(&asked.count()));
+        assert!(tv.desk.picture(2).is_some());
+    }
+
+    /// The same as Proton makes it, and somebody wants it larger.
+    fn windows_game(w: i32, h: i32) -> (Tv, x11::Window) {
+        let window = small(2, "steam_app_2229830");
+        let says = x11::Window {
+            class: window.app_id.clone(),
+            title: window.title.clone(),
+            ..old_game(w, h).1
+        };
+        let mut tv = playing(&window, &says);
+        assert_eq!(tv.desk.picture(2), None, "not by itself");
+        assert_eq!(tv.desk.is_larger(2), Some(false));
+        tv.desk
+            .choose(&[("window:steam_app_2229830".to_string(), true)]);
+        assert!(tv.desk.picture(2).is_some());
+        (tv, says)
+    }
+
+    /// What the X server says: the window has this size now, and the TV that.
+    fn sized(says: &x11::Window, own: (i32, i32), tv: (i32, i32)) -> x11::Window {
+        let mut x = says.clone();
+        (x.fixed, x.at.w, x.at.h) = (Some(own), own.0, own.1);
+        (x.screen.w, x.screen.h) = tv;
+        x
+    }
+
+    #[test]
+    fn a_windows_game_that_keeps_its_share_of_the_tv_gets_its_size_back() {
+        const LARGER: (i32, i32) = (1365, 768);
+        const USUAL: (i32, i32) = (1920, 1080);
+        // Proton 11 makes its windows smaller by as much as the display is
+        // drawn larger. Or the compositor insists on the old size, and then the
+        // game believes that it is larger than the TV.
+        for (gives_way, after) in [((720, 539), (1024, 768)), ((1024, 754), (1440, 1060))] {
+            let (mut tv, says) = windows_game(1024, 768);
+            let mut looks = |own, display| {
+                let found = tv.desk.sees(2, sized(&says, own, display), true);
+                (found.is_some(), tv.desk.picture(2).is_some())
+            };
+            // It takes a moment.
+            assert_eq!(looks((1024, 768), LARGER), (false, true));
+            assert_eq!(looks(gives_way, LARGER), (true, false));
+            assert_eq!(looks(after, USUAL), (false, false));
+            assert_eq!(tv.desk.is_larger(2), None, "there is no choice");
+            let middle = own(1366 + 448, (1080 - 768 + TITLE) / 2, 1024, 768);
+            assert_eq!(tv.desk.needs(2, None), middle);
+            // It may insist.
+            let asked = (0..200).filter(|_| {
+                tv.desk.sees(2, sized(&says, (1440, 1060), USUAL), true);
+                tv.desk.needs(2, None).is_some()
+            });
+            assert!((1..5).contains(&asked.count()));
+            // From now on it has the size that it gives itself.
+            tv.desk.sees(2, sized(&says, (800, 600), USUAL), false);
+            tv.desk.choose(&[]);
+            let middle = own(1366 + 560, (1080 - 600 + TITLE) / 2, 800, 600);
+            assert_eq!(tv.desk.needs(2, None), middle);
+        }
+    }
+
+    #[test]
+    fn a_windows_game_that_changes_its_own_window_is_still_drawn_larger() {
+        let changes = |to: (i32, i32), fresh: bool| {
+            let (mut tv, says) = windows_game(1600, 900);
+            let display = (1600, 900);
+            tv.desk.sees(2, sized(&says, (1600, 900), display), true);
+            tv.desk.sees(2, sized(&says, (1600, 900), display), fresh);
+            tv.desk.sees(2, sized(&says, to, display), fresh);
+            tv.desk.picture(2).map(|p| (p.w, p.h))
+        };
+        // Right after the display, but neither its share nor the old size …
+        assert_eq!(changes((1024, 768), true), Some((1024, 768)));
+        // … or about its share, but much later, in its own settings.
+        assert_eq!(changes((1366, 768), false), Some((1366, 768)));
+        assert_eq!(changes((1334, 750), true), None);
+    }
+
+    #[test]
+    fn what_was_chosen_for_a_game_counts() {
+        let chosen = |on: bool| [("window:ja2".to_string(), on)];
+        let (mut window, mut says) = old_game(1024, 768);
+        let mut tv = playing(&window, &says);
+        assert_eq!(tv.desk.is_larger(2), Some(true));
+        assert_eq!(tv.desk.is_larger(1), None, "not for Steam itself");
+        // Not larger: in the middle, with its title.
+        tv.desk.choose(&chosen(false));
+        assert_eq!(
+            (tv.desk.picture(2), tv.desk.is_larger(2)),
+            (None, Some(false))
+        );
+        let middle = own(1366 + 448, (1080 - 768 + TITLE) / 2, 1024, 768);
+        assert_eq!(tv.desk.needs(2, None), middle);
+        // One that can have any size, but draws in a corner of it all the same.
+        window.maximized = true;
+        (says.fixed, says.game) = (None, false);
+        says.at = tv_for(1920, 1080).unwrap();
+        let mut full = window.clone();
+        full.fullscreen = true;
+        let mut tv = playing(&full, &says);
+        tv.desk.choose(&chosen(true));
+        assert_eq!(tv.desk.is_larger(2), None, "it is full screen");
+        assert_eq!(tv.desk.needs(2, None), None);
+        let mut tv = playing(&window, &says);
+        assert_eq!(
+            (tv.desk.needs(2, None), tv.desk.is_larger(2)),
+            (None, Some(false))
+        );
+        tv.desk.choose(&chosen(true));
+        assert_eq!(tv.desk.is_larger(2), Some(true));
+        assert_eq!(tv.desk.needs(2, None), Some(Fit::Own(None)));
+        tv.desk.is_now(2, Fit::Own(None));
+        (says.at.w, says.at.h) = (900, 500);
+        tv.desk.sees(2, says, false);
+        assert_eq!(tv.desk.picture(2).map(|p| (p.w, p.h)), Some((900, 500)));
+        let now = tv_for(900, 506);
+        assert_eq!(tv.desk.needs(2, now), own(1366, 3, 900, 500));
+    }
+
     #[test]
     fn windows_of_the_same_name_are_told_apart() {
         // Steam's first window and its large one are both called Steam.
@@ -1942,10 +2550,12 @@ mod tests {
         let first = said(Some(Kind::Dialog), 1);
         let second = said(None, 2);
         tv.look(&[in_front(steam(2)), steam(1)]);
-        let needs = tv.desk.hears(&[first.clone(), second.clone()]);
-        let needs: Vec<_> = needs.iter().map(|(id, x, f)| (*id, x.pid, *f)).collect();
-        let middle = Fit::Own(Some((1366 + 720, (1080 - 176 + TITLE) / 2)));
-        assert_eq!(needs, [(2, Some(2), Fit::Fill), (1, Some(1), middle)]);
+        assert_eq!(tv.desk.hears(&[first.clone(), second.clone()]), [2, 1]);
+        let pid = |id| tv.desk.get(id).unwrap().pid;
+        assert_eq!((pid(1), pid(2)), (Some(1), Some(2)));
+        assert_eq!(tv.desk.needs(2, None), Some(Fit::Fill));
+        let middle = own(1366 + 720, (1080 - 176 + TITLE) / 2, 480, 176);
+        assert_eq!(tv.desk.needs(1, None), middle);
     }
 
     #[test]
@@ -1962,9 +2572,9 @@ mod tests {
         let mut tv = Tv::new(&[in_front(steam(1))], "steam");
         let hears = |tv: &mut Tv, all: &[u32]| {
             let all: Vec<_> = all.iter().map(|id| said(*id)).collect();
-            let needs = tv.desk.hears(&all);
-            let needs = needs.iter().map(|(id, x, _)| (*id, x.id));
-            needs.collect::<Vec<_>>()
+            let found = tv.desk.hears(&all).into_iter();
+            let its = |id| tv.desk.get(id).unwrap().x11.as_ref().unwrap().id;
+            found.map(|id| (id, its(id))).collect::<Vec<_>>()
         };
         // The compositor hasn't told of the second one yet.
         assert_eq!(hears(&mut tv, &[10, 11]), []);

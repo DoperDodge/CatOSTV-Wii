@@ -189,10 +189,14 @@ differently, and then it helps to know which.
       drawing without the graphics chip, something else). Then: a choice between a normal
       window and Big Picture, 1080p at first on weak graphics, and `gamescope` if it helps.
       Big Picture does not become the default before the cause is known.
-- [ ] **3.3 Old games fill the screen.** Command & Conquer "isn't sized well on the tv at
-      all": about 1024×768, near the top left. A full-screen game of a low resolution is
-      scaled up and centred, and keeps its shape. Test with an X11 program that does what
-      such games do.
+- [x] **3.3 Old games fill the screen.** Command & Conquer "isn't sized well on the tv at
+      all": about 1024×768, near the top left. While such a game is in front, the
+      compositor draws the display larger (`zoom`, `heads`), so the game is as high as the
+      TV, in the middle, and keeps its shape; *Enlarge* in Quick settings turns that on or
+      off. Proton does it by itself for Windows games that are full screen. Those in a
+      window were stretched by our own rule for windows, and drew at the top left: they
+      keep their size now. The newest Proton can't be made to enlarge them from outside;
+      `gamescope` could, but doesn't run here.
 - [ ] **3.4 "Disk full" with 88 GB free.** Not certain that it was on CatosTV. Check where
       each Store browser puts a download and how much room there is, above all in
       memory-backed directories. Store browsers may write to *Downloads*.

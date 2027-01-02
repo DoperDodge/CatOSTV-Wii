@@ -329,6 +329,8 @@ pub enum QuickAppItem {
     Mouse,
     /// The on-screen keyboard over it (`crate::app_keyboard`).
     Keyboard,
+    /// What a game shows as large as the TV (`crate::zoom`).
+    Larger,
     Close,
 }
 
@@ -342,6 +344,9 @@ pub struct QuickApp {
     /// CatosTV's keyboard is offered: not for its own apps, where there is
     /// nothing to write or a keyboard already.
     pub keyboard: bool,
+    /// Its picture is made as large as the TV. `None`: not offered, it is so
+    /// by itself (`crate::desk::Desk::is_larger`).
+    pub larger: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1372,6 +1377,8 @@ pub enum Effect {
     AppWindow(crate::toplevel::WindowAction),
     /// Mouse mode for the app in front, on or off (kept for that app).
     AppMouse(bool),
+    /// … and its picture as large as the TV, or not.
+    AppLarger(bool),
     /// Open the on-screen keyboard once the app is in front again.
     AppKeyboard,
     /// Open Catfyn (its Home tile).
@@ -1737,15 +1744,17 @@ impl Shell {
         }
     }
 
-    /// The app controls, in order: Mouse · Keyboard · Close, as far as they
-    /// are offered.
+    /// The app controls, in order: Mouse · Keyboard · Enlarge · Close, as far
+    /// as they are offered.
     pub fn quick_app_items(&self) -> Vec<QuickAppItem> {
         let app = self.quick_app.as_ref();
         let mouse = app.is_some_and(|a| a.mouse.is_some());
         let keyboard = app.is_some_and(|a| a.keyboard);
+        let larger = app.is_some_and(|a| a.larger.is_some());
         [
             mouse.then_some(QuickAppItem::Mouse),
             keyboard.then_some(QuickAppItem::Keyboard),
+            larger.then_some(QuickAppItem::Larger),
             Some(QuickAppItem::Close),
         ]
         .into_iter()
@@ -3678,7 +3687,9 @@ impl Shell {
                         Action::Down => *index = off,
                         Action::Ok | Action::OkLong => {
                             let item = app_items[*index];
-                            let mouse = self.quick_app.as_ref().and_then(|a| a.mouse);
+                            let app = self.quick_app.as_ref();
+                            let mouse = app.and_then(|a| a.mouse);
+                            let larger = app.and_then(|a| a.larger);
                             self.overlays.pop();
                             self.quick_over_app = false;
                             return match item {
@@ -3690,6 +3701,12 @@ impl Shell {
                                 }
                                 QuickAppItem::Keyboard => {
                                     vec![Effect::AppKeyboard, Effect::ReturnToApp]
+                                }
+                                QuickAppItem::Larger => {
+                                    vec![
+                                        Effect::AppLarger(!larger.unwrap_or(false)),
+                                        Effect::ReturnToApp,
+                                    ]
                                 }
                                 QuickAppItem::Close => {
                                     vec![Effect::AppWindow(crate::toplevel::WindowAction::Close)]

@@ -15,6 +15,8 @@ export GDK_BACKEND=wayland,x11
 export QT_QPA_PLATFORM='wayland;xcb'
 # Comma list: SDL tries Wayland, then falls back to X11 (many games need it).
 export SDL_VIDEODRIVER=wayland,x11
+# Games of an old resolution keep their shape (SDL would stretch them).
+export SDL_VIDEO_WAYLAND_MODE_SCALING=aspect
 export CATOSTV_APPLIANCE=1
 
 # Graphics (/etc/catostv/gpu.conf from the installer). Safe

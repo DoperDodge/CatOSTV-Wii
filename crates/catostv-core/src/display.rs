@@ -49,7 +49,7 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
 /// One display mode as advertised by the compositor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Mode {
     pub width: u32,
     pub height: u32,
@@ -130,6 +130,8 @@ pub struct Output {
     pub modes: Vec<Mode>,
     /// 1.0 when not reported (disabled outputs print no scale).
     pub scale: f32,
+    /// Where it begins in the compositor's layout ([`crate::heads`]).
+    pub position: Option<(i32, i32)>,
     /// `None` when the compositor/wlr-randr does not report adaptive sync.
     pub adaptive_sync: Option<bool>,
     /// Physical size in millimetres, when the EDID provides it.
@@ -137,7 +139,7 @@ pub struct Output {
 }
 
 impl Output {
-    fn new(name: &str, description: &str) -> Self {
+    pub(crate) fn new(name: &str, description: &str) -> Self {
         Self {
             name: name.to_string(),
             description: description.to_string(),
@@ -146,6 +148,7 @@ impl Output {
             enabled: false,
             modes: Vec::new(),
             scale: 1.0,
+            position: None,
             adaptive_sync: None,
             physical_mm: None,
         }
@@ -581,6 +584,13 @@ pub fn default_scale(out: &Output) -> Option<f32> {
     } else {
         1.0
     })
+}
+
+/// The scale this output should have: the saved one, if it is this one's.
+pub fn usual_scale(out: &Output, prefs: &DisplayPrefs) -> f32 {
+    let saved = prefs.scale.filter(|s| check_scale(*s).is_ok());
+    let saved = saved.filter(|_| prefs.output == out.name);
+    saved.or_else(|| default_scale(out)).unwrap_or(1.0)
 }
 
 /// Give every enabled output without a saved interface size its
@@ -1174,6 +1184,25 @@ DP-1 \"SAC DP 0000000100000 (DP-1)\"
         };
         apply_prefs(&mut r, &small, &outs).unwrap();
         assert!(r.seen.is_empty());
+    }
+
+    #[test]
+    fn the_usual_scale_is_the_saved_one_or_the_default() {
+        let tv = &parse_wlr_randr(TV)[0];
+        let prefs = |output: &str, scale| DisplayPrefs {
+            output: output.into(),
+            scale,
+            ..DisplayPrefs::default()
+        };
+        assert_eq!(usual_scale(tv, &prefs(&tv.name, Some(1.25))), 1.25);
+        let default = default_scale(tv).unwrap();
+        for other in [
+            prefs("DP-9", Some(1.25)),
+            prefs(&tv.name, None),
+            prefs(&tv.name, Some(40.0)),
+        ] {
+            assert_eq!(usual_scale(tv, &other), default);
+        }
     }
 
     #[test]

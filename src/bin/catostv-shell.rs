@@ -21,7 +21,7 @@ use catostv_core::apps::{self, AppEntry, AppSource};
 use catostv_core::audio::{self, VolumeState};
 use catostv_core::bluetooth::{self, Device};
 use catostv_core::catos_apps::{self, App as CatosApp};
-use catostv_core::desk::{self, Fit, Place, Screen};
+use catostv_core::desk::{self, Place, Screen};
 use catostv_core::display::{self, DisplayPrefs};
 use catostv_core::fin::{self, Fin, FinEffect};
 use catostv_core::first_party;
@@ -88,10 +88,10 @@ enum Msg {
     UpdateCheck(Result<catostv_core::updates::Check, String>),
     AppUpdateCheck(Result<Vec<flatpak::AppUpdate>, String>),
     AppUpdatesDone(Result<(), String>),
-    /// A fresh Recents preview of an app: app id, the capture and
-    /// its blurred copy.
     /// A new preview for Recents: of what, the picture, and its blurred copy.
     Thumb(Place, String, String),
+    /// This game can't be made larger: not to be tried again each time.
+    GameStays(String),
     Usage(Usage),
     /// The app in front closed its window (it is on its way out).
     AppWindowGone(String),
@@ -258,6 +258,9 @@ struct Watch {
     blank: Option<Instant>,
     /// When a frame was last drawn while blank (see [`wait_for_blank`]).
     blank_drawn: Option<Instant>,
+    /// CatosTV's window is over the app, or about to be: the app stays as it
+    /// is, as large as it is.
+    over: Option<Instant>,
 }
 
 /// An idle TV whose screensaver is off: its picture is black, and a moment
@@ -296,6 +299,15 @@ impl Watch {
     /// It is, or is on its way there.
     fn is_hidden(&self) -> bool {
         self.is_behind() || self.blank.is_some_and(|t| t.elapsed() > BEHIND_APP_AFTER)
+    }
+
+    /// (The window comes over the app before CatosTV's loop hears of it.)
+    fn is_over(&mut self, over: bool) {
+        if over {
+            self.over.get_or_insert_with(Instant::now);
+        } else {
+            self.over.take_if(|t| t.elapsed() > OVER_APP_AFTER);
+        }
     }
 
     /// The window is about to go behind an app. (Over one it was on its way
@@ -365,6 +377,17 @@ const HIDDEN_AFTER: Duration = Duration::from_millis(1500);
 /// 60 ms after `Watch::blank` is set (leaving an app that was still
 /// loading showed Android's home screen until the 1.5 s were over).
 const BEHIND_APP_AFTER: Duration = Duration::from_millis(200);
+
+/// This long the window may need to come over an app ([`Watch::over`]).
+const OVER_APP_AFTER: Duration = Duration::from_millis(500);
+
+/// So often the window of a game is looked at. Asking the X server takes about
+/// a millisecond.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+
+/// Back from a game the display is as usual after a moment. Something is wrong
+/// if it takes this long: better Home in the wrong size than none.
+const ZOOM_ENDS: Duration = Duration::from_secs(1);
 
 /// An app that has closed its window is opening another one if it runs on for
 /// this long.
@@ -474,6 +497,8 @@ fn spawn_app_watcher(
         let mut hung_count: Option<u32> = None;
         let mut stuck_count: Option<u32> = None;
         let mut was_hidden = false;
+        // The game in front, and when to look at its picture again.
+        let mut look_again: Option<(u64, Instant)> = None;
         let mut tidy_tick = 0u8;
         let mut apps_stamp: Option<String> = None;
         let mut last_top: Option<String> = None;
@@ -520,7 +545,7 @@ fn spawn_app_watcher(
                 let ended: Vec<_> = ids.filter(|id| !manager.is_running(id)).collect();
                 (events, ended)
             };
-            let (mut fg, mut android_front, appliance, mut hidden, apps, starting) = {
+            let (mut fg, mut android_front, appliance, mut hidden, apps, starting, mut over) = {
                 let mut w = lock(&watch);
                 broken_off.clear();
                 for id in &ended {
@@ -535,6 +560,7 @@ fn spawn_app_watcher(
                     w.is_hidden(),
                     w.apps.clone(),
                     w.starting.clone(),
+                    w.over.is_some(),
                 )
             };
             // Every window there is, and what follows from it.
@@ -564,17 +590,49 @@ fn spawn_app_watcher(
                 (None, vec![])
             };
             // (Without the lock: the X server may take its time.)
+            let mut heard = Vec::new();
             if lock(&screen).desk.asks() {
                 let running = x11::is_running(Path::new("/proc"));
                 let all = running.then(|| x11::windows().ok()).flatten();
-                let needs = lock(&screen).desk.hears(all.as_deref().unwrap_or_default());
+                heard = lock(&screen).desk.hears(all.as_deref().unwrap_or_default());
+            }
+            // A game shows something else after its title, and in another size.
+            let now = Instant::now();
+            let due = |id: u64| look_again.is_none_or(|(of, at)| of != id || now >= at);
+            let game = lock(&screen).desk.watched();
+            let game = game.filter(|(id, _)| due(*id) && !heard.contains(id));
+            if let Some((id, window)) = game {
+                if let Ok(Some(window)) = x11::window(window)
+                    && let Some(name) = lock(&screen).sees(id, window)
+                {
+                    let _ = tx.send(Msg::GameStays(name));
+                }
+                heard.push(id);
+            }
+            // (It may have been on its way over the app while they were listed.)
+            over |= lock(&watch).over.is_some();
+            {
+                let mut screen = lock(&screen);
+                let front = all.iter().flatten().find(|w| w.activated);
+                match front {
+                    Some(w) if w.app_id == desk::SHELL => {
+                        if !over {
+                            screen.zooms(None);
+                        }
+                    }
+                    // (It may not have its place on that yet.)
+                    Some(w) if screen.zooms(Some(w.id)) && !heard.contains(&w.id) => {
+                        heard.push(w.id);
+                    }
+                    _ => {}
+                }
                 // Before anybody sees it, where CatosTV goes to it.
-                for (id, window, fit) in needs {
-                    lock(&screen).resize(id, fit);
-                    if let Fit::Own(Some((x, y))) = fit
-                        && let Err(e) = x11::put(window.id, x, y)
-                    {
-                        eprintln!("catostv: can't move a window: {e}");
+                for id in heard {
+                    let asked = screen.settle(id);
+                    if front.is_some_and(|w| w.id == id) {
+                        let soon = asked || screen.is_fresh();
+                        let next = if soon { Duration::ZERO } else { LOOK_AGAIN };
+                        look_again = Some((id, now + next));
                     }
                 }
             }
@@ -1172,6 +1230,12 @@ struct ShellApp {
     manager: Arc<Mutex<AppManager>>,
     watch: Arc<Mutex<Watch>>,
     screen: Arc<Mutex<Screen>>,
+    /// The display is drawn as large as a game needs it, and since when this
+    /// window waits for the end of that.
+    zoomed: Arc<std::sync::atomic::AtomicBool>,
+    zoom_ends: Option<Instant>,
+    /// When it was last seen like that.
+    zoomed_at: Option<Instant>,
     sys: SystemSnapshot,
     prefs: UiPrefs,
     display: DisplayPrefs,
@@ -1524,6 +1588,8 @@ impl ShellApp {
         theme::set_accent(&prefs.accent);
         theme::set_theme(prefs.theme);
         let jobs = Jobs::new(&cc.egui_ctx);
+        let mut screen = Screen::default();
+        screen.desk.choose(&prefs.larger_apps);
         let mut app = Self {
             hidden_apps: Vec::new(),
             pin_attempts: Default::default(),
@@ -1554,7 +1620,10 @@ impl ShellApp {
             apps: Vec::new(),
             installed: Vec::new(),
             manager: Arc::new(Mutex::new(manager)),
-            screen: Arc::default(),
+            zoomed: screen.zoom.flag(),
+            zoom_ends: None,
+            zoomed_at: None,
+            screen: Arc::new(Mutex::new(screen)),
             watch: Arc::new(Mutex::new(Watch {
                 appliance,
                 seen: Seen::load(env::state_dir().join("seen-apps")),
@@ -1793,6 +1862,7 @@ impl ShellApp {
                 if appliance && hidden {
                     let _ = tx.send(Msg::OverApp(cmd));
                     ctx.request_repaint();
+                    lock(&watch).over = Some(Instant::now());
                     let _ = compositor::shell_over_app(&mut SystemRunner, true);
                     return;
                 }
@@ -2144,10 +2214,15 @@ impl ShellApp {
         let mouse = front.and_then(|f| self.mouse_for(f)).map(|_| live);
         let own = |f: &str| catostv_core::gamepad::REMOTE_APPS.contains(&f);
         let keyboard = front.is_some_and(|f| !own(f));
+        let larger = front.filter(|f| !self.known(f).android).and_then(|_| {
+            let desk = &lock(&self.screen).desk;
+            desk.is_larger(desk.front()?.window.id)
+        });
         self.shell.quick_app = Some(catostv_core::shell::QuickApp {
             name,
             mouse,
             keyboard,
+            larger,
         });
         self.shell.open_quick(true);
     }
@@ -2683,6 +2758,25 @@ impl ShellApp {
                 self.show_toast(ctx, e.message());
             }
         }
+    }
+
+    /// In front again, but the display is still drawn for the game that was
+    /// there: nothing of CatosTV shows in that size.
+    fn waits_for_display(&mut self, ctx: &egui::Context) -> bool {
+        let over = self.over_app.is_some() || lock(&self.watch).over.is_some();
+        let zoomed = self.zoomed.load(std::sync::atomic::Ordering::Relaxed);
+        if zoomed {
+            self.zoomed_at = Some(Instant::now());
+        }
+        // (This window hears of its size a moment after the display has it.)
+        let just = self.zoomed_at.is_some_and(|t| t.elapsed() < ZOOM_ENDS);
+        if over || !(zoomed || just && smaller_than_display(ctx)) {
+            self.zoom_ends = None;
+            return false;
+        }
+        ctx.request_repaint();
+        let since = self.zoom_ends.get_or_insert_with(Instant::now);
+        since.elapsed() < ZOOM_ENDS
     }
 
     /// The launched app is on screen, or will not be: the splash fades out.
@@ -4038,6 +4132,16 @@ impl ShellApp {
                     self.tell_apps();
                 }
             }
+            Effect::AppLarger(on) => {
+                let mut screen = lock(&self.screen);
+                let Some(game) = screen.desk.front().map(|o| desk::stranger(&o.window)) else {
+                    return;
+                };
+                self.prefs.set_larger(&game, on);
+                screen.desk.choose(&self.prefs.larger_apps);
+                drop(screen);
+                self.save_prefs(ctx);
+            }
             Effect::AppKeyboard => {
                 let mut w = lock(&self.watch);
                 w.keyboard = w.foreground.clone();
@@ -4864,7 +4968,10 @@ impl ShellApp {
                 // window back to the CatosTV desktop (rc.xml).
                 self.over_app = None;
                 self.leaving = None;
-                lock(&self.watch).blank = None;
+                {
+                    let mut w = lock(&self.watch);
+                    (w.blank, w.over) = (None, None);
+                }
                 self.saver = None;
                 self.wake_display();
                 self.last_input = Instant::now();
@@ -5292,6 +5399,12 @@ impl ShellApp {
                 self.images.forget(&shot);
                 self.images.forget(&blur);
             }
+            Msg::GameStays(name) => {
+                self.prefs.set_larger(&name, false);
+                self.save_prefs(ctx);
+                // (It shows when CatosTV does: in Quick settings, say.)
+                self.show_toast(ctx, "This game can't be enlarged from here. Choose full screen in its own settings.");
+            }
             Msg::AndroidHung(pkg) => {
                 let name = self
                     .apps
@@ -5535,7 +5648,9 @@ impl ShellApp {
         {
             self.pending_video_output = true;
         }
-        if !first && self.appliance && self.pending_scale.is_none() {
+        // (For a game it is another one on purpose: `desk::Screen::zooms`.)
+        let zoomed = self.zoomed.load(std::sync::atomic::Ordering::Relaxed);
+        if !first && self.appliance && self.pending_scale.is_none() && !zoomed {
             // A TV connected or switched to 4K later still gets its size.
             let prefs = self.display.clone();
             let outputs = s.outputs.clone();
@@ -5993,7 +6108,11 @@ impl eframe::App for ShellApp {
                 ctx.request_repaint_after(deadline.min(refresh).saturating_duration_since(now));
             }
         }
+        // (The compositor gives it its size back after a game by itself.)
+        let zoomed = self.zoomed.load(std::sync::atomic::Ordering::Relaxed)
+            || self.zoomed_at.is_some_and(|t| t.elapsed() < ZOOM_ENDS);
         if self.appliance
+            && !zoomed
             && refit_full_screen(
                 ctx,
                 &mut self.refit_at,
@@ -6367,6 +6486,8 @@ impl eframe::App for ShellApp {
         }
         let views = self.look_around();
         self.tick_home_bg(&ctx);
+        // (Not as usual yet.)
+        let waits = self.waits_for_display(&ctx);
         let media = self.visible_media();
         let sctx = ShellContext {
             apps: &views,
@@ -6419,8 +6540,9 @@ impl eframe::App for ShellApp {
             self.usage_at = Some(now);
             ctx.request_repaint_after(Duration::from_secs(2));
         }
-        // Drawn empty this frame (CatosTV is about to go behind an app).
-        let frame_blank = lock(&self.watch).blank.is_some();
+        // Drawn empty this frame (CatosTV is about to go behind an app, or
+        // has just come back from a game).
+        let frame_blank = waits || lock(&self.watch).blank.is_some();
         view::draw(
             &c,
             &ShellView {
@@ -6541,6 +6663,7 @@ impl eframe::App for ShellApp {
             if frame_blank {
                 w.blank_drawn = Some(now);
             }
+            w.is_over(self.over_app.is_some());
             w.primary_output.clone_from(&self.display.primary);
         }
         // A couple of frames after leaving began (blank, or CatosTV drawn
@@ -6561,6 +6684,7 @@ impl eframe::App for ShellApp {
                 match front {
                     Some(id) => {
                         let _ = compositor::shell_off_app(&mut SystemRunner, self.appliance);
+                        lock(&self.watch).over = None;
                         self.show_app(&ctx, &id);
                     }
                     None => {
@@ -6584,6 +6708,17 @@ fn main() -> eframe::Result {
 /// the shell switches to the app desktop anyway.
 const ANDROID_WINDOW_WAIT: Duration = Duration::from_secs(15);
 
+/// The display this window is on, if there is one, and the window.
+fn sizes(ctx: &egui::Context) -> (Option<egui::Vec2>, egui::Vec2) {
+    let (display, window) = ctx.input(|i| (i.viewport().monitor_size, i.viewport_rect().size()));
+    (display.filter(|m| m.x > 0.0 && m.y > 0.0), window)
+}
+
+fn smaller_than_display(ctx: &egui::Context) -> bool {
+    let (display, window) = sizes(ctx);
+    display.is_some_and(|m| window.x < m.x * 0.98 || window.y < m.y * 0.98)
+}
+
 /// Block until a compositor window matches `want` (see `toplevel::matches`)
 /// or `budget` is used up. Returns whether it appeared.
 /// The shell's window fills its screen: when the TV's output went
@@ -6602,11 +6737,8 @@ fn refit_full_screen(
     tries: &mut u32,
     seen: &mut Option<egui::Vec2>,
 ) -> bool {
-    let (full, monitor, screen) = ctx.input(|i| {
-        let v = i.viewport();
-        (v.fullscreen, v.monitor_size, i.viewport_rect().size())
-    });
-    let monitor = monitor.filter(|m| m.x > 0.0 && m.y > 0.0);
+    let (monitor, screen) = sizes(ctx);
+    let full = ctx.input(|i| i.viewport().fullscreen);
     if monitor != *seen {
         *seen = monitor;
         *tries = 0;
@@ -6616,7 +6748,7 @@ fn refit_full_screen(
     let Some(m) = monitor else {
         return false;
     };
-    let smaller = screen.x < m.x * 0.98 || screen.y < m.y * 0.98;
+    let smaller = smaller_than_display(ctx);
     let not_full = full == Some(false);
     if !(smaller || not_full) {
         *tries = 0;

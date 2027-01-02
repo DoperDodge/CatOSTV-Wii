@@ -212,7 +212,7 @@ mod tests {
         assert_eq!(follows.len(), 1);
         assert!(follows[0].starts_with("<windowRule identifier=\"catostv-shell\""));
         // No Maximize for Android windows: a sized configure is a display
-        // re-plug to Waydroid's HAL.
+        // re-plug to Waydroid's HAL. Windows' games forget their own size.
         let large: Vec<_> = all.iter().filter(|r| r.contains("\"Maximize\"")).collect();
         assert_eq!(
             large,
@@ -220,6 +220,7 @@ mod tests {
                 "<windowRule identifier=\"*\" type=\"normal\"> <action name=\"If\"> \
                  <query identifier=\"waydroid*\" /> <query identifier=\"zenity\" /> \
                  <query identifier=\"*kdialog\" /> \
+                 <query identifier=\"steam_app_*\" /> <query identifier=\"*.exe\" /> \
                  <else><action name=\"Maximize\" /></else> </action> </windowRule>"
             ]
         );

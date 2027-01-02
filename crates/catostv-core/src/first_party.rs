@@ -9,8 +9,8 @@
 //! catostv-catfyn  [tab] 1.0.5-1
 //! ```
 //!
-//! and `catalog.tsv.sig`, a detached signature by the release key (the
-//! same key as the system updates). The interface only *checks* (this
+//! and `catalog.tsv.sig`, a detached signature by the original CatosTV's
+//! release key. The interface only *checks* (this
 //! module, as the TV account: catalog, signature, `pacman -Q`). Installing
 //! is the root unit [`install_cmd`] starts, which runs pacman with its own
 //! config ([`PACMAN_CONF`]): this repository only, signatures required,
@@ -24,8 +24,9 @@ use std::time::Duration;
 
 pub const REPO: &str = "https://updates.catostv.com/apps/x86_64";
 pub const CATALOG: &str = "catalog.tsv";
-/// The release key's public keyring, shared with system updates.
-pub const KEYRING: &str = crate::updates::KEYRING;
+/// The release key's public keyring. Not the one updates of this edition are
+/// signed with.
+pub const KEYRING: &str = "/usr/share/catostv/updates.gpg";
 /// The only key whose signature on the catalog counts.
 pub const FINGERPRINT: &str = "4E67D22A40500E2644B5A4EA8F68833C4913F919";
 /// pacman config the install unit uses (never /etc/pacman.conf).

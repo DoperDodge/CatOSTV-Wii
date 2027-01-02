@@ -27,6 +27,7 @@ use catostv_core::shell::{
     wii::WiiRow,
 };
 use catostv_core::steam::Step;
+use catostv_core::updates::InstallState;
 use catostv_core::usage::{AppUsage, bytes_short};
 use eframe::egui::{Align2, Color32, Rect};
 use std::borrow::Cow;
@@ -422,16 +423,13 @@ fn draw_top_bar(c: &C, v: &ShellView) {
         widgets::bar_pill(c, rect, h / 2.0, t);
     }
     c.hit(rect, Target::Top(quick));
-    let update_available = matches!(
-        &v.ctx.sys.updates.check,
-        Some(Ok(catostv_core::updates::Check::Available(_)))
-    ) || v
-        .ctx
-        .sys
-        .updates
-        .apps_check
-        .as_ref()
-        .is_some_and(|result| result.as_ref().is_ok_and(|apps| !apps.is_empty()));
+    let update_available = v.ctx.sys.updates.news().is_some()
+        || v.ctx
+            .sys
+            .updates
+            .apps_check
+            .as_ref()
+            .is_some_and(|result| result.as_ref().is_ok_and(|apps| !apps.is_empty()));
     if update_available {
         c.circle(1218.0, y + 10.0, 3.5, theme::accent());
     }
@@ -2428,6 +2426,9 @@ fn row_icon(id: settings::RowId) -> Option<&'static str> {
         R::Reboot => "restart",
         R::PowerOff => "power",
         R::UpdateStatus | R::UpdateCheck | R::UpdateInstall | R::UpdateOther => "download",
+        R::UpdateTrouble => "info",
+        R::UpdateRestart => "restart",
+        R::UpdateBack => "back",
         R::Storage => "disk",
         R::ClockFormat => "clock",
         R::HomeBackground => "image",
@@ -2651,7 +2652,10 @@ fn draw_settings(c: &C, v: &ShellView) {
         let focused = no_overlay && s.settings_rows_focus && s.settings_row == k;
         let slides = accent_row || matches!(row.kind, RowKind::Slider(_));
         // Put together in the interface language already.
-        let ready = matches!(row.id, RowId::Wii(id) if id != WiiRow::Open);
+        let ready = match row.id {
+            RowId::Wii(id) => id != WiiRow::Open,
+            _ => cat == Category::Updates,
+        };
         let subtitle = match () {
             // Nothing on a slider or the colours says OK opens it.
             _ if !editing && focused && slides && !row.disabled && row.subtitle.is_empty() => {
@@ -2720,6 +2724,18 @@ fn draw_settings(c: &C, v: &ShellView) {
         }
         if row.busy {
             widgets::row_spinner(&list, rect, &look, v.now);
+        }
+        if row.id == RowId::UpdateStatus
+            && let Some(InstallState::Running(_, Some(percent))) = &v.ctx.sys.updates.install
+        {
+            let done = c.anim("update-progress", f32::from(*percent) / 100.0);
+            for (width, colour) in [
+                (1.0, theme::rgba(theme::WHITE, 24)),
+                (done, theme::accent()),
+            ] {
+                let line = list.r(434.0, y + row_h - 8.0, 746.0 * width, 3.0);
+                list.fill(line, 1.5, colour);
+            }
         }
         if editing {
             list.outline(
@@ -2903,6 +2919,10 @@ fn quick_tile(item: QuickItem, ctx: &ShellContext) -> (&'static str, &'static st
         QuickItem::Power => ("power", "Power", String::new(), false),
     }
 }
+
+/// Before the TV restarts with the other version on its disk.
+const BACK_TITLE: &str = "Return to version %1?";
+const BACK_TEXT: &str = "The TV restarts with that version. Apps, sign-ins, saves and settings stay as they are. The version you have now stays on the disk too, so you can return to it in the same way.";
 
 /// Modal header: optional icon + title. Returns the y below it.
 /// Reset Android's confirmation. The copy sentence matches
@@ -4001,31 +4021,40 @@ pub(super) fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
                 ],
             );
         }
-        Overlay::RepairConfirm { index } => {
-            // Resetting erases Android's apps and sign-ins: plain
-            // words, Cancel first and focused by default.
+        Overlay::RepairConfirm { index } | Overlay::BackConfirm { index } => {
+            // Resetting erases Android's apps and sign-ins, and returning
+            // restarts the TV: plain words, Cancel first and focused by
+            // default.
+            let erases = matches!(overlay, Overlay::RepairConfirm { .. });
+            let (icon, title, text, button) = if erases {
+                ("refresh", tr(RESET_TITLE), RESET_TEXT, "Reset Android")
+            } else {
+                let other = v.ctx.sys.updates.versions.other.as_deref();
+                let title = tr(BACK_TITLE).replace("%1", other.unwrap_or_default());
+                ("back", title, BACK_TEXT, "Return")
+            };
             let m = widgets::modal(c, 640.0, 296.0);
             c.hit(m, Target::Item(usize::MAX));
             let (mx, my) = c.to_design(m.min);
-            let y = modal_header(c, mx, my, Some("refresh"), &tr(RESET_TITLE), 640.0);
+            let y = modal_header(c, mx, my, Some(icon), &title, 640.0);
             c.paragraph(
                 mx + 36.0,
                 y - 14.0,
                 568.0,
-                &tr(RESET_TEXT),
+                &tr(text),
                 15.0,
                 theme::text2(),
                 Weight::Regular,
             );
-            for (k, label) in ["Cancel", "Reset Android"].iter().enumerate() {
+            for (k, label) in ["Cancel", button].iter().enumerate() {
                 let label = &tr(label);
                 let focused = *index == k;
-                let t = focus_t(c, ("reset", k), focused);
+                let t = focus_t(c, (button, k), focused);
                 let rect = c.r(mx + 36.0 + k as f32 * 292.0, my + 214.0, 276.0, 52.0);
                 let style = match (focused, k) {
                     (false, _) => ButtonStyle::Secondary,
-                    (true, 0) => ButtonStyle::Primary,
-                    (true, _) => ButtonStyle::Danger,
+                    (true, 1) if erases => ButtonStyle::Danger,
+                    (true, _) => ButtonStyle::Primary,
                 };
                 widgets::button(c, rect, label, style, t);
                 c.hit(rect, Target::Item(k));

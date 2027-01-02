@@ -2304,8 +2304,103 @@ fn updates_page_offers_the_found_version() {
     open_settings(&mut s, &f, Category::Updates);
     assert_eq!(press(&mut s, &f, &[Down, Ok]), vec![Effect::InstallUpdate]);
     // While installing, neither button is offered.
-    f.sys.updates.install = Some(crate::updates::InstallState::Running("x".into()));
-    assert_eq!(crate::settings::rows(Category::Updates, &f.ctx()).len(), 1);
+    f.sys.updates.install = Some(crate::updates::InstallState::Running(
+        "fetch".into(),
+        Some(7),
+    ));
+    let rows = crate::settings::rows(Category::Updates, &f.ctx());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].value, "Downloading the new version · 7%");
+}
+
+#[test]
+fn a_new_version_waits_for_a_restart_and_the_old_one_stays_for_a_way_back() {
+    use crate::updates::{Check, InstallState, Manifest, Versions};
+    let mut f = Fixture::new();
+    let found = Manifest {
+        version: "9.0.0".into(),
+        ..Default::default()
+    };
+    f.sys.updates.check = Some(Result::Ok(Check::Available(found)));
+    let shown = |f: &Fixture| {
+        let rows = crate::settings::rows(Category::Updates, &f.ctx());
+        let ids: Vec<RowId> = rows.iter().map(|r| r.id).collect();
+        (ids, rows[0].value.clone())
+    };
+    assert!(f.sys.updates.news().is_some());
+
+    // Ready: nothing to install any more, but to restart.
+    f.sys.updates.install = Some(InstallState::Ready("9.0.0".into()));
+    f.sys.updates.versions.ready = Some("9.0.0".into());
+    let (ids, status) = shown(&f);
+    assert_eq!(
+        ids,
+        [
+            RowId::UpdateStatus,
+            RowId::UpdateRestart,
+            RowId::UpdateCheck
+        ]
+    );
+    assert_eq!(status, "Version 9.0.0 is ready");
+    assert!(f.sys.updates.news().is_none());
+    let mut s = Shell::new();
+    open_settings(&mut s, &f, Category::Updates);
+    assert_eq!(press(&mut s, &f, &[Down, Ok]), vec![]);
+    assert!(matches!(s.overlay(), Some(Overlay::Power { index: 1 })));
+
+    // One that didn't start can be tried again, but isn't news.
+    f.sys.updates.install = None;
+    f.sys.updates.versions = Versions {
+        failed: Some("9.0.0".into()),
+        ..Default::default()
+    };
+    let (ids, _) = shown(&f);
+    assert_eq!(
+        ids,
+        [
+            RowId::UpdateStatus,
+            RowId::UpdateTrouble,
+            RowId::UpdateInstall,
+            RowId::UpdateCheck
+        ]
+    );
+    assert!(f.sys.updates.news().is_none());
+
+    // After going back, the newer one is on the disk: no second download.
+    f.sys.updates.versions = Versions {
+        other: Some("9.0.0".into()),
+        ..Default::default()
+    };
+    let (ids, _) = shown(&f);
+    assert_eq!(
+        ids,
+        [RowId::UpdateStatus, RowId::UpdateCheck, RowId::UpdateBack]
+    );
+    let mut s = Shell::new();
+    open_settings(&mut s, &f, Category::Updates);
+    assert_eq!(press(&mut s, &f, &[Down, Down, Ok]), vec![]);
+    // Cancel comes first.
+    assert!(matches!(
+        s.overlay(),
+        Some(Overlay::BackConfirm { index: 0 })
+    ));
+    assert_eq!(press(&mut s, &f, &[Ok]), vec![]);
+    assert!(s.overlay().is_none());
+    assert_eq!(
+        press(&mut s, &f, &[Ok, Right, Ok]),
+        vec![Effect::ReturnToVersion]
+    );
+
+    // What went wrong is said with its number.
+    f.sys.updates.install = Some(InstallState::Failed(
+        "Not enough space on the disk: %1 GB are needed".into(),
+        "3.4".into(),
+    ));
+    let rows = crate::settings::rows(Category::Updates, &f.ctx());
+    assert_eq!(
+        rows[1].subtitle,
+        "Not enough space on the disk: 3.4 GB are needed"
+    );
 }
 
 #[test]

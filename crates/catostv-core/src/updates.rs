@@ -1,40 +1,47 @@
-//! Settings → Updates.
+//! Settings → Updates (docs/UPDATES.md).
 //!
-//! A release is described by a signed **manifest** (JSON) at the address in
-//! [`CONFIG`]:
+//! The address in [`CONFIG`] gives GitHub's list of releases, or a
+//! **manifest** (JSON) itself. A release that TVs can update to brings one:
 //!
 //! ```json
-//! {"version": "0.5.0", "archive_date": "2026/10/15",
+//! {"version": "0.5.0", "edition": "wii", "archive_date": "2026/10/15",
 //!  "notes": ["Recents shows what each app was doing", "…"],
 //!  "package": {"url": "https://…/catostv-0.5.0.tar.zst",
 //!              "sha256": "<64 hex digits>"}}
 //! ```
 //!
-//! next to `manifest.json.sig`, a detached GnuPG signature by the key in
+//! and `manifest.json.sig`, a detached GnuPG signature by the key in
 //! [`KEYRING`]. `archive_date` pins every Arch package to that day of the
 //! Arch Linux Archive, so each CatosTV version runs exactly the packages it
 //! was tested with. The interface only *checks* (this module, as the TV
 //! account); installing is the root unit [`INSTALL_UNIT`], which downloads
 //! and verifies everything again itself and never uses files the interface
-//! fetched.
+//! fetched. It puts the new version together next to the running one; the
+//! next start takes it.
 //!
-//! A fork's manifests also say `"edition"`, the name in its [`CONFIG`]: a
-//! release of another edition is never installed over it.
+//! A release of another `edition` than the one in [`CONFIG`] is never
+//! installed over this one.
 
 use crate::mpv::{Json, parse_json};
 use crate::process::{Cmd, Runner};
 use std::path::Path;
 use std::time::Duration;
 
-/// `url = https://example.org/catostv/stable/manifest.json`. No file or no
-/// URL: "Updates aren't set up yet".
+/// `url = https://api.github.com/repos/…/releases`, or the address of a
+/// manifest. No file or no URL: "Updates aren't set up yet".
 pub const CONFIG: &str = "/etc/catostv/updates.conf";
-/// The release signing key (a GnuPG keyring with the public key only).
-pub const KEYRING: &str = "/usr/share/catostv/updates.gpg";
+/// The key releases are signed with (a GnuPG keyring with the public key
+/// only).
+pub const KEYRING: &str = "/usr/share/catostv/releases.gpg";
 pub const INSTALL_UNIT: &str = "catostv-update.service";
-/// "<phase>\t<detail>" written by the install unit: `running`, `done`
-/// (detail = new version) or `failed` (detail = reason).
+/// Makes the next start take the other version on the disk.
+pub const BACK_UNIT: &str = "catostv-update-back.service";
+/// "<phase>\t<what>\t<detail>" from the install unit, see [`parse_state`].
 pub const STATE: &str = "/run/catostv/update-state";
+/// The versions on the disk, see [`Versions`].
+pub const VERSIONS: &str = "/var/lib/catostv/versions.txt";
+/// Comes after the version the edition is based on: 1.0.3.21-wii.2.
+const EDITION_SUFFIX: &str = "wii.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Manifest {
@@ -60,30 +67,117 @@ pub enum Check {
     /// Newer, but of another edition: it would replace this one and take
     /// what it adds away.
     Other(Manifest),
+    /// No release has a manifest.
+    Nothing,
 }
 
 /// The install unit's progress.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallState {
-    Running(String),
+    /// What it is doing ([`step`]), and how far that is in percent.
+    Running(String, Option<u8>),
+    /// The next start takes this version.
+    Ready(String),
+    /// This version is the newest.
     Done(String),
-    Failed(String),
+    /// Why, in English, and what stands for its "%1".
+    Failed(String, String),
 }
 
 pub fn parse_state(s: &str) -> Option<InstallState> {
-    let line = s.lines().next()?;
-    let (phase, detail) = line.split_once('\t').unwrap_or((line, ""));
-    let detail = detail.to_string();
-    match phase {
-        "running" => Some(InstallState::Running(detail)),
-        "done" => Some(InstallState::Done(detail)),
-        "failed" => Some(InstallState::Failed(detail)),
+    let mut fields = s.lines().next()?.split('\t').map(str::to_string);
+    let phase = fields.next()?;
+    let (what, detail) = (
+        fields.next().unwrap_or_default(),
+        fields.next().unwrap_or_default(),
+    );
+    match phase.as_str() {
+        "running" => Some(InstallState::Running(what, detail.parse().ok())),
+        "ready" => Some(InstallState::Ready(what)),
+        "done" => Some(InstallState::Done(what)),
+        "failed" => Some(InstallState::Failed(what, detail)),
         _ => None,
     }
 }
 
 pub fn read_state() -> Option<InstallState> {
     parse_state(&std::fs::read_to_string(STATE).ok()?)
+}
+
+/// What `update` and `system-update` call their steps, in words.
+pub fn step(what: &str) -> &'static str {
+    match what {
+        "check" => "Looking for the newest version",
+        "fetch" => "Downloading the new version",
+        "download" => "Downloading system packages",
+        "install" => "Putting the new version together",
+        "finish" => "Finishing",
+        _ => "Getting ready",
+    }
+}
+
+/// The versions on the disk beside the running one, from "<what> =
+/// <version>" lines.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Versions {
+    /// Ran well before; the TV can return to it.
+    pub other: Option<String>,
+    /// Put together; the next start takes it.
+    pub ready: Option<String>,
+    /// Didn't start, and is gone.
+    pub failed: Option<String>,
+}
+
+/// For the interface of version `running`. Just after a start with another
+/// one, the text can still be from before.
+pub fn parse_versions(text: &str, running: &str) -> Versions {
+    if config_value(text, "running").as_deref() != Some(running) {
+        return Versions::default();
+    }
+    Versions {
+        other: config_value(text, "other"),
+        ready: config_value(text, "ready"),
+        failed: config_value(text, "failed"),
+    }
+}
+
+pub fn read_versions() -> Versions {
+    let text = std::fs::read_to_string(VERSIONS).unwrap_or_default();
+    parse_versions(&text, crate::env::version())
+}
+
+/// What there is to say about the versions, once: that another one runs now,
+/// or that one didn't start. In English, and what stands for its "%1". The
+/// file `told` remembers it.
+pub fn word_about(
+    running: &str,
+    versions: &Versions,
+    told: &Path,
+) -> Option<(&'static str, String)> {
+    let before = std::fs::read_to_string(told).unwrap_or_default();
+    let before = before.trim_end();
+    let (ran, failed) = before.split_once(' ').unwrap_or((before, ""));
+    let word = match &versions.failed {
+        Some(v) if v != failed => Some(("Version %1 didn't start. The TV went back", v.clone())),
+        // (Without a file: an installation, or the first version with this.)
+        _ if ran != running && (versions.other.is_some() || !ran.is_empty()) => {
+            Some(("CatosTV %1 is running now", running.to_string()))
+        }
+        _ => None,
+    };
+    let now = format!("{running} {}", versions.failed.as_deref().unwrap_or(""));
+    if word.is_some() || (!ran.is_empty() && now.trim_end() != before) {
+        let _ = std::fs::write(told, now);
+    }
+    word
+}
+
+/// Whether the state was written after `asked`, so belongs to what was asked
+/// for then.
+pub fn state_is_since(asked: std::time::SystemTime) -> bool {
+    std::fs::metadata(STATE)
+        .and_then(|m| m.modified())
+        .is_ok_and(|written| written >= asked)
 }
 
 fn config_value(text: &str, key: &str) -> Option<String> {
@@ -152,29 +246,24 @@ pub fn parse_manifest(text: &str) -> Option<Manifest> {
     ok.then_some(m)
 }
 
-/// Compare "0.4.0-dev" style versions: numbers part by part; a version with
-/// a suffix ("-dev", "-rc1") comes before the same numbers without one.
+/// To compare versions by: the numbers part by part, then this edition's own
+/// ("-wii.2"). Any other suffix ("-dev", "-rc1") comes before none.
+fn version_key(v: &str) -> (Vec<u64>, i64) {
+    let (numbers, suffix) = v.split_once('-').unwrap_or((v, ""));
+    let mut numbers: Vec<u64> = numbers.split('.').map(|n| n.parse().unwrap_or(0)).collect();
+    while numbers.last() == Some(&0) {
+        numbers.pop();
+    }
+    let edition = suffix.strip_prefix(EDITION_SUFFIX);
+    let edition = edition.and_then(|n| n.parse::<u32>().ok()).map(i64::from);
+    (
+        numbers,
+        edition.unwrap_or(if suffix.is_empty() { 0 } else { -1 }),
+    )
+}
+
 pub fn newer(candidate: &str, current: &str) -> bool {
-    fn split(v: &str) -> (Vec<u64>, bool) {
-        let (nums, suffix) = v.split_once('-').map_or((v, false), |(n, _)| (n, true));
-        (
-            nums.split('.').map(|x| x.parse().unwrap_or(0)).collect(),
-            suffix,
-        )
-    }
-    let (a, a_pre) = split(candidate);
-    let (b, b_pre) = split(current);
-    let n = a.len().max(b.len());
-    for i in 0..n {
-        let (x, y) = (
-            a.get(i).copied().unwrap_or(0),
-            b.get(i).copied().unwrap_or(0),
-        );
-        if x != y {
-            return x > y;
-        }
-    }
-    !a_pre && b_pre
+    version_key(candidate) > version_key(current)
 }
 
 /// What a release is to a TV that runs this version of `edition`.
@@ -201,31 +290,66 @@ pub fn archive_mirrorlist(date: &str) -> String {
 /// what a newer version needs (`pacman -S --needed`).
 pub const PACKAGES_FILE: &str = "/usr/share/catostv/packages.txt";
 
-/// Fetch `url` and `url.sig` into `dir`, verify the signature with
-/// `keyring` and parse the manifest. Runs `curl` and `gpgv`.
-pub fn fetch_verified(
+/// The newest release in GitHub's list (see [`CONFIG`]) that TVs can update
+/// to: where its manifest and the signature are. `None`: no release has one.
+/// An answer that is no list is the manifest itself.
+fn manifest_address(answer: &str, url: &str) -> Option<(String, String)> {
+    let Some(Json::Arr(releases)) = parse_json(answer) else {
+        return Some((url.to_string(), format!("{url}.sig")));
+    };
+    let mut newest: Option<(&str, (String, String))> = None;
+    for release in &releases {
+        let asset = |name: &str| {
+            let assets = release.get("assets").and_then(Json::as_arr)?;
+            let is = |a: &&Json| a.get("name").and_then(Json::as_str) == Some(name);
+            let found = assets.iter().find(is)?.get("browser_download_url")?;
+            found.as_str().map(str::to_string)
+        };
+        let tag = release.get("tag_name").and_then(Json::as_str);
+        let tag = tag.unwrap_or_default().trim_start_matches('v');
+        if let (Some(manifest), Some(sig)) = (asset("manifest.json"), asset("manifest.json.sig"))
+            && newest.as_ref().is_none_or(|(best, _)| newer(tag, best))
+        {
+            newest = Some((tag, (manifest, sig)));
+        }
+    }
+    newest.map(|(_, addresses)| addresses)
+}
+
+/// Fetch the newest manifest and its signature into `dir`, verify it with
+/// `keyring` and parse it. `None`: there is no release with one. Runs `curl`
+/// and `gpgv`.
+fn fetch_verified(
     r: &mut dyn Runner,
     url: &str,
     keyring: &str,
     dir: &Path,
-) -> Result<Manifest, String> {
+) -> Result<Option<Manifest>, String> {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let (man, sig) = (dir.join("manifest.json"), dir.join("manifest.json.sig"));
-    for (u, p) in [(url.to_string(), &man), (format!("{url}.sig"), &sig)] {
+    let mut fetch = |url: &str, name: &str| {
+        let to = dir.join(name);
         let out = r
             .run(
                 &Cmd::new("curl")
-                    .args(["-fsSL", "--max-filesize", "1048576", "-o"])
-                    .arg(p.to_string_lossy().to_string())
-                    .arg(u)
+                    .args(["-fsSL", "--max-filesize", "4194304", "-o"])
+                    .arg(to.to_string_lossy().to_string())
+                    .arg(url)
                     .timeout(Duration::from_secs(30)),
             )
             .map_err(|e| e.to_string())?;
-        if !out.success() {
-            return Err("Can't reach the update server".into());
+        if out.success() {
+            Ok(to)
+        } else {
+            Err("Can't reach the update server".to_string())
         }
-    }
+    };
+    let answer = std::fs::read_to_string(fetch(url, "answer.json")?).map_err(|e| e.to_string())?;
+    let Some((man, sig)) = manifest_address(&answer, url) else {
+        return Ok(None);
+    };
+    let man = fetch(&man, "manifest.json")?;
+    let sig = fetch(&sig, "manifest.json.sig")?;
     let out = r
         .run(
             &Cmd::new("gpgv")
@@ -236,16 +360,16 @@ pub fn fetch_verified(
         )
         .map_err(|e| e.to_string())?;
     if !out.success() {
-        return Err("The update is not signed by CatosTV. Ignored".into());
+        return Err("The update isn't signed by this CatosTV's maker".into());
     }
     let text = std::fs::read_to_string(&man).map_err(|e| e.to_string())?;
     let m = parse_manifest(&text).ok_or("The update information is damaged")?;
     let _ = std::fs::remove_dir_all(dir);
-    Ok(m)
+    Ok(Some(m))
 }
 
-/// Fetch the manifest and its signature, verify, compare with the running
-/// version. Runs `curl` and `gpgv`; call from a worker thread.
+/// What the newest release is to this TV. Runs `curl` and `gpgv`; call from
+/// a worker thread.
 pub fn check(r: &mut dyn Runner) -> Result<Check, String> {
     let conf = std::fs::read_to_string(CONFIG).unwrap_or_default();
     let Some(url) = parse_config(&conf) else {
@@ -255,18 +379,15 @@ pub fn check(r: &mut dyn Runner) -> Result<Check, String> {
         return Ok(Check::NotSetUp);
     }
     let dir = crate::env::runtime_dir().join("catostv-update-check");
-    let m = fetch_verified(r, &url, KEYRING, &dir)?;
-    Ok(compare(m, &parse_edition(&conf)))
+    let newest = fetch_verified(r, &url, KEYRING, &dir)?;
+    Ok(newest.map_or(Check::Nothing, |m| compare(m, &parse_edition(&conf))))
 }
 
 /// For the installer, which goes by a release of its own edition only: the
 /// day of another one's packages isn't what this edition was tested with.
-fn of_edition(m: Manifest, edition: &str) -> Result<Manifest, String> {
-    if m.edition == edition {
-        Ok(m)
-    } else {
-        Err("no release of this edition".into())
-    }
+fn of_edition(m: Option<Manifest>, edition: &str) -> Result<Manifest, String> {
+    m.filter(|m| m.edition == edition)
+        .ok_or_else(|| "no release of this edition".into())
 }
 
 /// The day of the Arch Linux Archive a live ISO was built from (written by
@@ -385,9 +506,15 @@ pub fn shown_notes(check: &Check) -> Option<(&str, &[String])> {
     }
 }
 
-/// Start the install unit (polkit lets the TV account start exactly it).
+/// Start the install unit (polkit lets the TV account start exactly these).
 pub fn install_cmd() -> Cmd {
     Cmd::new("systemctl").args(["--no-ask-password", "start", "--no-block", INSTALL_UNIT])
+}
+
+/// The next start takes the other version on the disk. Ends when that is
+/// written down.
+pub fn back_cmd() -> Cmd {
+    Cmd::new("systemctl").args(["--no-ask-password", "start", BACK_UNIT])
 }
 
 #[cfg(test)]
@@ -418,12 +545,64 @@ mod tests {
 
     #[test]
     fn versions_compare() {
-        assert!(newer("0.5.0", "0.4.0-dev"));
-        assert!(newer("0.4.0", "0.4.0-dev"));
-        assert!(!newer("0.4.0-dev", "0.4.0"));
-        assert!(!newer("0.4.0", "0.4.0"));
-        assert!(newer("1.0", "0.9.9"));
-        assert!(!newer("0.3.9", "0.4.0-dev"));
+        // As in tests/update.py.
+        let order = [
+            "0.9.9",
+            "1.0.3.21-dev",
+            "1.0.3.21",
+            "1.0.3.21-wii.1",
+            "1.0.3.21-wii.2",
+            "1.0.3.21-wii.10",
+            "1.0.3.22-rc.9",
+            "1.0.3.22",
+            "1.1",
+        ];
+        for (i, a) in order.iter().enumerate() {
+            for (j, b) in order.iter().enumerate() {
+                assert_eq!(newer(a, b), i > j, "{a} and {b}");
+            }
+        }
+        assert!(!newer("1.1", "1.1.0") && !newer("1.1.0", "1.1"));
+    }
+
+    #[test]
+    fn the_newest_release_that_has_a_manifest() {
+        let release = |version: &str, files: &[&str]| {
+            let assets: Vec<String> = files
+                .iter()
+                .map(|f| {
+                    format!(
+                        r#"{{"name": "{f}", "browser_download_url": "https://x/{version}/{f}"}}"#
+                    )
+                })
+                .collect();
+            format!(
+                r#"{{"tag_name": "v{version}", "body": "what\u00b4s \"new\"\r\n", "assets": [{}]}}"#,
+                assets.join(",")
+            )
+        };
+        let both = ["catostv.iso", "manifest.json", "manifest.json.sig"];
+        let list = format!(
+            "[{},{},{},{}]",
+            release("3.0", &["catostv.iso", "manifest.json"]),
+            release("1.0-wii.2", &both),
+            release("1.0-wii.10", &both),
+            release("1.0-wii.9", &both),
+        );
+        assert_eq!(
+            manifest_address(&list, "https://api"),
+            Some((
+                "https://x/1.0-wii.10/manifest.json".into(),
+                "https://x/1.0-wii.10/manifest.json.sig".into()
+            ))
+        );
+        for none in ["[]", r#"[{"tag_name": "v1"}]"#, r#"[{"assets": 5}, 3]"#] {
+            assert_eq!(manifest_address(none, "https://api"), None);
+        }
+        assert_eq!(
+            manifest_address(GOOD, "https://x/m.json"),
+            Some(("https://x/m.json".into(), "https://x/m.json.sig".into()))
+        );
     }
 
     #[test]
@@ -435,14 +614,38 @@ mod tests {
         assert_eq!(parse_config("url = ftp://x"), None);
         assert_eq!(parse_config(""), None);
         assert_eq!(
-            parse_state("running\tUpdating system packages\n"),
-            Some(InstallState::Running("Updating system packages".into()))
+            parse_state("running\tdownload\t34\n"),
+            Some(InstallState::Running("download".into(), Some(34)))
         );
         assert_eq!(
-            parse_state("done\t0.5.0"),
-            Some(InstallState::Done("0.5.0".into()))
+            parse_state("running\tcheck\t\n"),
+            Some(InstallState::Running("check".into(), None))
         );
+        assert_eq!(
+            parse_state("ready\t0.5.0\t"),
+            Some(InstallState::Ready("0.5.0".into()))
+        );
+        assert_eq!(
+            parse_state("failed\t%1 GB are needed\t3.4\n"),
+            Some(InstallState::Failed(
+                "%1 GB are needed".into(),
+                "3.4".into()
+            ))
+        );
+        assert_eq!(parse_state("done"), Some(InstallState::Done("".into())));
         assert_eq!(parse_state("weird"), None);
+        let text = "running = 1.1\nother = 1.0\nfailed = 1.2\n";
+        assert_eq!(
+            parse_versions(text, "1.1"),
+            Versions {
+                other: Some("1.0".into()),
+                ready: None,
+                failed: Some("1.2".into())
+            }
+        );
+        // From before this start.
+        assert_eq!(parse_versions(text, "1.0"), Versions::default());
+        assert_eq!(parse_versions("", "1.0"), Versions::default());
         assert!(
             archive_mirrorlist("2026/10/15")
                 .contains("Server = https://archive.archlinux.org/repos/2026/10/15/$repo/os/$arch")
@@ -485,8 +688,9 @@ mod tests {
                 edition: edition.into(),
                 ..Manifest::default()
             };
-            assert_eq!(of_edition(m, "wii").is_ok(), edition == "wii");
+            assert_eq!(of_edition(Some(m), "wii").is_ok(), edition == "wii");
         }
+        assert!(of_edition(None, "wii").is_err());
         assert_eq!(
             shown_notes(&compare(
                 Manifest {
@@ -500,68 +704,59 @@ mod tests {
         );
     }
 
-    /// The root script that installs updates, with everything it would touch
-    /// replaced: what it says about a release for a TV with this
-    /// `updates.conf`.
-    fn updater_says(conf: &str, manifest: &str) -> String {
-        const DRIVER: &str = r#"
-import importlib.machinery, importlib.util, sys, types
-script, folder, manifest = sys.argv[1:]
-loader = importlib.machinery.SourceFileLoader("update", script)
-u = importlib.util.module_from_spec(importlib.util.spec_from_loader("update", loader))
-loader.exec_module(u)
-u.CONFIG, u.KEYRING, u.STATE, u.WORK = (f"{folder}/{n}" for n in ("conf", "conf", "state", "work"))
-def fetch(url, path, limit):
-    if path.endswith(".zst"):
-        sys.exit("downloads the release")
-    open(path, "w").write(manifest)
-u.fetch = fetch
-answer = types.SimpleNamespace(returncode=0, stdout="catostv 0.1\n")
-u.subprocess = types.SimpleNamespace(run=lambda *a, **k: answer)
-u.main()
-"#;
-        let dir = crate::testutil::TempDir::new("updater");
-        std::fs::write(dir.path().join("conf"), conf).unwrap();
-        let script = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target-root/usr/local/lib/catostv/update"
+    #[test]
+    fn another_version_is_told_once() {
+        let dir = crate::testutil::TempDir::new("told");
+        let told = dir.path().join("told");
+        let some = |v: &str| Some(v.to_string());
+        let none = Versions::default();
+        let other = |v: &str| Versions {
+            other: some(v),
+            ..Versions::default()
+        };
+        let word = |running: &str, versions: &Versions| {
+            word_about(running, versions, &told).map(|(text, v)| text.replace("%1", &v))
+        };
+        // Just installed. Then the next version, whose interface starts
+        // before it is written down what is on the disk.
+        assert_eq!(word("1.0", &none), None);
+        assert_eq!(word("1.1", &none), None);
+        assert_eq!(
+            word("1.1", &other("1.0")),
+            some("CatosTV 1.1 is running now")
         );
+        assert_eq!(word("1.1", &other("1.0")), None);
+        // One that fails.
+        let failed = Versions {
+            failed: some("1.2"),
+            ..Versions::default()
+        };
+        assert_eq!(
+            word("1.1", &failed),
+            some("Version 1.2 didn't start. The TV went back")
+        );
+        assert_eq!(word("1.1", &failed), None);
+        // Another try, which fails too.
+        assert_eq!(word("1.1", &none), None);
+        assert!(word("1.1", &failed).is_some());
+        // And going back.
+        assert_eq!(
+            word("1.0", &other("1.1")),
+            some("CatosTV 1.0 is running now")
+        );
+        assert_eq!(word("1.0", &other("1.1")), None);
+    }
+
+    /// The root program finds and checks the release again by itself, in
+    /// Python.
+    #[test]
+    fn the_root_part_checks_for_itself() {
+        let test = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/update.py");
         let out = std::process::Command::new("python3")
-            .args(["-I", "-B", "-c", DRIVER, script])
-            .arg(dir.path())
-            .arg(manifest)
+            .args(["-I", "-B", test])
             .output()
             .expect("python3");
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    }
-
-    #[test]
-    fn the_updater_keeps_to_this_edition_too() {
-        let theirs = "url = https://u.example/m.json\n";
-        let ours = "url = https://u.example/m.json\nedition = wii\n";
-        let named = GOOD.replacen('{', r#"{"edition": "wii", "#, 1);
-        let installs = |conf, manifest: &str| {
-            let said = updater_says(conf, manifest);
-            assert_ne!(
-                said.contains("downloads the release"),
-                said.contains("failed: This release is for another edition of CatosTV"),
-                "{said}"
-            );
-            said.contains("downloads the release")
-        };
-        assert!(installs(theirs, GOOD) && installs(ours, &named));
-        assert!(!installs(ours, GOOD) && !installs(theirs, &named));
-    }
-
-    #[test]
-    fn a_fix_release_takes_a_fourth_number() {
-        // TVs read "-suffix" as a pre-release: 1.0.3-2 is older than 1.0.3.
-        assert!(newer("1.0.3.1", "1.0.3"));
-        assert!(!newer("1.0.3-2", "1.0.3"));
-        assert!(newer("1.0.4", "1.0.3.1"));
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && said.contains("OK"), "{said}");
     }
 }

@@ -201,6 +201,9 @@
 "Disconnect": "断开连接"
 "Forget": "忽略设备"
 "Cancel": "取消"
+"Return to version %1?": "返回版本 %1？"
+"The TV restarts with that version. Apps, sign-ins, saves and settings stay as they are. The version you have now stays on the disk too, so you can return to it in the same way.": "电视将以该版本重启。应用、登录、存档和设置都保持不变。当前版本也会保留在磁盘上，您可以用同样的方式再返回。"
+"Return": "返回"
 
 # ------- VPN 弹窗
 "Add a VPN": "添加 VPN"

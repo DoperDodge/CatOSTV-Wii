@@ -7,4 +7,8 @@ Wants=network-online.target
 Type=oneshot
 ExecStart=/usr/local/lib/catostv/update
 TimeoutStartSec=3h
+# Can be interrupted anywhere, so switching off doesn't wait for it.
+TimeoutStopSec=10
+# The film that is playing comes first.
 Nice=10
+IOSchedulingClass=idle

@@ -45,6 +45,7 @@ use catostv_core::settings::{AppView, RemoteInfo, ShellContext, SystemSnapshot};
 use catostv_core::shell::services::ServiceEffect;
 use catostv_core::shell::wii::{RUMBLE_MS, WiiEffect, WiiWatch};
 use catostv_core::shell::{Effect, Page, Shell, StoreItem, StoreJob, Target};
+use catostv_core::updates::InstallState;
 use catostv_core::usage::{Sampler, Usage};
 use catostv_core::wiimote::button::Button;
 use catostv_core::wiimote::pairing::PairEvent;
@@ -1193,8 +1194,8 @@ struct ShellApp {
     pin_attempts: catostv::hidden_pin::Attempts,
     /// KDE Connect announces "CatosTV" (set once the daemon answers).
     kde_named: bool,
-    /// An update finished: restart the interface shortly.
-    restart_after_update: Option<Instant>,
+    /// When the last update was asked for: an older state isn't about it.
+    update_asked: Option<std::time::SystemTime>,
     updates_checked_at: Option<Instant>,
     catos_apps_checked_at: Option<Instant>,
     update_notice: String,
@@ -1455,6 +1456,7 @@ fn snapshot(appliance: bool, home: &Path) -> (SystemSnapshot, Vec<AppEntry>) {
         ethernet: net::ethernet(&mut r),
         updates: catostv_core::settings::UpdatesView {
             install: catostv_core::updates::read_state(),
+            versions: catostv_core::updates::read_versions(),
             ..Default::default()
         },
         debug: catostv_core::debug::status(process_running("catostv-wlfilter")),
@@ -1602,7 +1604,7 @@ impl ShellApp {
             hidden_apps: Vec::new(),
             pin_attempts: Default::default(),
             shell: Shell::speaking(catostv::i18n::tr),
-            restart_after_update: None,
+            update_asked: None,
             updates_checked_at: None,
             catos_apps_checked_at: None,
             update_notice: String::new(),
@@ -2405,10 +2407,6 @@ impl ShellApp {
             && !self.sys.android_repairing
             && !self.sys.android_restarting
             && !self.sys.updates.apps_installing
-            && !matches!(
-                self.sys.updates.install,
-                Some(catostv_core::updates::InstallState::Running(_))
-            )
     }
 
     /// Show the new volume at once, and set it unless a newer one comes first.
@@ -3583,22 +3581,20 @@ impl ShellApp {
                 }
             }
             Effect::InstallUpdate => {
-                // Never during playback: any app counts (Catfyn's player
-                // included), but not Android's background session, which
-                // runs whenever Android is set up.
-                let busy = self
-                    .mgr()
-                    .running_ids()
-                    .iter()
-                    .any(|id| id != android::SESSION_APP_ID);
-                if busy {
-                    self.show_toast(ctx, "Close what's playing first, then install the update");
-                } else {
-                    self.sys.updates.install = Some(catostv_core::updates::InstallState::Running(
-                        catostv::i18n::tr("Starting the update"),
-                    ));
-                    self.job(|r| r.run_ok(&catostv_core::updates::install_cmd()).map(|_| ()));
-                }
+                // Nothing that runs is changed, so nothing has to be closed.
+                self.update_asked = Some(std::time::SystemTime::now());
+                self.sys.updates.install = Some(InstallState::Running("check".into(), None));
+                self.job(|r| r.run_ok(&catostv_core::updates::install_cmd()).map(|_| ()));
+            }
+            Effect::ReturnToVersion => {
+                self.leave_to_shell = true;
+                let appliance = self.appliance;
+                self.job(move |r| {
+                    r.run_ok(&catostv_core::updates::back_cmd()).map_err(|_| {
+                        catostv_core::Error::msg("There is no version to go back to")
+                    })?;
+                    power::perform(r, power::PowerAction::Reboot, appliance)
+                });
             }
             Effect::SetEthernetIp { connection, config } => {
                 self.job(move |r| net::set_ethernet_ip(r, &connection, &config))
@@ -4072,6 +4068,16 @@ impl ShellApp {
                     || self.shell.catos_store.checking
                     || self.shell.catos_store.installing.is_some()
                 {
+                    return;
+                }
+                // It wouldn't be part of the version that waits for a restart.
+                let updates = &self.sys.updates;
+                let running = matches!(updates.install, Some(InstallState::Running(..)));
+                if running || updates.versions.ready.is_some() {
+                    self.show_toast(
+                        ctx,
+                        "The system update comes first. Try again after the restart",
+                    );
                     return;
                 }
                 if self.jobs.try_spawn(move || {
@@ -5638,28 +5644,41 @@ impl ShellApp {
         }
     }
 
-    /// A new install state, from the progress poll or a refresh. When an
-    /// update has just finished, the new interface takes over. Both paths
-    /// come here: the poll often sees "done" first, and the refresh after
-    /// it would then find nothing new and never restart.
+    /// A new install state and what is on the disk, from the progress poll or
+    /// a refresh.
     fn follow_install(
         &mut self,
         ctx: &egui::Context,
-        st: Option<catostv_core::updates::InstallState>,
+        now: Option<InstallState>,
+        versions: catostv_core::updates::Versions,
     ) {
-        if let Some(catostv_core::updates::InstallState::Done(v)) = &st
-            && catostv_core::updates::newer(v, catostv_core::env::version())
-            // Once per update: a "done" left over from an earlier update
-            // (another version) must not stop this one.
-            && self.sys.updates.install != st
-            && self.restart_after_update.is_none()
-        {
-            self.show_toast(
-                ctx,
-                &catostv::i18n::tr("Updated to %1. Restarting the interface").replace("%1", v),
-            );
-            self.restart_after_update = Some(Instant::now());
+        use catostv_core::updates::{state_is_since, word_about};
+        // (It takes a moment to begin, if it can.)
+        if self.update_asked.is_some_and(|asked| {
+            !state_is_since(asked) && asked.elapsed().is_ok_and(|t| t < Duration::from_secs(15))
+        }) {
+            return;
         }
+        let words = match &now {
+            _ if !matches!(self.sys.updates.install, Some(InstallState::Running(..))) => None,
+            Some(InstallState::Ready(v)) => {
+                Some(("CatosTV %1 is ready. The next restart brings it", v.clone()))
+            }
+            Some(InstallState::Failed(..)) => {
+                Some(("The update didn't work · Settings → Updates", String::new()))
+            }
+            _ => None,
+        };
+        let words = words.or_else(|| {
+            let told = env::state_dir().join("version-told");
+            self.appliance
+                .then(|| word_about(env::version(), &versions, &told))?
+        });
+        if let Some((text, v)) = words {
+            self.show_toast(ctx, &catostv::i18n::tr(text).replace("%1", &v));
+        }
+        self.sys.updates.install = now;
+        self.sys.updates.versions = versions;
     }
 
     fn on_snapshot(
@@ -5679,10 +5698,9 @@ impl ShellApp {
             });
         }
         // The last update check lives here, not in the snapshot.
-        let install = s.updates.install.take();
+        let (install, versions) = (s.updates.install.take(), s.updates.versions.clone());
+        self.follow_install(ctx, install, versions);
         s.updates = self.sys.updates.clone();
-        s.updates.install = install;
-        self.follow_install(ctx, s.updates.install.clone());
         let first = std::mem::take(&mut self.first_snapshot);
         let primary = &self.display.primary;
         if self.appliance
@@ -6068,11 +6086,8 @@ impl eframe::App for ShellApp {
             && !self.sys.updates.apps_checking
         {
             let mut available = Vec::new();
-            if let Some(Ok(catostv_core::updates::Check::Available(manifest))) =
-                &self.sys.updates.check
-            {
-                available.push(format!("CatosTV {}", manifest.version));
-            }
+            let system = self.sys.updates.news();
+            available.extend(system.map(|m| format!("CatosTV {}", m.version)));
             if let Some(Ok(apps)) = &self.sys.updates.apps_check {
                 available.extend(
                     apps.iter()
@@ -6082,10 +6097,7 @@ impl eframe::App for ShellApp {
             let key = available.join(";");
             if !key.is_empty() && key != self.update_notice {
                 self.update_notice = key;
-                let system = matches!(
-                    &self.sys.updates.check,
-                    Some(Ok(catostv_core::updates::Check::Available(_)))
-                );
+                let system = self.sys.updates.news().is_some();
                 let apps = !self.sys.updates.app_updates().is_empty();
                 let notice = match (system, apps) {
                     (true, true) => "Updates available · Settings and Store",
@@ -6516,22 +6528,10 @@ impl eframe::App for ShellApp {
             self.check_catos_apps(false);
         }
         // While an update installs, follow its progress.
-        if matches!(
-            self.sys.updates.install,
-            Some(catostv_core::updates::InstallState::Running(_))
-        ) {
-            if let Some(st) = catostv_core::updates::read_state() {
-                self.follow_install(&ctx, Some(st.clone()));
-                self.sys.updates.install = Some(st);
-            }
+        if matches!(self.sys.updates.install, Some(InstallState::Running(..))) {
+            use catostv_core::updates::{read_state, read_versions};
+            self.follow_install(&ctx, read_state(), read_versions());
             ctx.request_repaint_after(Duration::from_secs(2));
-        }
-        if self
-            .restart_after_update
-            .is_some_and(|t| t.elapsed() > Duration::from_secs(4))
-        {
-            self.restart_after_update = None;
-            self.apply(&ctx, Effect::RestartShell);
         }
         let views = self.look_around();
         self.tick_home_bg(&ctx);

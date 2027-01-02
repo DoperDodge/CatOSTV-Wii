@@ -12,4 +12,6 @@ pub mod services;
 pub mod shell;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod updates;
 pub mod wii;

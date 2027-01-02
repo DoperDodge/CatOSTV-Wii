@@ -107,6 +107,7 @@ pub struct UpdatesView {
     pub checking: bool,
     pub check: Option<Result<crate::updates::Check, String>>,
     pub install: Option<crate::updates::InstallState>,
+    pub versions: crate::updates::Versions,
     pub apps_checking: bool,
     pub apps_check: Option<Result<Vec<crate::flatpak::AppUpdate>, String>>,
     pub apps_installing: bool,
@@ -114,6 +115,21 @@ pub struct UpdatesView {
 }
 
 impl UpdatesView {
+    /// A newer version that isn't on the disk yet.
+    pub fn offered(&self) -> Option<&crate::updates::Manifest> {
+        let Some(Ok(crate::updates::Check::Available(m))) = &self.check else {
+            return None;
+        };
+        let here = [&self.versions.ready, &self.versions.other];
+        (!here.contains(&&Some(m.version.clone()))).then_some(m)
+    }
+
+    /// The one worth a word on Home: not one that didn't start here.
+    pub fn news(&self) -> Option<&crate::updates::Manifest> {
+        self.offered()
+            .filter(|m| self.versions.failed.as_ref() != Some(&m.version))
+    }
+
     pub fn app_updates(&self) -> &[crate::flatpak::AppUpdate] {
         self.apps_check
             .as_ref()
@@ -356,6 +372,12 @@ pub enum RowId {
     UpdateInstall,
     /// The newest release is of another edition.
     UpdateOther,
+    /// Why there is no new version on the TV.
+    UpdateTrouble,
+    /// The new version is ready and waits for it.
+    UpdateRestart,
+    /// The next start takes the version before.
+    UpdateBack,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1037,66 +1059,106 @@ pub fn rows_for(cat: Category, ctx: &ShellContext, apps_filter: &str) -> Vec<Row
             row(RowId::Reboot, "Restart", "", "", RowKind::Action),
             row(RowId::PowerOff, "Power off", "", "", RowKind::Action),
         ],
-        Category::Updates => update_rows(sys),
+        Category::Updates => update_rows(sys, &str::to_string),
         Category::Debug => debug_rows(sys, ctx.prefs.performance),
     }
 }
 
-/// Settings → Updates (`crate::updates`).
-fn update_rows(sys: &SystemSnapshot) -> Vec<Row> {
+/// Settings → Updates (`crate::updates`), put together in the language of
+/// `tr`.
+pub fn update_rows(sys: &SystemSnapshot, tr: crate::shell::wii::Tr) -> Vec<Row> {
     use crate::updates::{Check, InstallState};
     let u = &sys.updates;
-    let running = matches!(u.install, Some(InstallState::Running(_)));
-    let status = match (&u.install, u.checking, &u.check) {
-        (Some(InstallState::Running(d)), _, _) => format!("{d}…"),
-        (Some(InstallState::Failed(r)), _, _) => format!("Update failed: {r}"),
-        (_, true, _) => "Checking…".into(),
-        (_, _, Some(Ok(Check::NotSetUp))) => "Updates aren't set up yet".into(),
-        (_, _, Some(Ok(Check::UpToDate(_)))) => "Up to date".into(),
-        (_, _, Some(Ok(Check::Available(m)))) => format!("Version {} is available", m.version),
-        (_, _, Some(Ok(Check::Other(_)))) => "No update for this edition".into(),
-        (_, _, Some(Err(e))) => e.clone(),
+    let with = |text: &str, value: &str| tr(text).replace("%1", value);
+    let current = with("CatosTV %1", crate::env::version());
+    let info = |id, title: &str, subtitle: &str, value: String| {
+        row(id, title, subtitle, value, RowKind::Info)
+    };
+    if let Some(InstallState::Running(what, percent)) = &u.install {
+        let step = tr(crate::updates::step(what));
+        let status = match percent {
+            Some(percent) => format!("{step} · {percent}%"),
+            None => format!("{step}…"),
+        };
+        let note = tr("You can go on using the TV");
+        return vec![info(RowId::UpdateStatus, &current, &note, status)];
+    }
+
+    let on_disk = &u.versions;
+    let status = match (&on_disk.ready, &u.check) {
+        _ if u.checking => tr("Checking…"),
+        (Some(ready), _) => with("Version %1 is ready", ready),
+        (_, Some(Ok(Check::NotSetUp))) => tr("Updates aren't set up yet"),
+        (_, Some(Ok(Check::Nothing))) => tr("There is no update yet"),
+        (_, Some(Ok(Check::UpToDate(_)))) => tr("Up to date"),
+        (_, Some(Ok(Check::Available(m)))) => with("Version %1 is available", &m.version),
+        (_, Some(Ok(Check::Other(_)))) => tr("No update for this edition"),
+        (_, Some(Err(e))) => tr(e),
         _ => String::new(),
     };
-    let mut v = vec![row(
-        RowId::UpdateStatus,
-        &format!("CatosTV {}", crate::env::version()),
-        "",
-        status,
-        RowKind::Info,
-    )];
-    if let Some(Ok(Check::Available(m))) = &u.check
-        && !running
-    {
+    let note = match (&on_disk.ready, u.offered()) {
+        (_, Some(_)) => tr("You can go on using the TV. The next restart brings it"),
+        (Some(_), _) => tr("The next restart brings it"),
+        _ => String::new(),
+    };
+    let mut v = vec![info(RowId::UpdateStatus, &current, &note, status)];
+    if let Some(InstallState::Failed(why, detail)) = &u.install {
+        v.push(info(
+            RowId::UpdateTrouble,
+            &tr("The update didn't work"),
+            &with(why, detail),
+            String::new(),
+        ));
+    } else if let Some(failed) = &on_disk.failed {
+        v.push(info(
+            RowId::UpdateTrouble,
+            &with("Version %1 didn't start", failed),
+            &tr("The TV went back to this version. Nothing is lost"),
+            String::new(),
+        ));
+    }
+    if on_disk.ready.is_some() {
         v.push(row(
-            RowId::UpdateInstall,
-            &format!("Install version {}", m.version),
-            "Waits until nothing is playing; the TV restarts its interface",
+            RowId::UpdateRestart,
+            &tr("Restart now"),
+            "",
             "",
             RowKind::Primary,
         ));
     }
-    if let Some(Ok(Check::Other(m))) = &u.check
-        && !running
-    {
+    if let Some(m) = u.offered() {
         v.push(row(
-            RowId::UpdateOther,
-            &format!("CatosTV {}", m.version),
-            "Installing it would replace this one and what it adds",
-            "Another edition",
-            RowKind::Info,
+            RowId::UpdateInstall,
+            &with("Install version %1", &m.version),
+            "",
+            "",
+            RowKind::Primary,
         ));
     }
-    if !running {
+    if let Some(Ok(Check::Other(m))) = &u.check {
+        v.push(info(
+            RowId::UpdateOther,
+            &with("CatosTV %1", &m.version),
+            &tr("Installing it would replace this one and what it adds"),
+            tr("Another edition"),
+        ));
+    }
+    v.push(row(
+        RowId::UpdateCheck,
+        &tr("Check for updates"),
+        "",
+        "",
+        RowKind::Action,
+    ));
+    if let Some(other) = &on_disk.other {
         v.push(row(
-            RowId::UpdateCheck,
-            "Check for updates",
-            "",
+            RowId::UpdateBack,
+            &with("Return to version %1", other),
+            &tr("If this one gives you trouble. Apps, sign-ins and settings stay"),
             "",
             RowKind::Action,
         ));
     }
-
     v
 }
 

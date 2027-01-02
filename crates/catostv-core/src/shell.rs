@@ -1048,6 +1048,10 @@ pub enum Overlay {
     RepairConfirm {
         index: usize,
     },
+    /// "Return to version …?", with the same two buttons.
+    BackConfirm {
+        index: usize,
+    },
     AudioOutputs {
         index: usize,
     },
@@ -1129,6 +1133,7 @@ impl Overlay {
             | Overlay::Service { index, .. }
             | Overlay::StoreChoice { index }
             | Overlay::RepairConfirm { index }
+            | Overlay::BackConfirm { index }
             | Overlay::ApkList { index }
             | Overlay::KdeDevice { index, .. }
             | Overlay::QuickNetwork { index }
@@ -1454,6 +1459,8 @@ pub enum Effect {
     AndroidRestart,
     /// Reset Android apps and user data after confirmation.
     AndroidRepair,
+    /// Restart with the other version on the disk.
+    ReturnToVersion,
     /// List a folder for the APK picker (`None` = the starting places,
     /// after mounting removable drives).
     BrowseApks(Option<String>),
@@ -1682,10 +1689,13 @@ impl Shell {
     }
 
     /// Like [`Shell::settings_rows`], with the texts of the Wii Remote's
-    /// pages put together in the language of `tr`.
+    /// pages and of the updates put together in the language of `tr`.
     pub fn settings_rows_in(&self, ctx: &ShellContext, tr: wii::Tr) -> Vec<settings::Row> {
         if let Some(page) = self.wii_page() {
             return wii::rows(page, ctx, tr);
+        }
+        if self.current_category() == Category::Updates {
+            return settings::update_rows(ctx.sys, tr);
         }
         let mut rows = settings::rows_for(self.current_category(), ctx, &self.apps_filter);
         if self.current_category() == Category::Network {
@@ -1889,7 +1899,9 @@ impl Shell {
             // While a folder loads, keep the row index (Back restores it).
             Overlay::ApkList { .. } if matches!(self.apks, Scan::Busy) => usize::MAX,
             Overlay::ApkList { .. } => self.apks.items().len().max(1),
-            Overlay::StoreChoice { .. } | Overlay::RepairConfirm { .. } => 2,
+            Overlay::StoreChoice { .. }
+            | Overlay::RepairConfirm { .. }
+            | Overlay::BackConfirm { .. } => 2,
             Overlay::Running(dialog) => self.running_len(dialog, ctx),
             Overlay::WifiPassword { .. }
             | Overlay::DebugPassword { .. }
@@ -3441,6 +3453,10 @@ impl Shell {
             RowId::VpnAdd => self.open_vpn_add(),
             RowId::UpdateCheck => vec![Effect::CheckUpdates],
             RowId::UpdateInstall => vec![Effect::InstallUpdate],
+            RowId::UpdateBack => {
+                self.overlays.push(Overlay::BackConfirm { index: 0 });
+                vec![]
+            }
             RowId::BtRadio if sys.bluetooth.available => {
                 vec![Effect::SetBluetooth(!sys.bluetooth.powered)]
             }
@@ -3613,7 +3629,7 @@ impl Shell {
                 vec![]
             }
             RowId::RestartShell => vec![Effect::RestartShell],
-            RowId::Reboot => {
+            RowId::Reboot | RowId::UpdateRestart => {
                 self.overlays.push(Overlay::Power { index: 1 });
                 vec![]
             }
@@ -4459,7 +4475,12 @@ impl Shell {
                     _ => vec![],
                 }
             }
-            Overlay::RepairConfirm { index } => {
+            ask @ (Overlay::RepairConfirm { .. } | Overlay::BackConfirm { .. }) => {
+                let (index, effect) = match ask {
+                    Overlay::RepairConfirm { index } => (index, Effect::AndroidRepair),
+                    Overlay::BackConfirm { index } => (index, Effect::ReturnToVersion),
+                    _ => return vec![],
+                };
                 let i = *index;
                 match action {
                     Action::Left | Action::Up => {
@@ -4476,11 +4497,7 @@ impl Shell {
                     }
                     _ if is_ok => {
                         self.overlays.pop();
-                        if i == 1 {
-                            vec![Effect::AndroidRepair]
-                        } else {
-                            vec![]
-                        }
+                        if i == 1 { vec![effect] } else { vec![] }
                     }
                     _ => vec![],
                 }

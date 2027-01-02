@@ -106,7 +106,18 @@ def main():
         fail("No CatosTV signing key on this TV")
     with open("/run/lock/catostv-app-install", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if update_waits():
+            fail("A new version of CatosTV waits for a restart, which would lose this")
         install(package)
+
+
+def update_waits():
+    # system-update made that version from a copy of the programs.
+    try:
+        with open("/var/lib/catostv/versions.txt") as f:
+            return any(line.startswith("ready = ") for line in f)
+    except OSError:
+        return False
 
 
 def install(package):

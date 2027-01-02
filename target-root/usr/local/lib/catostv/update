@@ -1,223 +1,239 @@
 #!/usr/bin/python3 -I
 # CatosTV Settings → Updates → Install. Run as root by
-# catostv-update.service. Downloads and verifies everything itself, never
-# uses a file the interface fetched:
-#   1. manifest + detached signature from the address in
-#      /etc/catostv/updates.conf, verified with gpgv against
-#      /usr/share/catostv/updates.gpg;
-#   2. upgrades system packages from the manifest's Arch Linux Archive day,
-#      keeps newer installed versions, and adds missing required packages;
-#   3. the CatosTV package (sha256 from the signed manifest): binaries to
-#      /usr/local/bin, files over / as the installer copies them.
+# catostv-update.service. Finds the newest release, downloads and checks it,
+# never using a file the interface fetched, and hands over to that version's
+# own system-update, which puts it together next to the running one. Nothing
+# that runs is changed (docs/UPDATES.md).
+#
+#   1. The address in /etc/catostv/updates.conf gives GitHub's list of
+#      releases, or a manifest.json itself (crates/catostv-core/src/updates.rs
+#      says what is in it). The manifest must be signed with the key in
+#      /usr/share/catostv/releases.gpg.
+#   2. The package must have the SHA-256 from the manifest. A download that
+#      was cut off goes on where it stopped.
+#
 # Progress for the interface: /run/catostv/update-state, one line
-# "<running|done|failed>\t<detail>". Log: journalctl -u catostv-update.
+# "<running|ready|done|failed>\t<what>\t<percent, or what %1 in a reason is>".
+# "ready": the next start takes it. "done": there is nothing newer.
+# Log: journalctl -u catostv-update.
 import hashlib
+import http.client
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.request
 
 CONFIG = "/etc/catostv/updates.conf"
-KEYRING = "/usr/share/catostv/updates.gpg"
+KEYRING = "/usr/share/catostv/releases.gpg"
 STATE = "/run/catostv/update-state"
 WORK = "/var/lib/catostv/update"
-MIRRORLIST = "/etc/pacman.d/mirrorlist"
-TV_HOME = "/home/catostv"
+TOLD = "/var/lib/catostv/versions.txt"  # from system-update
+# Under way: the next start goes on with it. Holds how often it was begun.
+WANTED = f"{WORK}/wanted"
 
 
-def state(phase, detail):
+def state(phase, what, percent=""):
+    if read(STATE).split("\t")[:2] != [phase, what]:
+        print(f"{phase}: {what}", flush=True)
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     tmp = STATE + ".tmp"
     with open(tmp, "w") as f:
-        f.write(f"{phase}\t{detail}\n")
+        f.write(f"{phase}\t{what}\t{percent}\n")
     os.chmod(tmp, 0o644)
     os.replace(tmp, STATE)
-    print(f"{phase}: {detail}", flush=True)
 
 
-def fail(reason):
+def fail(reason, error=None):
+    if error:
+        print(f"{type(error).__name__}: {error}", flush=True)
     state("failed", reason)
     sys.exit(1)
 
 
-def fetch(url, path, limit):
-    req = urllib.request.Request(url, headers={"User-Agent": "CatosTV-updater"})
-    with urllib.request.urlopen(req, timeout=60) as r, open(path, "wb") as f:
-        n = 0
-        while chunk := r.read(1 << 20):
-            n += len(chunk)
-            if n > limit:
-                raise ValueError("download too large")
-            f.write(chunk)
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return ""
 
 
-def run(cmd, what, **kwargs):
-    print("+", " ".join(cmd), flush=True)
-    result = subprocess.run(cmd, **kwargs)
-    if result.returncode != 0:
-        fail(what)
-    return result
+def config():
+    found = {}
+    for line in read(CONFIG).splitlines():
+        key, _, value = line.partition("=")
+        if not line.lstrip().startswith("#"):
+            found.setdefault(key.strip(), value.strip())
+    return found
 
 
-def upgrade_packages(wanted):
-    run(["pacman", "-Syy", "--noconfirm"], "Refreshing the system package lists failed")
-    missing = []
-    if wanted:
-        needed = subprocess.run(["pacman", "-T", "--", *wanted],
-                                stdout=subprocess.PIPE, text=True)
-        if needed.returncode not in (0, 127):  # pacman returns 127 for unmet dependencies.
-            fail("Checking the required system packages failed")
-        missing = needed.stdout.split()
+def fetch(url, path, limit, tell=lambda percent: None):
+    """Goes on where an earlier try stopped, and tries again for a while."""
+    part = path + ".part"
+    for pause in (5, 20, 60, None):
+        have = os.path.getsize(part) if os.path.exists(part) else 0
+        headers = {"User-Agent": "CatosTV-updater"}
+        if have:
+            headers["Range"] = f"bytes={have}-"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as r:
+                if r.status != 206:
+                    have = 0
+                size = have + (r.length or 0)
+                with open(part, "ab" if have else "wb") as f:
+                    while have <= limit and (chunk := r.read(1 << 18)):
+                        f.write(chunk)
+                        have += len(chunk)
+                        tell(min(99, have * 100 // max(size, 1)))
+                if have > limit:
+                    os.remove(part)
+                    raise ValueError("it is too large")
+                if have < size:
+                    raise OSError("it was cut off")
+            os.replace(part, path)
+            return
+        except (OSError, http.client.HTTPException) as e:
+            answer = getattr(e, "code", 0)
+            if answer in (404, 410) or pause is None:
+                raise
+            if answer == 416 and have:
+                os.remove(part)  # It isn't a part of this.
+            print(f"{url}: {e}; once more in {pause} s", flush=True)
+            time.sleep(pause)
 
-    # Explicit targets can downgrade even with a single -u. Pass only missing
-    # packages and check what pacman plans to install for their dependencies.
-    upgrade = ["pacman", "-Su", "--needed", "--noconfirm"]
-    plan = run(upgrade + ["--print", "--print-format", "%n %v", "--", *missing],
-               "Resolving the system packages failed", stdout=subprocess.PIPE, text=True)
-    current = run(["pacman", "-Q"], "Reading the installed system packages failed",
-                  stdout=subprocess.PIPE, text=True)
-    installed = dict(line.split() for line in current.stdout.splitlines())
-    for line in plan.stdout.splitlines():
-        name, version = line.split()
-        if name not in installed or installed[name] == version:
-            continue
-        comparison = run(["vercmp", version, installed[name]], "Comparing package versions failed",
-                         stdout=subprocess.PIPE, text=True)
-        if int(comparison.stdout) < 0:
-            fail(f"The update would downgrade {name} from {installed[name]} to {version}")
 
-    run(upgrade + ["--", *missing], "Updating the system packages failed")
+def manifest_address(url):
+    """Where the newest release's manifest is, and its signature."""
+    answer = f"{WORK}/answer.json"
+    fetch(url, answer, 4 << 20)
+    releases = json.loads(read(answer))
+    if not isinstance(releases, list):
+        return url, url + ".sig"
+    newest = None
+    for release in releases:
+        found = {a["name"]: a["browser_download_url"] for a in release["assets"]}
+        key = version_key(release["tag_name"].lstrip("v"))
+        if {"manifest.json", "manifest.json.sig"} <= found.keys() and (not newest or key > newest[0]):
+            newest = key, (found["manifest.json"], found["manifest.json.sig"])
+    return newest and newest[1]
 
 
 def version_key(v):
-    nums, _, suffix = v.partition("-")
-    return [int(x) if x.isdigit() else 0 for x in nums.split(".")], 0 if suffix else 1
+    """As catostv_core::updates::version_key:
+    1.0.3.21-dev < 1.0.3.21 < 1.0.3.21-wii.1 < 1.0.3.21-wii.2 < 1.0.3.22"""
+    numbers, _, suffix = v.partition("-")
+    numbers = [int(n) if re.fullmatch("[0-9]+", n) else 0 for n in numbers.split(".")]
+    while numbers and not numbers[-1]:
+        numbers.pop()
+    edition = re.fullmatch(r"wii\.([0-9]+)", suffix)
+    return numbers, int(edition[1]) if edition else -1 if suffix else 0
+
+
+def checked(manifest):
+    """The manifest's text as (version, edition, package address, its SHA-256)."""
+    try:
+        m = json.loads(manifest)
+        version, edition = m["version"], m.get("edition", "")
+        url, sha = m["package"]["url"], m["package"]["sha256"].lower()
+        good = (re.fullmatch(r"[0-9][0-9A-Za-z.-]{0,31}", version)
+                and re.match(r"https?://", url) and re.fullmatch(r"[0-9a-f]{64}", sha))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        good = False
+    if not good:
+        fail("The update information is damaged")
+    return version, edition or "", url, sha
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def main():
-    state("running", "Checking the update")
-    config = {}
-    try:
-        for line in open(CONFIG):
-            k, _, v = line.strip().partition("=")
-            if not line.lstrip().startswith("#"):
-                config.setdefault(k.strip(), v.strip())
-    except OSError:
-        pass
-    url = config.get("url")
-    if not url or not re.match(r"^https?://", url):
+    state("running", "check")
+    conf = config()
+    url = conf.get("url", "")
+    if not re.match(r"https?://", url) or not os.path.exists(KEYRING):
         fail("Updates aren't set up yet")
-    if not os.path.exists(KEYRING):
-        fail("No update signing key on this TV")
-    shutil.rmtree(WORK, ignore_errors=True)
-    os.makedirs(WORK, mode=0o700)
-    man, sig = f"{WORK}/manifest.json", f"{WORK}/manifest.json.sig"
+    os.makedirs(WORK, mode=0o700, exist_ok=True)
+    begun = int(read(WANTED).strip() or 0) + 1
     try:
-        fetch(url, man, 1 << 20)
-        fetch(url + ".sig", sig, 1 << 16)
-    except Exception as e:  # noqa: BLE001 - any network error
-        fail(f"Can't reach the update server ({e})")
-    if subprocess.run(["gpgv", "--keyring", KEYRING, sig, man]).returncode != 0:
-        fail("The update is not signed by CatosTV")
+        if begun > 4:
+            fail("The update was interrupted again and again")
+        with open(WANTED, "w") as f:
+            f.write(f"{begun}\n")
+        update(url, conf.get("edition", ""))
+    finally:
+        # Not when the TV is switched off: that ends this without coming here.
+        os.remove(WANTED)
+
+
+def update(url, ours):
+    manifest, signature = f"{WORK}/manifest.json", f"{WORK}/manifest.json.sig"
+    for left in ("answer.json", "manifest.json", "manifest.json.sig"):
+        for path in (f"{WORK}/{left}", f"{WORK}/{left}.part"):
+            if os.path.exists(path):
+                os.remove(path)
+    shutil.rmtree(f"{WORK}/stage", ignore_errors=True)
     try:
-        m = json.load(open(man))
-        version = m["version"]
-        date = m["archive_date"]
-        pkg_url = m["package"]["url"]
-        pkg_sha = m["package"]["sha256"].lower()
-    except (ValueError, KeyError, TypeError):
-        fail("The update information is damaged")
-    if not (re.fullmatch(r"[0-9][0-9A-Za-z.-]{0,31}", version)
-            and re.fullmatch(r"\d{4}/\d{2}/\d{2}", date)
-            and re.match(r"^https?://", pkg_url)
-            and re.fullmatch(r"[0-9a-f]{64}", pkg_sha)):
-        fail("The update information is damaged")
+        address = manifest_address(url)
+        if address:
+            fetch(address[0], manifest, 1 << 20)
+            fetch(address[1], signature, 1 << 16)
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError) as e:
+        fail("Can't reach the update server", e)
+    if not address:
+        fail("There is no update yet")
+    if subprocess.run(["gpgv", "--keyring", KEYRING, signature, manifest]).returncode != 0:
+        fail("The update isn't signed by this CatosTV's maker")
+    version, edition, package, sha = checked(read(manifest))
     out = subprocess.run(["/usr/local/bin/catostv-diag", "version"], capture_output=True, text=True)
     current = out.stdout.split()[-1] if out.returncode == 0 and out.stdout.split() else "0"
     if version_key(version) <= version_key(current):
         state("done", current)
         return
     # It would replace this edition and take what it adds away.
-    if m.get("edition", "") != config.get("edition", ""):
+    if edition != ours:
         fail("This release is for another edition of CatosTV")
+    if re.search(rf"(?m)^ready = {re.escape(version)}$", read(TOLD)):
+        state("ready", version)
+        return
 
-    state("running", f"Downloading CatosTV {version}")
-    pkg = f"{WORK}/catostv.tar.zst"
-    try:
-        fetch(pkg_url, pkg, 1 << 30)
-    except Exception as e:  # noqa: BLE001
-        fail(f"Download failed ({e})")
-    h = hashlib.sha256()
-    with open(pkg, "rb") as f:
-        while chunk := f.read(1 << 20):
-            h.update(chunk)
-    if h.hexdigest() != pkg_sha:
-        fail("The download is damaged (checksum)")
-
+    path = f"{WORK}/{sha}.tar.zst"
+    for name in os.listdir(WORK):
+        if ".tar.zst" in name and not name.startswith(sha):
+            os.remove(f"{WORK}/{name}")
+    if not os.path.exists(path):
+        state("running", "fetch", 0)
+        try:
+            fetch(package, path, 1 << 30, lambda percent: state("running", "fetch", percent))
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            fail("Downloading the update failed", e)
+    if sha256(path) != sha:
+        os.remove(path)
+        fail("The download is damaged")
     stage = f"{WORK}/stage"
     os.makedirs(stage)
-    run(["tar", "--zstd", "-xf", pkg, "-C", stage, "--no-same-owner"], "The download could not be unpacked")
-    # Packages this version needs that an older one did not.
-    wanted = []
-    try:
-        wanted = [p for p in open(f"{stage}/root/usr/share/catostv/packages.txt").read().split()
-                  if re.fullmatch(r"[a-z0-9@._+-]+", p)]
-    except OSError:
-        pass
+    if subprocess.run(["tar", "--zstd", "-xf", path, "-C", stage, "--no-same-owner"]).returncode != 0:
+        fail("The download can't be unpacked")
 
-    state("running", "Updating system packages")
-    backup = MIRRORLIST + ".catostv-backup"
-    if not os.path.exists(backup) and os.path.exists(MIRRORLIST):
-        shutil.copy2(MIRRORLIST, backup)
-    with open(MIRRORLIST, "w") as f:
-        f.write(f"# CatosTV {version}: packages as of {date} (Arch Linux Archive).\n"
-                f"# Your previous list: {backup}\n"
-                f"Server = https://archive.archlinux.org/repos/{date}/$repo/os/$arch\n")
-    upgrade_packages(wanted)
-
-    state("running", f"Installing CatosTV {version}")
-    for b in sorted(os.listdir(f"{stage}/bin")):
-        if not re.fullmatch(r"catostv-[a-z-]+", b):
-            continue
-        run(["install", "-m", "755", f"{stage}/bin/{b}", f"/usr/local/bin/{b}"], f"Installing {b} failed")
-    # Other programs (CatTube, which may be running) are replaced, not
-    # written over: a running program's file cannot be overwritten.
-    bindir = f"{stage}/root/usr/local/bin"
-    if os.path.isdir(bindir):
-        for b in sorted(os.listdir(bindir)):
-            src = os.path.join(bindir, b)
-            if os.path.isfile(src) and not os.path.islink(src):
-                run(["install", "-m", "755", src, f"/usr/local/bin/{b}"], f"Installing {b} failed")
-                os.remove(src)
-    # The TV's keyboard layout lives in this file; keep it (as deploy.sh).
-    env = f"{TV_HOME}/.config/labwc/environment"
-    keep = open(env).read() if os.path.exists(env) else None
-    run(["cp", "-a", "--no-preserve=mode,ownership", f"{stage}/root/.", "/"], "Installing the files failed")
-    if keep is not None:
-        open(env, "w").write(keep)
-    run(["chmod", "755", "/usr/local/bin/catostv-session", f"{TV_HOME}/.config/labwc/autostart"],
-        "Setting file modes failed")
-    run(["find", "/usr/local/lib/catostv", "-type", "f", "-exec", "chmod", "755", "{}", "+"],
-        "Setting file modes failed")
-    # Only what the package ships in the TV account's home (never chown -R:
-    # Android's data there has Android's own owners).
-    home_stage = f"{stage}/root{TV_HOME}"
-    for root, dirs, files in os.walk(home_stage):
-        for name in dirs + files:
-            rel = os.path.relpath(os.path.join(root, name), home_stage)
-            shutil.chown(os.path.join(TV_HOME, rel), "catostv", "catostv")
-    subprocess.run(["systemctl", "daemon-reload"])
-    subprocess.run(["udevadm", "control", "--reload"])
-    # The version's own setup steps (shared with the installer).
-    if os.access("/usr/local/lib/catostv/post-install", os.X_OK):
-        run(["/usr/local/lib/catostv/post-install"], "Setting up the new version failed")
-    if os.access("/usr/local/lib/catostv/boot-splash-setup", os.X_OK):
-        subprocess.run(["/usr/local/lib/catostv/boot-splash-setup"])
-    shutil.rmtree(WORK, ignore_errors=True)
-    state("done", version)
+    program = f"{stage}/root/usr/local/lib/catostv/system-update"
+    print("+", program, "install", stage, flush=True)
+    done = subprocess.run([sys.executable, "-I", program, "install", stage]).returncode == 0
+    shutil.rmtree(stage, ignore_errors=True)
+    if not done:
+        # It has said why, unless it broke.
+        if not read(STATE).startswith("failed"):
+            fail("Something went wrong. The log has the details")
+        sys.exit(1)
+    os.remove(path)
 
 
 if __name__ == "__main__":

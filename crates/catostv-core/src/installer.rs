@@ -3,8 +3,10 @@
 //! ```text
 //! Welcome → Keyboard → Network ─┬→ Wi-Fi password ─┐
 //!                               └──────────────────┴→ Disk → Time zone → Confirm → Installing → Done
-//!                                                                                         └→ Failed
+//!                                                      └→ Found ─────────────────────────┘     └→ Failed
 //! ```
+//!
+//! "Found": the disk has a CatosTV, which can be updated instead.
 //!
 //! Like [`crate::shell`], this module only decides focus and meaning; the
 //! GUI performs [`Effect`]s on worker threads and reports results back.
@@ -16,7 +18,7 @@
 //!   its system with pacstrap), except in dry-run mode;
 //! * no input is accepted while installing.
 
-use crate::disk::DiskCandidate;
+use crate::disk::{DiskCandidate, Installed};
 use crate::input::Action;
 use crate::install::InstallEvent;
 use crate::keyboard;
@@ -31,6 +33,7 @@ pub enum Step {
     Network,
     WifiPassword,
     Disk,
+    Found,
     Timezone,
     Confirm,
     Installing,
@@ -45,7 +48,7 @@ impl Step {
             Self::Welcome => 0,
             Self::Keyboard => 1,
             Self::Network | Self::WifiPassword => 2,
-            Self::Disk => 3,
+            Self::Disk | Self::Found => 3,
             Self::Timezone => 4,
             Self::Confirm | Self::Installing | Self::Failed => 5,
             Self::Done => 6,
@@ -100,6 +103,11 @@ pub enum Effect {
         timezone: String,
         keyboard: String,
     },
+    /// Bring the CatosTV on the disk to this version, and keep everything.
+    StartUpdate {
+        disk: String,
+        on_it: Installed,
+    },
     Reboot,
     PowerOff,
 }
@@ -146,7 +154,7 @@ pub struct Installer {
     pub step: Step,
     pub dry_run: bool,
     /// Welcome: 0 = Start, 1 = Power off. Done: 0 = Restart, 1 = Power off.
-    /// Failed: 0 = Try again, 1 = Power off.
+    /// Failed: 0 = Try again, 1 = Power off. Found: 0 = Update, 1 = Install anew.
     pub choice: usize,
     /// Index into [`keyboard::LAYOUTS`].
     pub kb_index: usize,
@@ -166,6 +174,8 @@ pub struct Installer {
     /// 0 = Cancel, 1 = Erase & install, 2 = installed graphics choice.
     pub confirm_index: usize,
     pub progress: Progress,
+    /// What is being done is an update.
+    pub updating: bool,
     pub failure: Option<(String, bool)>,
     /// One-line message shown on the current page (validation, errors).
     pub notice: Option<String>,
@@ -206,6 +216,7 @@ impl Installer {
             tz_index: 0,
             confirm_index: 0,
             progress: Progress::default(),
+            updating: false,
             failure: None,
             notice: None,
             gpu: crate::gpu::GpuChoice::default(),
@@ -257,7 +268,7 @@ impl Installer {
             return self.back();
         }
         match self.step {
-            Step::Welcome | Step::Done | Step::Failed => self.handle_choice(action),
+            Step::Welcome | Step::Found | Step::Done | Step::Failed => self.handle_choice(action),
             Step::Network => self.handle_network(action),
             Step::WifiPassword => self.handle_password(action),
             Step::Keyboard => {
@@ -327,13 +338,7 @@ impl Installer {
                             return vec![];
                         };
                         let disk = disk.disk.path.clone();
-                        self.goto(Step::Installing);
-                        self.progress = Progress {
-                            index: 0,
-                            total: 1,
-                            label: String::new(),
-                            ..Progress::default()
-                        };
+                        self.begin(false);
                         return vec![Effect::StartInstall {
                             disk,
                             timezone: self.timezone().to_string(),
@@ -348,12 +353,29 @@ impl Installer {
         }
     }
 
+    fn begin(&mut self, updating: bool) {
+        self.goto(Step::Installing);
+        self.updating = updating;
+        self.progress = Progress {
+            total: 1,
+            ..Progress::default()
+        };
+    }
+
+    /// The CatosTV on the chosen disk.
+    pub fn found(&self) -> Option<&Installed> {
+        let disk = self.selected_disk().filter(|d| d.eligible())?;
+        disk.catostv.as_ref()
+    }
+
     fn previous_step(&self) -> Option<Step> {
         Some(match self.step {
             Step::Keyboard => Step::Welcome,
             Step::Network => Step::Keyboard,
             Step::WifiPassword if self.connecting.is_none() => Step::Network,
             Step::Disk => Step::Network,
+            Step::Found => Step::Disk,
+            Step::Timezone if self.found().is_some() => Step::Found,
             Step::Timezone => Step::Disk,
             Step::Confirm => Step::Timezone,
             _ => return None,
@@ -379,6 +401,22 @@ impl Installer {
                 return match (self.step, self.choice) {
                     (Step::Welcome, 0) => {
                         self.goto(Step::Keyboard);
+                        vec![]
+                    }
+                    (Step::Found, 0) => {
+                        let Some(d) = self.selected_disk().filter(|d| d.eligible()) else {
+                            self.goto(Step::Disk);
+                            return vec![];
+                        };
+                        let Some(on_it) = d.catostv.clone() else {
+                            return vec![];
+                        };
+                        let disk = d.disk.path.clone();
+                        self.begin(true);
+                        vec![Effect::StartUpdate { disk, on_it }]
+                    }
+                    (Step::Found, _) => {
+                        self.goto(Step::Timezone);
                         vec![]
                     }
                     (Step::Done, 0) => vec![Effect::Reboot],
@@ -481,6 +519,7 @@ impl Installer {
                 };
                 match &d.blocked {
                     Some(reason) => self.notice = Some(format!("Can't use this disk: {reason}")),
+                    None if d.catostv.is_some() => self.goto(Step::Found),
                     None => self.goto(Step::Timezone),
                 }
             }
@@ -521,7 +560,7 @@ impl Installer {
                 self.osk.set_focus(r, c);
                 true
             }
-            (Step::Welcome | Step::Done | Step::Failed, Target::Item(i)) if i < 2 => {
+            (Step::Welcome | Step::Found | Step::Done | Step::Failed, Target::Item(i)) if i < 2 => {
                 self.choice = i;
                 true
             }
@@ -591,12 +630,12 @@ impl Installer {
             Ok(v) => Scan::Done(v),
             Err(e) => Scan::Failed(e),
         };
-        // Focus the first eligible disk.
-        self.disk_index = self
-            .disks
-            .items()
+        // The disk with CatosTV on it, else the first one that can be used.
+        let disks = self.disks.items();
+        self.disk_index = disks
             .iter()
-            .position(DiskCandidate::eligible)
+            .position(|d| d.eligible() && d.catostv.is_some())
+            .or_else(|| disks.iter().position(DiskCandidate::eligible))
             .unwrap_or(0);
     }
 
@@ -726,6 +765,7 @@ mod tests {
             },
             blocked: blocked.map(String::from),
             warnings: vec![],
+            catostv: None,
         }
     }
 
@@ -799,6 +839,54 @@ mod tests {
         i.on_install_event(InstallEvent::Finished);
         assert_eq!(i.step, Step::Done);
         assert_eq!(press(&mut i, &[Ok]), vec![Effect::Reboot]);
+    }
+
+    #[test]
+    fn a_disk_with_catostv_can_be_updated() {
+        let on_it = Installed {
+            root: "/dev/sdb2".into(),
+            esp: "/dev/sdb1".into(),
+        };
+        let with_it = |blocked| DiskCandidate {
+            catostv: Some(on_it.clone()),
+            ..disk("/dev/sdb", blocked)
+        };
+        let mut f = Installer::new(false);
+        f.step = Step::Disk;
+        // It comes first, before a disk that would be erased.
+        f.on_disks(Result::Ok(vec![disk("/dev/sda", None), with_it(None)]));
+        assert_eq!(f.disk_index, 1);
+        assert!(press(&mut f, &[Ok]).is_empty());
+        assert_eq!((f.step, f.choice), (Step::Found, 0));
+        // Erasing it is the other choice, with its own question, and the way
+        // back leads through here.
+        press(&mut f, &[Down, Ok]);
+        assert_eq!(f.step, Step::Timezone);
+        press(&mut f, &[Back]);
+        assert_eq!((f.step, f.choice), (Step::Found, 0));
+        let update = Effect::StartUpdate {
+            disk: "/dev/sdb".into(),
+            on_it: on_it.clone(),
+        };
+        assert_eq!(press(&mut f, &[Ok]), [update]);
+        assert!(f.step == Step::Installing && f.updating && !f.can_go_back());
+        // A failure, and then an installation on the other disk.
+        f.on_install_event(InstallEvent::Failed {
+            message: "No".into(),
+            disk_modified: true,
+        });
+        assert_eq!(press(&mut f, &[Ok]), [Effect::ScanDisks]);
+        f.on_disks(Result::Ok(vec![
+            disk("/dev/sda", None),
+            with_it(Some("In use")),
+        ]));
+        assert_eq!(f.disk_index, 0);
+        press(&mut f, &[Ok, Ok, Right]);
+        assert!(matches!(
+            press(&mut f, &[Ok])[..],
+            [Effect::StartInstall { .. }]
+        ));
+        assert!(!f.updating);
     }
 
     #[test]

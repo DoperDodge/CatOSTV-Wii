@@ -344,6 +344,9 @@ pub enum Op {
     /// Run a command and report its output lines as progress
     /// ([`InstallEvent::Detail`]); used for pacstrap.
     Stream(Cmd),
+    /// `system-update`, which tells its progress itself and doesn't need a
+    /// second try: it makes its own.
+    Update(Cmd),
 }
 
 /// The time an install command gets when it sets none of its own. The
@@ -399,7 +402,9 @@ impl Op {
             Self::EnableLine { path, line } => format!("enable \"{line}\" in {path}"),
             Self::WaitForPath { path, secs } => format!("wait up to {secs}s for {path}"),
             Self::AssertExists(p) => format!("verify {p} exists"),
-            Self::Stream(cmd) => format!("$ {}   (progress shown)", cmd.display_redacted()),
+            Self::Stream(cmd) | Self::Update(cmd) => {
+                format!("$ {}   (progress shown)", cmd.display_redacted())
+            }
         }
     }
 }
@@ -417,6 +422,134 @@ pub struct Step {
 pub struct Plan {
     pub config: InstallConfig,
     pub steps: Vec<Step>,
+}
+
+/// Ask the update server for the newest release and pin pacman to its day of
+/// the Arch Linux Archive (else this ISO's day, else the fastest mirrors); a
+/// newer release's files replace the ISO's. pacstrap copies the pinned list
+/// into the new system. See updates::prepare_live.
+///
+/// And pacman gets the keys it checks packages with. The live system makes
+/// them at boot, but only once a time server has set the clock: never on a
+/// network that blocks those, and then all packages would be refused after
+/// they were loaded. (Waits if it is under way, and does nothing if it is
+/// done.)
+fn prepare_live_step() -> Step {
+    Step {
+        label: "Checking for updates".into(),
+        destructive: false,
+        ops: vec![
+            Op::run(Cmd::new("systemctl").args([
+                "start",
+                "--job-mode=ignore-dependencies",
+                "pacman-init.service",
+            ])),
+            // releng's own reflector.service may still be rewriting the
+            // same file from boot; stop it first.
+            Op::try_run(Cmd::new("systemctl").args(["stop", "reflector.service"])),
+            Op::try_run(
+                Cmd::new(format!("{LIVE_BIN_DIR}/catostv-diag"))
+                    .arg("install-prepare")
+                    .timeout(Duration::from_secs(2400)),
+            ),
+        ],
+    }
+}
+
+/// The steps that update the CatosTV on a disk from the live system, with
+/// the program a TV updates itself with (docs/UPDATES.md): the new version
+/// is put together next to the old one, which stays for a way back.
+pub fn update_steps(disk: &str, on_it: &disk::Installed) -> Vec<Step> {
+    let step = |label: &str, destructive, ops| Step {
+        label: label.into(),
+        destructive,
+        ops,
+    };
+    // As a release's package is laid out.
+    const STAGE: &str = "/run/catostv/stick";
+    let mut lay_out = vec![
+        "set -e".to_string(),
+        format!("rm -rf {STAGE}; mkdir -p {STAGE}/bin; ln -s {OVERLAY_DIR} {STAGE}/root"),
+    ];
+    for b in INSTALLED_BINARIES {
+        lay_out.push(format!("ln -s {LIVE_BIN_DIR}/{b} {STAGE}/bin/{b}"));
+    }
+    let tools = [
+        "findmnt", "mount", "umount", "unshare", "chroot", "pacman", "python3",
+    ];
+    vec![
+        step(
+            "Checking your PC",
+            false,
+            vec![
+                Op::Check(Check::DestructiveAllowed),
+                Op::Check(Check::Uefi),
+                Op::Check(Check::DiskEligible(disk.to_string())),
+                Op::Check(Check::Online),
+                Op::Check(Check::Tools(tools.map(String::from).to_vec())),
+            ],
+        ),
+        prepare_live_step(),
+        step(
+            "Opening the CatosTV on the disk",
+            false,
+            vec![
+                // Leftovers from an earlier failed attempt.
+                Op::try_run(Cmd::new("umount").args(["-R", MOUNT_ROOT])),
+                Op::Mkdir(MOUNT_ROOT.into()),
+                Op::run(Cmd::new("mount").args([on_it.root.as_str(), MOUNT_ROOT])),
+                Op::run(Cmd::new("mount").args([
+                    "-o",
+                    "fmask=0077,dmask=0077",
+                    on_it.esp.as_str(),
+                    &m("/boot"),
+                ])),
+                Op::AssertExists(m("/usr/local/bin/catostv-diag")),
+                Op::AssertExists(m("/boot/loader/entries")),
+                Op::run(Cmd::new("sh").args(["-c", &lay_out.join("; ")])),
+            ],
+        ),
+        step(
+            "Updating CatosTV",
+            true,
+            vec![Op::Update(
+                Cmd::new("python3")
+                    .args([
+                        "-I",
+                        &format!("{STAGE}/root/usr/local/lib/catostv/system-update"),
+                        "install",
+                        STAGE,
+                        "--root",
+                        MOUNT_ROOT,
+                    ])
+                    .timeout(Duration::from_secs(3 * 3600)),
+            )],
+        ),
+        step(
+            "Wrapping up",
+            false,
+            vec![
+                Op::try_run(Cmd::new("sync")),
+                Op::run(Cmd::new("umount").args(["-R", MOUNT_ROOT])),
+            ],
+        ),
+    ]
+}
+
+/// What `system-update` is doing and how far the whole is, from the lines it
+/// prints ("running download 34").
+pub fn update_progress(line: &str) -> Option<(String, f32)> {
+    let (what, percent) = line.trim().strip_prefix("running ")?.split_once(' ')?;
+    let (from, to) = match what {
+        "prepare" => (0.0, 0.05),
+        "download" => (0.05, 0.5),
+        "install" => (0.5, 0.9),
+        "finish" => (0.9, 1.0),
+        _ => return None,
+    };
+    let part = percent.parse::<f32>().ok()?.clamp(0.0, 100.0) / 100.0;
+    let text = crate::updates::step(what).to_string();
+    Some((text, from + (to - from) * part))
 }
 
 fn chroot<I, S>(args: I) -> Cmd
@@ -645,36 +778,8 @@ pub fn plan(cfg: &InstallConfig) -> Result<Plan> {
                 )),
             ],
         ),
-        // Before anything is erased: ask the update server for the newest
-        // release and pin pacman to its day of the Arch Linux Archive (else
-        // this ISO's day, else the fastest mirrors); a newer release's files
-        // replace the ISO's. pacstrap copies the pinned list into the new
-        // system. See updates::prepare_live.
-        //
-        // And pacman gets the keys it checks packages with. The live system
-        // makes them at boot, but only once a time server has set the clock:
-        // never on a network that blocks those, and then all packages would be
-        // refused after they were loaded. (Waits if it is under way, and does
-        // nothing if it is done.)
-        step(
-            "Checking for updates",
-            false,
-            vec![
-                Op::run(Cmd::new("systemctl").args([
-                    "start",
-                    "--job-mode=ignore-dependencies",
-                    "pacman-init.service",
-                ])),
-                // releng's own reflector.service may still be rewriting the
-                // same file from boot; stop it first.
-                Op::try_run(Cmd::new("systemctl").args(["stop", "reflector.service"])),
-                Op::try_run(
-                    Cmd::new(format!("{LIVE_BIN_DIR}/catostv-diag"))
-                        .arg("install-prepare")
-                        .timeout(Duration::from_secs(2400)),
-                ),
-            ],
-        ),
+        // Before anything is erased.
+        prepare_live_step(),
         step(
             "Clearing the disk",
             true,
@@ -1114,6 +1219,29 @@ fn run_op(op: &Op, host: &mut dyn Host, on_event: &mut dyn FnMut(InstallEvent)) 
             }
             Ok(())
         }
+        Op::Update(cmd) => {
+            let out = host.run_lines(cmd, &mut |line| {
+                if let Some((text, fraction)) = update_progress(line) {
+                    let fraction = Some(fraction);
+                    on_event(InstallEvent::Detail { text, fraction });
+                }
+            })?;
+            host.log(&format!("{}{}", out.stdout, out.stderr));
+            if !out.success() {
+                // In its own words, if it says why.
+                let why = host
+                    .read_file(crate::updates::STATE)
+                    .ok()
+                    .and_then(|s| crate::updates::parse_state(&s));
+                return Err(Error::msg(match why {
+                    Some(crate::updates::InstallState::Failed(why, detail)) => {
+                        why.replace("%1", &detail)
+                    }
+                    _ => out.failure_reason(),
+                }));
+            }
+            Ok(())
+        }
         Op::Check(c) => host.check(c),
         Op::Run { cmd, allow_fail } => {
             let out = host.run(cmd)?;
@@ -1207,13 +1335,13 @@ pub fn enable_line(text: &str, line: &str) -> String {
 /// Run every step. On failure, best-effort cleanup runs and
 /// `InstallEvent::Failed` is emitted.
 pub fn execute(
-    plan: &Plan,
+    steps: &[Step],
     host: &mut dyn Host,
     on_event: &mut dyn FnMut(InstallEvent),
 ) -> Result<()> {
-    let total = plan.steps.len();
+    let total = steps.len();
     let mut disk_modified = false;
-    for (index, step) in plan.steps.iter().enumerate() {
+    for (index, step) in steps.iter().enumerate() {
         on_event(InstallEvent::Step {
             index,
             total,
@@ -1576,7 +1704,7 @@ mod tests {
             ..MemHost::default()
         };
         let mut events = Vec::new();
-        assert!(execute(&p, &mut host, &mut |e| events.push(e)).is_err());
+        assert!(execute(&p.steps, &mut host, &mut |e| events.push(e)).is_err());
         assert!(matches!(
             events.last().unwrap(),
             InstallEvent::Failed {
@@ -1637,7 +1765,7 @@ mod tests {
         let p = plan(&cfg("/dev/vda")).unwrap();
         let mut host = MemHost::default();
         let mut details = Vec::new();
-        execute(&p, &mut host, &mut |e| {
+        execute(&p.steps, &mut host, &mut |e| {
             if let InstallEvent::Detail { text, fraction } = e {
                 details.push((text, fraction));
             }
@@ -1751,7 +1879,7 @@ mod tests {
             "# comment\n#en_US.UTF-8 UTF-8\n#en_GB.UTF-8 UTF-8\n".into(),
         );
         let mut events = Vec::new();
-        execute(&p, &mut host, &mut |e| events.push(e)).unwrap();
+        execute(&p.steps, &mut host, &mut |e| events.push(e)).unwrap();
         assert_eq!(events.last(), Some(&InstallEvent::Finished));
         assert_eq!(host.files[&m("/etc/hostname")], "catostv\n");
         assert_eq!(
@@ -1775,7 +1903,7 @@ mod tests {
             ..MemHost::default()
         };
         let mut events = Vec::new();
-        assert!(execute(&p, &mut host, &mut |e| events.push(e)).is_err());
+        assert!(execute(&p.steps, &mut host, &mut |e| events.push(e)).is_err());
         match events.last().unwrap() {
             InstallEvent::Failed {
                 disk_modified,
@@ -1805,7 +1933,7 @@ mod tests {
             ..MemHost::default()
         };
         let mut events = Vec::new();
-        let err = execute(&p, &mut host, &mut |e| events.push(e)).unwrap_err();
+        let err = execute(&p.steps, &mut host, &mut |e| events.push(e)).unwrap_err();
         assert!(
             err.message()
                 .contains("pacstrap failed (exit code 1: error: could not write to target: No space left on device)"),
@@ -1829,7 +1957,7 @@ mod tests {
             failing_command: Some(("pacstrap", "connection closed")),
             ..MemHost::default()
         };
-        let _ = execute(&p, &mut host, &mut |_| {});
+        let _ = execute(&p.steps, &mut host, &mut |_| {});
         let runs = host
             .ran
             .iter()
@@ -1847,7 +1975,7 @@ mod tests {
         ));
         let mut host = DryRunHost::new(probe, Duration::ZERO);
         let mut events = Vec::new();
-        let err = execute(&p, &mut host, &mut |e| events.push(e)).unwrap_err();
+        let err = execute(&p.steps, &mut host, &mut |e| events.push(e)).unwrap_err();
         assert!(
             err.message()
                 .contains("Refusing to erase /dev/sdz: Too small"),
@@ -2119,5 +2247,83 @@ mod tests {
                 .any(|c| c.starts_with("find /mnt/catostv/usr/local/bin -type f -exec chmod 755")),
             "{runs:#?}"
         );
+    }
+
+    #[test]
+    fn an_update_from_the_stick_keeps_what_is_on_the_disk() {
+        let on_it = disk::Installed {
+            root: "/dev/sdb2".into(),
+            esp: "/dev/sdb1".into(),
+        };
+        let steps = update_steps("/dev/sdb", &on_it);
+        let mut host = MemHost::default();
+        for p in ["/usr/local/bin/catostv-diag", "/boot/loader/entries"] {
+            host.existing.insert(m(p));
+        }
+        execute(&steps, &mut host, &mut |_| {}).unwrap();
+        let ran = host.ran.join("\n");
+        for never in ["wipefs", "sgdisk", "mkfs", "pacstrap", "useradd", "passwd"] {
+            assert!(!ran.contains(never), "{never} in\n{ran}");
+        }
+        let at = |what: &str| {
+            ran.find(what)
+                .unwrap_or_else(|| panic!("no {what} in\n{ran}"))
+        };
+        let mounted = at("mount /dev/sdb2 /mnt/catostv\n");
+        let update = "system-update install /run/catostv/stick --root /mnt/catostv";
+        assert!(mounted < at("/dev/sdb1 /mnt/catostv/boot") && mounted < at(update));
+        assert!(at(update) < ran.rfind("umount -R /mnt/catostv").unwrap());
+        // The programs a TV has, and not the installer's.
+        for b in INSTALLED_BINARIES {
+            at(&format!(
+                "ln -s /usr/local/bin/{b} /run/catostv/stick/bin/{b}"
+            ));
+        }
+        assert!(!ran.contains("bin/catostv-installer"));
+        // The first step looks whether this disk may be used at all.
+        let first = &steps[0].ops;
+        assert!(first.contains(&Op::Check(Check::DiskEligible("/dev/sdb".into()))));
+
+        // What `system-update` says is what one reads.
+        host.failing_command = Some(("python3", "a traceback"));
+        host.files.insert(
+            crate::updates::STATE.into(),
+            "failed\tNot enough space on the disk: %1 GB are needed\t3.4\n".into(),
+        );
+        let mut events = vec![];
+        let err = execute(&steps, &mut host, &mut |e| events.push(e)).unwrap_err();
+        let why = "Updating CatosTV: Not enough space on the disk: 3.4 GB are needed";
+        assert_eq!(err.to_string(), why);
+        assert!(host.ran.last().unwrap().contains("umount -R"));
+    }
+
+    #[test]
+    fn the_progress_of_an_update_only_goes_forward() {
+        let mut last = -1.0;
+        for line in [
+            "running prepare 0",
+            "running download 0",
+            "running download 50",
+            "running download 100",
+            "running install 0",
+            "running install 99",
+            "running finish 0",
+            "running finish 80",
+        ] {
+            let (text, part) = update_progress(line).unwrap();
+            assert!(part >= last && part < 1.0 && !text.is_empty(), "{line}");
+            last = part;
+        }
+        for line in [
+            "ready 1.0",
+            "running",
+            "+ pacman -Su",
+            "(3/25) upgrading mesa",
+        ] {
+            assert_eq!(update_progress(line), None, "{line}");
+        }
+        // Its program says so whenever somebody reads along.
+        let program = include_str!("../../../target-root/usr/local/lib/catostv/system-update");
+        assert!(program.contains("EVERY_PERCENT = root != \"/\"\n"));
     }
 }

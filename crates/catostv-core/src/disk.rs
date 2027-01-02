@@ -62,6 +62,15 @@ pub struct DiskCandidate {
     /// `Some(reason)` when the disk must not be offered.
     pub blocked: Option<String>,
     pub warnings: Vec<String>,
+    /// The CatosTV that is on it, which can be updated.
+    pub catostv: Option<Installed>,
+}
+
+/// The two partitions the installer made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    pub root: String,
+    pub esp: String,
 }
 
 impl DiskCandidate {
@@ -304,10 +313,22 @@ pub fn evaluate(all: &[BlockDevice], protected: &[ProtectedSource]) -> Vec<DiskC
                     filesystems.join(", ")
                 ));
             }
+            let partition = |fstype: &str, label: &str| {
+                let mut found = desc
+                    .iter()
+                    .filter(|d| d.kind == "part" && d.fstype == fstype && d.label == label);
+                // Two of them: which one is meant isn't clear.
+                let first = found.next()?.path.clone();
+                found.next().is_none().then_some(first)
+            };
+            let catostv = partition("ext4", crate::install::ROOT_LABEL)
+                .zip(partition("vfat", crate::install::ESP_LABEL))
+                .map(|(root, esp)| Installed { root, esp });
             DiskCandidate {
                 disk: disk.clone(),
                 blocked,
                 warnings,
+                catostv,
             }
         })
         .collect();
@@ -775,5 +796,53 @@ mod tests {
         assert_eq!(human_size(512 * GIB), "550 GB");
         assert_eq!(human_size(8_000_000_000), "8.0 GB");
         assert_eq!(human_size(2_000_000_000_000), "2.0 TB");
+    }
+
+    #[test]
+    fn a_catostv_is_recognised_by_both_its_partitions() {
+        let part = |name: &str, fs: &str, label: &str| {
+            let size = GIB;
+            line(
+                name, "sdb", "part", size, "0", "0", "", "", "", fs, label, "",
+            )
+        };
+        let on_it = |parts: &[String]| {
+            let stick = ("usb", "Ultra Fit");
+            let (tran, model) = stick;
+            let whole = line(
+                "sdb",
+                "",
+                "disk",
+                128 * GIB,
+                "0",
+                "1",
+                tran,
+                model,
+                "",
+                "",
+                "",
+                "",
+            );
+            let text = [&[whole], parts].concat().join("\n");
+            evaluate(&parse_lsblk_pairs(&text), &[])[0].catostv.clone()
+        };
+        let esp = part("sdb1", "vfat", "CATOSTV_EFI");
+        let root = part("sdb2", "ext4", "CATOSTV_ROOT");
+        assert_eq!(
+            on_it(&[esp.clone(), root.clone()]),
+            Some(Installed {
+                root: "/dev/sdb2".into(),
+                esp: "/dev/sdb1".into()
+            })
+        );
+        assert_eq!(on_it(std::slice::from_ref(&root)), None);
+        assert_eq!(on_it(&[esp.clone(), part("sdb2", "ext4", "data")]), None);
+        // An installation that stopped before there was a file system.
+        assert_eq!(on_it(&[esp.clone(), part("sdb2", "", "")]), None);
+        // Two are none: which one is meant?
+        assert_eq!(
+            on_it(&[esp, root, part("sdb3", "ext4", "CATOSTV_ROOT")]),
+            None
+        );
     }
 }

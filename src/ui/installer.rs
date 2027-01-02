@@ -35,6 +35,7 @@ pub fn draw(c: &C, f: &Installer, now: f64) {
         Step::Network => draw_network(c, f, now),
         Step::WifiPassword => draw_password(c, f),
         Step::Disk => draw_disks(c, f, now),
+        Step::Found => draw_found(c, f),
         Step::Timezone => draw_timezone(c, f),
         Step::Confirm => draw_confirm(c, f),
         Step::Installing => draw_installing(c, f),
@@ -416,7 +417,11 @@ fn draw_disks(c: &C, f: &Installer, now: f64) {
     title(
         c,
         &crate::i18n::tr("Where should CatosTV live?"),
-        &crate::i18n::tr("This disk will be wiped clean."),
+        &crate::i18n::tr(if f.found().is_some() {
+            "CatosTV is on this disk. Press OK to update it."
+        } else {
+            "This disk will be wiped clean."
+        }),
     );
     let disks = f.disks.items();
     let status = match &f.disks {
@@ -483,6 +488,10 @@ fn draw_disks(c: &C, f: &Installer, now: f64) {
                 format!("{} · {}", d.detail(), crate::i18n::tr(reason)),
                 theme::rgb(theme::DANGER),
             ),
+            None if d.catostv.is_some() => (
+                format!("{} · {}", d.detail(), crate::i18n::tr("Has CatosTV")),
+                theme::rgb(theme::SUCCESS),
+            ),
             None if !d.warnings.is_empty() => (
                 format!(
                     "{} · {}",
@@ -508,6 +517,35 @@ fn draw_disks(c: &C, f: &Installer, now: f64) {
         );
         y += 84.0;
     }
+}
+
+fn draw_found(c: &C, f: &Installer) {
+    let disk = f.selected_disk().map(|d| d.title()).unwrap_or_default();
+    title(c, &crate::i18n::tr("CatosTV is on this disk"), &disk);
+    let tr = crate::i18n::tr;
+    let (update, keeps) = (
+        tr("Update CatosTV"),
+        tr("Apps, sign-ins, saves and settings stay"),
+    );
+    let (anew, erases) = (
+        tr("Install anew"),
+        tr("Erases everything on this disk. You are asked once more"),
+    );
+    let rows = [
+        ListRow {
+            subtitle: &keeps,
+            icon: Some("download"),
+            kind: Some(RowKind::Action),
+            ..ListRow::simple(&update)
+        },
+        ListRow {
+            subtitle: &erases,
+            icon: Some("disk"),
+            kind: Some(RowKind::Action),
+            ..ListRow::simple(&anew)
+        },
+    ];
+    list_rows(c, "found", X0, 180.0, MAIN_W, &rows, f.choice, 2, 76.0);
 }
 
 fn draw_timezone(c: &C, f: &Installer) {
@@ -678,8 +716,19 @@ fn draw_confirm(c: &C, f: &Installer) {
 }
 
 fn draw_installing(c: &C, f: &Installer) {
-    title(c, &crate::i18n::tr("Installing CatosTV"), "");
+    let heading = if f.updating {
+        "Updating CatosTV"
+    } else {
+        "Installing CatosTV"
+    };
+    title(c, &crate::i18n::tr(heading), "");
     let p = &f.progress;
+    // All of an update is one step, which tells how far it is.
+    let part = match (f.updating, p.index + 1 < p.total) {
+        (true, true) => p.step_fraction.unwrap_or(0.0),
+        (true, false) if p.total > 1 => 1.0,
+        _ => p.fraction(),
+    };
     let label = if p.label.is_empty() {
         crate::i18n::tr("Preparing installation")
     } else {
@@ -714,7 +763,7 @@ fn draw_installing(c: &C, f: &Installer) {
         X0 + MAIN_W,
         246.0,
         Align2::RIGHT_CENTER,
-        &format!("{}%", (p.fraction() * 100.0).round() as u32),
+        &format!("{}%", (part * 100.0).round() as u32),
         28.0,
         theme::text(),
         Weight::Semibold,
@@ -725,7 +774,7 @@ fn draw_installing(c: &C, f: &Installer) {
         X0,
         312.0,
         MAIN_W,
-        p.fraction(),
+        part,
         theme::accent(),
     );
     // What is done and what is left (1.0): the last finished steps ticked,
@@ -787,7 +836,11 @@ fn draw_installing(c: &C, f: &Installer) {
 fn draw_done(c: &C, f: &Installer) {
     title(
         c,
-        &crate::i18n::tr("Installation complete"),
+        &crate::i18n::tr(if f.updating {
+            "CatosTV is updated"
+        } else {
+            "Installation complete"
+        }),
         &crate::i18n::tr("Remove the USB drive and restart."),
     );
     widgets::key_guide(c, X0, 180.0, MAIN_W, 48.0);
@@ -802,7 +855,12 @@ fn draw_done(c: &C, f: &Installer) {
 }
 
 fn draw_failed(c: &C, f: &Installer) {
-    title(c, &crate::i18n::tr("Installation stopped"), "");
+    let heading = if f.updating {
+        "Update stopped"
+    } else {
+        "Installation stopped"
+    };
+    title(c, &crate::i18n::tr(heading), "");
     let (msg, modified) = f.failure.clone().unwrap_or_default();
     let msg = crate::i18n::tr(&msg);
     let height = status_text(c, X0 + 24.0, 148.0, MAIN_W - 24.0, msg, 6, theme::text());
@@ -811,7 +869,9 @@ fn draw_failed(c: &C, f: &Installer) {
         2.0,
         theme::rgb(ERASE),
     );
-    let state = crate::i18n::tr(if modified {
+    let state = crate::i18n::tr(if f.updating {
+        "Your CatosTV is as it was. Remove the USB drive and restart to use it."
+    } else if modified {
         "The disk was partly written. Try again on the same or another disk."
     } else {
         "Nothing on your disks was changed."
@@ -851,4 +911,100 @@ pub fn hit_test(hits: &[(Rect, Target)], pos: eframe::egui::Pos2) -> Option<Targ
         .rev()
         .find(|(r, _)| r.contains(pos))
         .map(|(_, t)| *t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::trial;
+    use crate::ui::preview::Stage;
+    use catostv_core::disk::{BlockDevice, DiskCandidate, Installed};
+    use catostv_core::install::{InstallEvent, update_steps};
+
+    /// The way through an update from the stick, in every language.
+    #[test]
+    fn an_update_from_the_stick_is_drawn_in_every_language() {
+        let on_it = Installed {
+            root: "/dev/sdb2".into(),
+            esp: "/dev/sdb1".into(),
+        };
+        let disk = |path: &str, model: &str, catostv: Option<Installed>| DiskCandidate {
+            disk: BlockDevice {
+                path: path.into(),
+                name: path.trim_start_matches("/dev/").into(),
+                kind: "disk".into(),
+                size: 128_000_000_000,
+                tran: "usb".into(),
+                model: model.into(),
+                ..BlockDevice::default()
+            },
+            blocked: None,
+            warnings: vec!["Removable / USB drive".into()],
+            catostv,
+        };
+        let at = |step: Step| {
+            let mut f = Installer::new(false);
+            f.step = step;
+            f.disks = Scan::Done(vec![
+                disk("/dev/sdb", "SanDisk Ultra Fit", Some(on_it.clone())),
+                disk("/dev/sdc", "Another one", None),
+            ]);
+            f.updating = true;
+            f
+        };
+        let mut working = at(Step::Installing);
+        let steps = update_steps("/dev/sdb", &on_it);
+        for (index, step) in steps.iter().take(4).enumerate() {
+            working.on_install_event(InstallEvent::Step {
+                index,
+                total: steps.len(),
+                label: step.label.clone(),
+            });
+        }
+        let (text, part) = install::update_progress("running download 40").unwrap();
+        working.on_install_event(InstallEvent::Detail {
+            text,
+            fraction: Some(part),
+        });
+        let mut failed = at(Step::Failed);
+        failed.failure = Some(("Downloading the packages failed".into(), true));
+        let scenes = [
+            ("disks", at(Step::Disk), 3),
+            ("found", at(Step::Found), 2),
+            ("working", working, 0),
+            ("updated", at(Step::Done), 2),
+            ("stopped", failed, 2),
+        ];
+        let mut wrong = vec![];
+        for locale in ["en", "zh-CN"] {
+            let missing = trial::speak(locale, || {
+                for (name, f, buttons) in &scenes {
+                    let mut stage = Stage::new();
+                    let hits = stage.play(2.0, |c, now| draw(c, f, now));
+                    stage.picture(&format!("stick-{locale}-{name}"));
+                    for k in 0..*buttons {
+                        if !hits.iter().any(|(_, t)| *t == Target::Item(k)) {
+                            wrong.push(format!("{locale} {name}: button {k} is missing"));
+                        }
+                    }
+                    let texts = stage.texts();
+                    if *name == "working" && !texts.iter().any(|t| t.text == "23%") {
+                        wrong.push(format!("{locale}: the progress isn't the update's"));
+                    }
+                    for (i, a) in texts.iter().enumerate() {
+                        for b in &texts[i + 1..] {
+                            if a.rect.shrink(1.0).intersects(b.rect.shrink(1.0)) {
+                                wrong.push(format!("{locale} {name}: {a:?} and {b:?} overlap"));
+                            }
+                        }
+                    }
+                }
+                for step in &steps {
+                    crate::i18n::tr(&step.label);
+                }
+            });
+            wrong.extend(missing.iter().map(|t| format!("no translation: {t:?}")));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 }

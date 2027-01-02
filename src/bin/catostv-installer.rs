@@ -19,6 +19,7 @@ use catostv_core::install::{self, DryRunHost, InstallConfig, InstallEvent, RealH
 use catostv_core::installer::{Effect, Installer, Step, Target};
 use catostv_core::net::{self, WifiNetwork};
 use catostv_core::process::{Cmd, Runner, SystemRunner};
+use catostv_core::updates::{self, InstallState};
 use catostv_core::{env, keyboard};
 use eframe::egui::{self, Rect};
 use std::time::{Duration, Instant};
@@ -110,6 +111,9 @@ impl InstallerApp {
                 timezone,
                 keyboard,
             } => self.start_install(disk, timezone, keyboard),
+            Effect::StartUpdate { disk, on_it } => {
+                self.start("update", move || Ok(install::update_steps(&disk, &on_it)))
+            }
             Effect::Reboot | Effect::PowerOff => {
                 let verb = if effect == Effect::Reboot {
                     "reboot"
@@ -161,42 +165,54 @@ impl InstallerApp {
     }
 
     fn start_install(&mut self, disk: String, timezone: String, keyboard: String) {
+        let drivers = self.flow.drivers();
+        self.start("install", move || {
+            let cpu =
+                install::detect_cpu(&std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default());
+            let mut cfg = InstallConfig::new(&disk, &timezone, &keyboard, cpu)?;
+            cfg.drivers = drivers;
+            Ok(install::plan(&cfg)?.steps)
+        });
+    }
+
+    fn start(
+        &mut self,
+        what: &str,
+        steps: impl FnOnce() -> catostv_core::Result<Vec<install::Step>> + Send + 'static,
+    ) {
         let (tx, ctx) = self.jobs.sender();
         let dry_run = self.flow.dry_run;
-        let drivers = self.flow.drivers();
         let spawned = std::thread::Builder::new()
-            .name("catostv-install".into())
+            .name(format!("catostv-{what}"))
             .spawn(move || {
-                let send = |ev: InstallEvent| {
+                let mut send = |mut ev: InstallEvent| {
+                    // What `system-update` says is known to the translation.
+                    if let InstallEvent::Failed { message, .. } = &mut ev
+                        && let Some(InstallState::Failed(why, detail)) = updates::read_state()
+                    {
+                        *message = catostv::i18n::tr(&why).replace("%1", &detail);
+                    }
                     let _ = tx.send(Msg::Install(ev));
                     ctx.request_repaint();
                 };
-                let fail = |message: String| {
-                    send(InstallEvent::Failed {
-                        message,
-                        disk_modified: false,
-                    })
+                // An earlier try's.
+                let _ = std::fs::remove_file(updates::STATE);
+                let steps = match steps() {
+                    Ok(steps) => steps,
+                    Err(e) => {
+                        return send(InstallEvent::Failed {
+                            message: e.to_string(),
+                            disk_modified: false,
+                        });
+                    }
                 };
-                let cpu = install::detect_cpu(
-                    &std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default(),
-                );
-                let plan = match InstallConfig::new(&disk, &timezone, &keyboard, cpu).and_then(
-                    |mut cfg| {
-                        cfg.drivers = drivers;
-                        install::plan(&cfg)
-                    },
-                ) {
-                    Ok(p) => p,
-                    Err(e) => return fail(e.to_string()),
-                };
-                let mut emit = |ev: InstallEvent| send(ev);
                 // Errors are reported through InstallEvent::Failed.
                 let _ = if dry_run {
                     let mut host = DryRunHost::new(SystemRunner, Duration::from_millis(250));
-                    install::execute(&plan, &mut host, &mut emit)
+                    install::execute(&steps, &mut host, &mut send)
                 } else {
                     let mut host = RealHost::new(env::destructive_allowed());
-                    install::execute(&plan, &mut host, &mut emit)
+                    install::execute(&steps, &mut host, &mut send)
                 };
             });
         if let Err(e) = spawned {

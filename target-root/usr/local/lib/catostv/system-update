@@ -46,6 +46,7 @@ FOLLOW = (".config/labwc/", ".config/catostv/catfyn", ".config/pipewire/",
 TRIES = 2  # starts a new version gets
 PROVE = 60  # seconds its interface has to run
 GIVE_UP = 5 * 60  # seconds after which the TV goes back by itself
+EVERY_PERCENT = False  # print them: the installer reads along
 
 
 class Failed(Exception):
@@ -58,7 +59,8 @@ class Failed(Exception):
 
 def state(phase, what, detail=""):
     line = f"{phase}\t{what}\t{detail}\n"
-    if read(STATE).split("\t")[:2] != [phase, what]:
+    before = read(STATE)
+    if line != before and (EVERY_PERCENT or before.split("\t")[:2] != [phase, what]):
         print(line.replace("\t", " "), end="", flush=True)
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     tmp = STATE + ".tmp"
@@ -376,7 +378,8 @@ def own_version(root):
 def put_hook(stage, root):
     for path in ("etc/initcpio/install/catostv-versions", "etc/initcpio/hooks/catostv-versions",
                  "etc/mkinitcpio.conf.d/50-catostv.conf",
-                 "etc/systemd/system/catostv-versions.service"):
+                 "etc/systemd/system/catostv-versions.service",
+                 "etc/systemd/system/emergency.service.d/50-catostv.conf"):
         run(["install", "-D", "-m644", f"{stage}/root/{path}", f"{root}/{path}"],
             "Copying the start-up image's parts failed")
     run(["install", "-m755", f"{stage}/bin/catostv-versions", f"{root}/usr/local/bin/"],
@@ -803,11 +806,13 @@ def lock():
 
 
 def main():
+    global EVERY_PERCENT
     args, root = sys.argv[1:], "/"
     if "--root" in args:
         i = args.index("--root")
         root = args[i + 1]
         del args[i:i + 2]
+    EVERY_PERCENT = root != "/"
     disk = Disk(root)
     try:
         match args:

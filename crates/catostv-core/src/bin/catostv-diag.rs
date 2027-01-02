@@ -386,7 +386,7 @@ fn dry_run(args: &[String]) -> i32 {
         }
     };
     let mut host = DryRunHost::new(SystemRunner, Duration::ZERO);
-    let result = install::execute(&plan, &mut host, &mut |ev| match ev {
+    let result = install::execute(&plan.steps, &mut host, &mut |ev| match ev {
         InstallEvent::Step {
             index,
             total,

@@ -1137,6 +1137,17 @@ mod tests {
         assert!(hook.contains(&format!("add_file /{stranded}")));
         let command = "\nExecStartPre=-/usr/local/bin/catostv-versions stranded\n";
         assert!(text(stranded).contains(command));
+        // A system from before there were versions gets all of it as well.
+        let update = text("usr/local/lib/catostv/system-update");
+        let gets = update.split("def put_hook").nth(1).unwrap();
+        for file in [
+            "etc/initcpio/install/catostv-versions",
+            "etc/mkinitcpio.conf.d/50-catostv.conf",
+            "etc/systemd/system/catostv-versions.service",
+            stranded,
+        ] {
+            assert!(gets.contains(&format!("\"{file}\"")), "{file}");
+        }
         // systemd mustn't call a new version good: it has to prove itself.
         let setup = text("usr/local/lib/catostv/post-install");
         assert!(setup.contains("systemctl mask systemd-bless-boot.service"));

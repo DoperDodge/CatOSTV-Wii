@@ -1,7 +1,7 @@
 # How CatosTV updates itself
 
-This is the design, written before the code. Where the finished program differs, this page
-is changed with it.
+How a TV gets a new version, why a power cut does no harm, and what the maintainer does for
+it. What was tried, and how, is in [TEST-REPORT.md](TEST-REPORT.md).
 
 ## What it is like
 
@@ -12,7 +12,7 @@ now*, or whenever the TV is next switched on.
 - Your apps, sign-ins, saves, settings and Android stay as they are.
 - A power cut does no harm, whenever it comes.
 - If the new version doesn't start, the TV goes back to the old one by itself.
-- If you don't like it, *Go back to version …* returns to the old one.
+- If you don't like it, *Return to version …* brings the old one back.
 
 ## The idea
 
@@ -43,14 +43,18 @@ to the ISO, a release has:
 - `manifest.json.sig`: a GnuPG signature of it.
 - `catostv-VERSION-COMMIT.tar.zst`: CatosTV's own programs and files.
 
-The TV asks GitHub every 6 hours for the list of releases. It sends nothing about itself.
+The TV asks GitHub every 6 hours for the list of releases, and takes the highest version
+that has a manifest and a signature. So a release you withdraw is no longer offered. It
+sends nothing about itself.
 
 It installs only what is **signed with this project's key**. The public half is part of
 CatosTV (`/usr/share/catostv/releases.gpg`). The secret half is in the repository's secrets,
 where only the release's workflow can read it. The package is checked against the signed
 checksum, and Arch's packages against the signatures of Arch's packagers.
 
-It never installs an older version, or a release of another edition of CatosTV.
+It never installs an older version, or a release of another edition of CatosTV. This
+edition's versions are numbered `1.0.3.21-wii.2`: the original's version it is based on, and
+then its own number.
 
 ## Step by step
 
@@ -72,7 +76,7 @@ It never installs an older version, or a release of another edition of CatosTV.
    the running version's parts aside and the new ones into their places.
 6. **Prove.** When the interface has run for a minute, the new version counts as good: its
    entry is valid for ever, and the downloads are deleted. The old version stays until the
-   next update.
+   next update has downloaded everything.
 
 ## When the power goes
 
@@ -84,9 +88,18 @@ It never installs an older version, or a release of another edition of CatosTV.
 | The swap | Every step is a renaming, which the file system does completely or not at all. The next start sees which parts are where and goes on |
 | The first start of the new version | It is tried once more. Then the boot menu takes the old version, and its start-up image swaps back |
 
+A new version that gets stuck counts as tried, too:
+
+| Where | What happens |
+| --- | --- |
+| The kernel gives up, or the start ends in the emergency shell | The computer starts again after 10 seconds, until the two tries are used up |
+| The system runs, but the interface doesn't, for 5 minutes | The TV goes back by itself and restarts |
+| Nothing moves at all | Switch the computer off and on. After the second time, the old version starts |
+
 ## Going back
 
-*Settings → Updates → Go back* writes a boot menu entry for the old version and restarts.
+*Settings → Updates → Return to version …* puts the old version on top of the boot menu and
+restarts.
 The swap is the same, in the other direction. Without a picture, hold Space while the
 computer starts and choose the old version in the menu.
 
@@ -108,6 +121,11 @@ changed by you, or by a setting, and goes along:
 
 From a version that never ran properly nothing is carried over.
 
+Files that CatosTV brings for the TV's home, such as `mpv.conf`, change with the version
+unless you changed them. The exceptions are the window manager's `rc.xml` and the sound's
+settings, which have to fit the programs: your own changes to those are replaced. The
+keyboard layout always stays.
+
 ## The first time
 
 The versions up to 1.0.3.21-wii.1 can't do any of this. They are updated with the USB
@@ -117,18 +135,45 @@ works too.
 
 The same way repairs a CatosTV that doesn't start any more.
 
+## On the disk
+
+| Where | What |
+| --- | --- |
+| `/var/lib/catostv/versions/NAME/` | The parts of the version that isn't running |
+| `/var/lib/catostv/versions.txt` | Which version runs, which is ready, which one failed |
+| `/boot/loader/entries/catostv-NUMBER+TRIES.conf` | A version's entry. The highest number is started, and one without tries left is not |
+| `/boot/catostv/NAME/` | Its kernel and start-up image |
+| `/etc/mkinitcpio.d/linux.preset` | Names that place, so a kernel updated by hand goes there |
+
+Each entry names its version for the swap (`catostv.version=NAME`). The programs are
+`catostv-versions` (the swap, in the start-up image), `system-update` (putting together,
+proving, going back) and `update` (finding, checking, downloading), the last two in
+`/usr/local/lib/catostv`. To watch one at work: `journalctl -fu catostv-update`.
+
 ## For the maintainer
 
-**Once:** make the key with `scripts/new-release-key.sh`. It writes the public half into the
-repository and tells you where to put the secret half: GitHub → Settings → Secrets and
-variables → Actions, as `RELEASE_KEY`. Keep a copy of the secret half in a safe place.
-Whoever has it can make updates for every TV, and without it nobody can.
+### Signing
 
-**For each release:** raise the number in `VERSION`, write what is new into
-`docs/whats-new.txt` (one line each, shown on the TV), and publish a release. The workflow
-builds the ISO and the update from the same programs, signs, checks the signature with the
-public key in the repository, and attaches everything. Without the secret, it attaches only
-the ISO and says so.
+Needed once, and before the first release that TVs should be able to update *from*: a TV
+trusts the key that came with its own version.
+
+1. Run `scripts/new-release-key.sh` in a copy of the repository. With only a browser: on
+   GitHub, *Code → Codespaces → Create codespace*, and type it into the terminal there.
+2. It prints one long line. Put that into GitHub → Settings → Secrets and variables →
+   Actions → *New repository secret*, with the name `RELEASE_KEY`. Keep a copy in a safe
+   place, such as a password manager. Whoever has it can make updates for every TV, and
+   without it nobody can.
+3. Commit the other half, as the script says. Delete the codespace.
+
+### Each release
+
+1. Raise the number in `VERSION`, and write what is new into `docs/whats-new.txt`, one line
+   each. The TV shows these lines.
+2. Publish a release whose tag is `v` and the same number, for example `v1.0.3.21-wii.2`.
+
+The workflow builds the ISO and the update from the same programs, signs, checks the
+signature with the public half in the repository, and attaches everything. If the key is
+missing or the tag doesn't fit, it attaches only the ISO, and its run fails and says why.
 
 ## Why this way
 
@@ -147,3 +192,7 @@ Limits:
   can use the key.
 - Whether the picture is right, no program can tell. If a new version starts but the screen
   stays black, going back takes the boot menu.
+- What you install with `pacman` by hand between *ready* and the restart isn't in the new
+  version. CatosTV's own pages refuse it for that time.
+- Files that didn't change are shared by both versions. A program that writes *into* a file
+  of `/usr`, instead of replacing it, changes it for both. Arch's programs don't do that.

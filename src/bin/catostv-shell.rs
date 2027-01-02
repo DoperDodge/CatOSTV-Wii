@@ -1426,7 +1426,7 @@ fn snapshot(appliance: bool, home: &Path) -> (SystemSnapshot, Vec<AppEntry>) {
             Vec::new()
         },
         weak_graphics: gpu::draws_weakly(Path::new("/sys/class/drm")),
-        sinks: audio::sinks(&mut r).unwrap_or_default(),
+        sinks: audio::outputs(&mut r, &audio_cards).unwrap_or_default(),
         hdmi_hint: audio::hdmi_profile_hint(&audio_cards),
         hdmi_profiles: audio::hdmi_candidates(&audio_cards),
         keyboard_layout: keyboard::layout_from_environment(&kb_environment).into(),
@@ -1734,6 +1734,7 @@ impl ShellApp {
         }
         let key_sender = Mutex::new(uinput::KeySender::new(cursor::MAPPED_KEYS_NAME));
         let light_up = app.power.waker();
+        let mute_key = Mutex::new(audio::MuteKey::default());
         if let Err(e) = ipc::spawn_listener(ipc::socket_path(), move |cmd| {
             // With the display off nothing is drawn and the UI loop rests: it
             // would hear of this only once something else had lit the display.
@@ -1839,6 +1840,9 @@ impl ShellApp {
                     hide_android_window();
                     return;
                 }
+            }
+            if cmd == ShellCommand::Mute && !lock(&mute_key).counts(Instant::now()) {
+                return;
             }
             // Quick settings or a volume key while an app is in front:
             // they show on top of the app. The window is moved there from
@@ -2421,6 +2425,14 @@ impl ShellApp {
             }
             Msg::Volume(audio::set(&mut SystemRunner, percent, unmute).map_err(|e| e.to_string()))
         });
+    }
+
+    /// The output the user picked in place of the TV (`None`: the TV).
+    fn remember_output(&mut self, ctx: &egui::Context, output: Option<String>) {
+        if self.prefs.sound_output != output {
+            self.prefs.sound_output = output;
+            self.save_prefs(ctx);
+        }
     }
 
     fn keep_volume_panel(&mut self) {
@@ -3514,7 +3526,8 @@ impl ShellApp {
             },
             Effect::SetVolume(percent) => self.set_volume(percent, percent > 0),
             Effect::ToggleMute => self.jobs.spawn(|| {
-                Msg::Volume(audio::toggle_mute(&mut SystemRunner).map_err(|e| e.to_string()))
+                let _guard = lock(&VOLUME_LOCK);
+                Msg::Volume(audio::mute_pressed(&mut SystemRunner).map_err(|e| e.to_string()))
             }),
             Effect::Power(action) => {
                 self.leave_to_shell = true;
@@ -3766,20 +3779,29 @@ impl ShellApp {
                 self.job(move |r| display::set_adaptive_sync(r, &output, on))
             }
             Effect::SetSink(id) => {
+                let sinks = &mut self.sys.sinks;
+                let Some(sink) = sinks.iter().find(|s| s.id == id).cloned() else {
+                    return;
+                };
                 // Shown at once; the switch itself is quick, the next full
                 // refresh is not.
-                self.sys
-                    .sinks
-                    .iter_mut()
-                    .for_each(|x| x.is_default = x.id == id);
-                self.job(move |r| audio::set_default_sink(r, id));
+                sinks.iter_mut().for_each(|x| x.is_default = x.id == id);
+                // Remembered, or the TV would take the sound again at the
+                // next start. Headphones get it while they are connected.
+                if sink.kind != audio::SinkKind::Bluetooth {
+                    let other = (sink.kind != audio::SinkKind::Hdmi).then(|| sink.key().into());
+                    self.remember_output(ctx, other);
+                }
+                self.job(move |r| audio::use_sink(r, &sink));
             }
             Effect::ApplyHdmiProfile => {
                 if let Some(h) = self.sys.hdmi_hint.clone() {
+                    self.remember_output(ctx, None);
                     self.job(move |r| audio::set_card_profile(r, &h.card, &h.profile));
                 }
             }
             Effect::SetHdmiProfile(profile) => {
+                self.remember_output(ctx, None);
                 self.job(move |r| audio::set_card_profile(r, &profile.card, &profile.profile));
             }
             Effect::SetAccent(name) => {
@@ -5697,24 +5719,12 @@ impl ShellApp {
             }
         }
         if first && self.appliance {
-            // Re-apply the saved display mode/scale, and prefer the TV's
-            // own speakers (HDMI) once per start.
+            // Re-apply the saved display mode/scale.
             let (prefs, weak) = (self.display.clone(), s.weak_graphics);
             let outputs = s.outputs.clone();
-            // Not while Bluetooth headphones are connected (they get the
-            // sound, see route_on_change).
-            let sink = if s.sinks.iter().any(|x| x.kind == audio::SinkKind::Bluetooth) {
-                None
-            } else {
-                audio::preferred_tv_sink(&s.sinks)
-            };
             self.jobs.spawn(move || {
-                let mut r = SystemRunner;
-                if let Err(e) = display::apply_prefs(&mut r, &prefs, &outputs, weak) {
+                if let Err(e) = display::apply_prefs(&mut SystemRunner, &prefs, &outputs, weak) {
                     eprintln!("catostv-shell: display prefs: {e}");
-                }
-                if let Some(id) = sink {
-                    let _ = audio::set_default_sink(&mut r, id);
                 }
                 Msg::Nothing
             });
@@ -5759,15 +5769,29 @@ impl ShellApp {
         } else if !s.android.session {
             self.android_running.clear();
         }
-        // Bluetooth headphones or a speaker connected: the sound goes there;
-        // disconnected: back to the TV.
+        // The sound goes to the TV, to headphones that connect, or where the
+        // user wants it.
+        let chosen = self.prefs.sound_output.as_deref();
         if self.appliance
-            && let Some(id) = audio::route_on_change(&self.sys.sinks, &s.sinks)
+            && let Some(sink) = audio::route_on_change(&self.sys.sinks, &s.sinks, chosen)
         {
-            s.sinks.iter_mut().for_each(|x| x.is_default = x.id == id);
+            let sink = sink.clone();
+            eprintln!("catostv: the sound goes to {}", sink.key());
+            s.sinks
+                .iter_mut()
+                .for_each(|x| x.is_default = x.id == sink.id);
             self.jobs.spawn(move || {
-                let _ = audio::set_default_sink(&mut SystemRunner, id);
-                Msg::Nothing
+                // WirePlumber may be switching the card over at this moment.
+                if sink.through.is_some() {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                match audio::bring_to(&mut SystemRunner, &sink) {
+                    Ok(()) => Msg::Refresh,
+                    Err(e) => {
+                        eprintln!("catostv-shell: sound output: {e}");
+                        Msg::Nothing
+                    }
+                }
             });
         }
         // The network just came up (Ethernet takes a while at boot): ask the

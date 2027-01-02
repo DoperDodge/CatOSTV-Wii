@@ -1316,6 +1316,7 @@ fn audio_output_choice() {
             node_name: None,
             is_default: true,
             kind: SinkKind::Analog,
+            through: None,
         },
         crate::audio::Sink {
             id: 52,
@@ -1323,6 +1324,7 @@ fn audio_output_choice() {
             node_name: None,
             is_default: false,
             kind: SinkKind::Hdmi,
+            through: None,
         },
     ];
     let mut s = Shell::new();

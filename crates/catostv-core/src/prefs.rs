@@ -138,6 +138,9 @@ pub struct UiPrefs {
     pub larger_apps: Vec<(String, bool)>,
     /// Steam opens in Big Picture, or in a window ([`crate::steam::as_chosen`]).
     pub steam_big_picture: Option<bool>,
+    /// The sound output the user picked in place of the TV
+    /// ([`crate::audio::Sink::key`]).
+    pub sound_output: Option<String>,
     /// The performance display ([`crate::hands::Sheet`]).
     pub performance: bool,
     /// Streaming services' websites added in the Store.
@@ -228,6 +231,7 @@ impl Default for UiPrefs {
             mouse_apps: Vec::new(),
             larger_apps: Vec::new(),
             steam_big_picture: None,
+            sound_output: None,
             performance: false,
             websites: Vec::new(),
             key_map: BTreeMap::new(),
@@ -390,6 +394,9 @@ impl UiPrefs {
                         p.set_larger(name, on);
                     }
                 }
+                "sound_output" => {
+                    p.sound_output = (crate::audio::is_valid_pa_name(v)).then(|| v.to_string())
+                }
                 "steam_big_picture" => {
                     p.steam_big_picture = ["false", "true"]
                         .iter()
@@ -500,6 +507,9 @@ impl UiPrefs {
         }
         if self.performance {
             s.push_str("performance = true\n");
+        }
+        if let Some(output) = &self.sound_output {
+            s.push_str(&format!("sound_output = {output}\n"));
         }
         if let Some(big) = self.steam_big_picture {
             s.push_str(&format!("steam_big_picture = {big}\n"));
@@ -664,6 +674,7 @@ mod tests {
             mouse_apps: vec![("io.freetubeapp.FreeTube".into(), true)],
             larger_apps: vec![("window:ra3.exe".into(), false)],
             steam_big_picture: Some(true),
+            sound_output: Some("alsa_output.pci-0000_00_1f.3.analog-stereo".into()),
             performance: true,
             websites: vec![
                 Website {

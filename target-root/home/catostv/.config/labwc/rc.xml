@@ -104,14 +104,16 @@
 
     <!-- Volume keys work everywhere, including inside apps: the shell
          shows its volume panel (catostv-ctl falls back to wpctl and a
-         notification when the shell is not running). -->
+         notification when the shell is not running). A held key is repeated
+         25 times a second; Mute acts when the key is let go, so that one
+         press mutes once. -->
     <keybind key="XF86AudioRaiseVolume">
       <action name="Execute" command="/usr/local/bin/catostv-ctl volume-up" />
     </keybind>
     <keybind key="XF86AudioLowerVolume">
       <action name="Execute" command="/usr/local/bin/catostv-ctl volume-down" />
     </keybind>
-    <keybind key="XF86AudioMute">
+    <keybind key="XF86AudioMute" onRelease="yes">
       <action name="Execute" command="/usr/local/bin/catostv-ctl mute" />
     </keybind>
     <keybind key="XF86MonBrightnessUp" onRelease="yes">

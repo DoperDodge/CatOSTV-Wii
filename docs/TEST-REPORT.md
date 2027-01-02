@@ -352,12 +352,15 @@ too.
 20. **A big download** with a browser from the Store, larger than the computer's memory if
     possible. It should go through, and be in Files → *Downloads* after the browser was
     closed.
-21. **Let it rest** on the table, once pointing at the bar. The hand should leave after
+21. **Sound**: it should come from the TV without any setting. Switch the TV off and on
+    while music plays, then restart the computer. Press Mute on the keyboard, once shortly
+    and once for three seconds: each should change the sound once.
+22. **Let it rest** on the table, once pointing at the bar. The hand should leave after
     about ten seconds, and the remote switch itself off after 15 minutes. Press a button.
-22. **Sleep** and wake the TV, then restart it. One button press should be enough
+23. **Sleep** and wake the TV, then restart it. One button press should be enough
     each time.
-23. **The others**: keyboard, controller, phone remote, the TV's own remote.
-24. **Another resolution**: Settings → Display, with 4K if the screen has it.
+24. **The others**: keyboard, controller, phone remote, the TV's own remote.
+25. **Another resolution**: Settings → Display, with 4K if the screen has it.
 
 Then write down:
 
@@ -470,6 +473,22 @@ small Windows program in the real Proton (GE-Proton11-20), which do what such ga
 | CatosTV itself takes little while an app is in front: interface 4 %, Wii Remotes 3 %, all of Android 22 % of one slow core | Virtual TV |
 | An app from the Store that may use Downloads, as nearly every browser may, finds the real folder: 21 GB free. Before it had one of its own, in memory: 3.4 GB, and gone with the app | Virtual TV, with a small app of ours and the same permission |
 
+### Sound
+
+On the virtual TV, with a sound card of the kernel's own for tests. It was set up like a
+laptop's: speakers and HDMI on one card that plays on one of them at a time, and a plug that
+can be pulled.
+
+| Checked | Result |
+| --- | --- |
+| Mute held for two seconds, before: the sound went off and on all the while, and ended muted | The window manager repeats what a key does 25 times a second while it is held |
+| The same now, and a short press | One change each |
+| Mute on the TV's own remote, over HDMI-CEC | Arrives once |
+| A new system with a TV connected, before | The laptop's speakers played until *Use TV speakers* was found in Settings |
+| The same now | The TV plays at once |
+| TV off, TV on, restarted while it was off, off for 0.3 seconds as with a new resolution | The speakers play while it is off, then the TV again. Programs that were playing follow |
+| *Speakers* chosen by hand | Stays, also when the TV comes back and after a restart |
+
 ### Still open
 
 - All of it on a real TV, with real remotes, a real graphics card and real sign-in pages.
@@ -480,6 +499,8 @@ small Windows program in the real Proton (GE-Proton11-20), which do what such ga
 - Steam after the sign-in, games out of it, and whether a second press on its tile brings its
   window back from the tray.
 - What makes Steam's Big Picture lag on the laptop's Intel graphics, if 4K wasn't it.
+- Whether the sound that stopped on the real TV was this. The TV may also have muted itself;
+  CatosTV can't see or change that on a laptop without HDMI-CEC.
 - A window that changes its one size later isn't put in the middle again, unless it is a
   game's. A small window that opens over an app fills the screen for a moment first.
 - Which app has opened a window is certain for X11 programs, such as Steam and most games. For

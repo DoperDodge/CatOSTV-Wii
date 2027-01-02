@@ -436,7 +436,8 @@ first: otherwise anyone on your network can log in as administrator.
 | An app is slow | Settings → Debug → *Performance display* puts a small table over every app: how busy the processor and the graphics chip are, and with which programs, and whether something waits for the disk or for memory. A photo of it helps others to help you. |
 | Everything moves in jerks, most of all the hand | Settings → Display → Resolution → *Automatic*. Over HDMI, many computers can show 4K only 30 times a second. *Automatic* then takes 1080p, 60 times a second. It does the same for 4K on Intel graphics from before 2020. Films in 4K are sharper if you choose 4K yourself. |
 | A game is small, or sits in a corner | Choose full screen in the game's own settings, or try [*Enlarge*](#old-games) in Quick settings. |
-| No sound over HDMI | Settings → Sound → choose the HDMI output, or turn on *Use TV speakers (HDMI)*. |
+| No sound from the TV | Sound comes from the TV whenever one is connected, and from the computer's own speakers while there is none. To see where it goes, press a volume key and then Left; *TV (HDMI)* is the TV. CatosTV remembers what you choose there. |
+| The TV stays silent or mutes itself | Press CatosTV's Mute. If its volume bar shows a crossed-out speaker, CatosTV was muted; press Mute once more. If not, the TV has muted itself, and only its own remote can change that. |
 | An app froze | Press Home, then close it in Recents. If it stays, choose *All programs* there, the app, and *Stop at once*. |
 | CatosTV itself is stuck | Settings → Debug → *Restart the interface*, or Quick settings → Power → Restart. |
 | Android won't start or keeps crashing | Settings → Android → *Reset Android* (see [the Android guide](ANDROID.md)). |

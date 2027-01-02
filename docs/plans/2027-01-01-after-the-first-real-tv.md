@@ -217,12 +217,18 @@ differently, and then it helps to know which.
 
 ## Group 4: sound
 
-- [ ] **4.1 One press counts once.** "when i unmute the tv it re mutes itself". It may be
-      the TV's own mute. CatosTV's part: `audio::toggle_mute` flips, so a press that arrives
-      twice (keyboard and HDMI-CEC, for example) undoes itself. Find every way a mute can
-      come in, count one press once, and let mute say *on* or *off*.
-- [ ] **4.2 Sound that stops after the first time.** Look at what changes when the display
-      or the HDMI output goes and comes back, and whether CatosTV then still plays to the TV.
+- [x] **4.1 One press counts once.** "when i unmute the tv it re mutes itself". It may be
+      the TV's own mute. CatosTV's part: labwc repeats what a key does while it is held, 25
+      times a second, and each time flipped the mute. Two seconds on the key ended muted
+      again. Mute acts on release now, a second arrival within a quarter of a second doesn't
+      count, and what is set is *on* or *off*. Every other way (HDMI-CEC, phone remote, Wii
+      Remote, mapped keys) was looked at: each arrives once.
+- [x] **4.2 Sound that stops after the first time.** On a laptop, speakers and HDMI share one
+      sound card, and WirePlumber takes the speakers unless told otherwise. A choice in
+      Settings survives the TV's going and coming, but a new system starts on the speakers
+      again. So the sound a person had set up in the live system was gone after the
+      installation. Now the TV has the sound whenever it is there
+      (`52-catostv-tv-first.conf`), and the speakers can be picked and stay picked.
 
 **Needs the TV:** both.
 

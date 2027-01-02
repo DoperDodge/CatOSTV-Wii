@@ -11,6 +11,8 @@
 //! Text parsers assume the English UI strings of `wpctl`/`pactl`; the
 //! installed system's locale is `en_US.UTF-8` (`install::LOCALE`).
 
+use std::time::{Duration, Instant};
+
 use crate::error::{Error, Result};
 use crate::process::{Cmd, Runner};
 
@@ -92,9 +94,31 @@ pub fn set(r: &mut dyn Runner, percent: u8, unmute: bool) -> Result<VolumeState>
     get(r)
 }
 
-pub fn toggle_mute(r: &mut dyn Runner) -> Result<VolumeState> {
-    r.run_ok(&Cmd::new("wpctl").args(["set-mute", SINK, "toggle"]))?;
+/// Mute was pressed: the sound goes off, or comes back. What it is now is
+/// read first, and what it should be is then said as *on* or *off*, so a
+/// command that is repeated on the way does not turn it round.
+pub fn mute_pressed(r: &mut dyn Runner) -> Result<VolumeState> {
+    let to = if get(r)?.muted { "0" } else { "1" };
+    r.run_ok(&Cmd::new("wpctl").args(["set-mute", SINK, to]))?;
     get(r)
+}
+
+/// Two presses of Mute this close together are one press that came in by
+/// two ways. Nobody presses twice on purpose that quickly.
+const SAME_PRESS: Duration = Duration::from_millis(250);
+
+/// The Mute key, wherever it is pressed: one press counts once.
+#[derive(Debug, Default)]
+pub struct MuteKey {
+    last: Option<Instant>,
+}
+
+impl MuteKey {
+    /// Mute came in at `now`: does it count?
+    pub fn counts(&mut self, now: Instant) -> bool {
+        let last = self.last.replace(now);
+        last.is_none_or(|t| now.saturating_duration_since(t) >= SAME_PRESS)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -138,6 +162,17 @@ pub struct Sink {
     pub node_name: Option<String>,
     pub is_default: bool,
     pub kind: SinkKind,
+    /// The output is not there yet: it appears when this card (the first
+    /// name) is switched to this profile (the second). On most laptops the
+    /// speakers and the TV share one card, and it has one of them at a time.
+    pub through: Option<(String, String)>,
+}
+
+impl Sink {
+    /// What it is called in every session, unlike its number.
+    pub fn key(&self) -> &str {
+        self.node_name.as_deref().unwrap_or(&self.name)
+    }
 }
 
 /// One entry of the `Audio → Sinks:` section of `wpctl status`.
@@ -259,6 +294,7 @@ pub fn merge_sinks(described: &[StatusEntry], named: &[StatusEntry]) -> Vec<Sink
                 name: e.text.clone(),
                 node_name,
                 is_default: e.is_default,
+                through: None,
             }
         })
         .collect()
@@ -276,6 +312,77 @@ pub fn sinks(r: &mut dyn Runner) -> Result<Vec<Sink>> {
     Ok(merge_sinks(&described, &named))
 }
 
+/// The HDMI sinks of `pactl list sinks` that have no display. Some cards
+/// have a sink for every port, whether something is plugged in or not.
+fn without_display(text: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let (mut name, mut empty) = ("", None);
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("Sink #") {
+            (name, empty) = ("", None);
+        } else if let Some(n) = line.strip_prefix("Name: ") {
+            name = n;
+        } else if line.contains("(type: HDMI") {
+            let none = line.ends_with(", not available)");
+            empty = Some(empty.unwrap_or(true) && none);
+        } else if line.starts_with("Active Port:") && empty == Some(true) {
+            found.push(name);
+        }
+    }
+    found
+}
+
+/// Every output the sound can go to: the sinks there are, and those that
+/// appear when one of the `cards` is switched over ([`Sink::through`]).
+/// HDMI ports without a display are left out. The TV comes first, so that
+/// the list stays as it is when a card is switched over.
+pub fn outputs(r: &mut dyn Runner, cards: &[Card]) -> Result<Vec<Sink>> {
+    let mut all = sinks(r)?;
+    if all.iter().any(|s| s.kind == SinkKind::Hdmi)
+        && let Ok(list) = r.run_ok(&Cmd::new("pactl").args(["list", "sinks"]))
+    {
+        let empty = without_display(&list.stdout);
+        all.retain(|s| s.is_default || !empty.contains(&s.key()));
+    }
+    all.extend(switchable(cards));
+    all.sort_by_key(|s| s.kind != SinkKind::Hdmi);
+    Ok(all)
+}
+
+/// Make `sink` the output for everything, and switch its card over first if
+/// it has to be.
+pub fn use_sink(r: &mut dyn Runner, sink: &Sink) -> Result<()> {
+    let Some((card, profile)) = &sink.through else {
+        return set_default_sink(r, sink.id);
+    };
+    set_card_profile(r, card, profile)?;
+    // The new output appears within a moment.
+    for _ in 0..30 {
+        if let Some(s) = sinks(r)?.iter().find(|s| s.key() == sink.key()) {
+            return set_default_sink(r, s.id);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(Error::msg("the sound output did not appear"))
+}
+
+/// Bring the sound to `sink`, as far as WirePlumber has not done it by now:
+/// it switches a card over by itself when the TV comes (see
+/// `52-catostv-tv-first.conf`), and to the format the user picked.
+pub fn bring_to(r: &mut dyn Runner, sink: &Sink) -> Result<()> {
+    if sink.through.is_none() {
+        return use_sink(r, sink);
+    }
+    let cards = cards(r)?;
+    let now = outputs(r, &cards)?;
+    let there = |s: &&Sink| s.kind == sink.kind && s.through.is_none();
+    let same = |s: &&Sink| s.key() == sink.key();
+    match now.iter().find(there).or_else(|| now.iter().find(same)) {
+        Some(s) if !s.is_default => use_sink(r, s),
+        _ => Ok(()),
+    }
+}
+
 /// Make sink `id` the default output (`wpctl set-default ID`). WirePlumber
 /// remembers the choice across restarts (`default-nodes` state file).
 pub fn set_default_sink(r: &mut dyn Runner, id: u32) -> Result<()> {
@@ -283,43 +390,39 @@ pub fn set_default_sink(r: &mut dyn Runner, id: u32) -> Result<()> {
     Ok(())
 }
 
-/// The sink CatosTV should switch to so sound comes out of the TV: the first
-/// HDMI sink, if one exists and the current default is not already HDMI.
+/// Where the sound should go after the outputs changed from `before` to
+/// `now` (`before` is empty at the start); `None` leaves it where it is:
 ///
-/// Deliberate refinement: also `None` while the default is a Bluetooth
-/// sink, so a user who chose headphones is never switched back to the TV.
-pub fn preferred_tv_sink(sinks: &[Sink]) -> Option<u32> {
-    let default_kind = sinks.iter().find(|s| s.is_default).map(|s| s.kind);
-    if matches!(default_kind, Some(SinkKind::Hdmi | SinkKind::Bluetooth)) {
+/// * to Bluetooth headphones or a speaker that have just connected;
+/// * else to the output the user has `chosen` (its [`Sink::key`]);
+/// * else to the TV.
+///
+/// Nothing moves while nothing has come or gone, so an output that was
+/// picked with another program stays.
+pub fn route_on_change<'a>(
+    before: &[Sink],
+    now: &'a [Sink],
+    chosen: Option<&str>,
+) -> Option<&'a Sink> {
+    let has = |list: &[Sink], s: &Sink| list.iter().any(|x| x.key() == s.key());
+    let bluetooth = |s: &Sink| s.kind == SinkKind::Bluetooth;
+    if let Some(new) = now.iter().find(|s| bluetooth(s) && !has(before, s)) {
+        return (!new.is_default).then_some(new);
+    }
+    if now.iter().all(|s| has(before, s)) && before.iter().all(|s| has(now, s)) {
         return None;
     }
-    sinks
-        .iter()
-        .find(|s| s.kind == SinkKind::Hdmi)
-        .map(|s| s.id)
-}
-
-/// Where sound should go after the outputs changed from `before` to `now`:
-/// a Bluetooth output that just appeared (headphones, a speaker) takes the
-/// sound; when the Bluetooth output that had it goes away, sound goes back to
-/// the TV (HDMI). `None` when nothing needs to change.
-pub fn route_on_change(before: &[Sink], now: &[Sink]) -> Option<u32> {
-    let key = |s: &Sink| s.node_name.clone().unwrap_or_else(|| s.name.clone());
-    let was = |s: &Sink| before.iter().any(|b| key(b) == key(s));
-    if let Some(new) = now
-        .iter()
-        .find(|s| s.kind == SinkKind::Bluetooth && !was(s))
-    {
-        return (!new.is_default).then_some(new.id);
+    let current = now.iter().find(|s| s.is_default);
+    if current.is_some_and(bluetooth) {
+        return None;
     }
-    let lost_bt = before
-        .iter()
-        .any(|b| b.kind == SinkKind::Bluetooth && !now.iter().any(|s| key(s) == key(b)));
-    let default_kind = now.iter().find(|s| s.is_default).map(|s| s.kind);
-    if lost_bt && !matches!(default_kind, Some(SinkKind::Hdmi | SinkKind::Bluetooth)) {
-        return now.iter().find(|s| s.kind == SinkKind::Hdmi).map(|s| s.id);
+    if let Some(s) = now.iter().find(|s| Some(s.key()) == chosen) {
+        return (!s.is_default).then_some(s);
     }
-    None
+    if current.is_some_and(|s| s.kind == SinkKind::Hdmi) {
+        return None;
+    }
+    now.iter().find(|s| s.kind == SinkKind::Hdmi)
 }
 
 // ---------------------------------------------------------------------------
@@ -337,8 +440,10 @@ pub fn route_on_change(before: &[Sink], now: &[Sink]) -> Option<u32> {
 //   pactl list cards                               → parse_pactl_cards
 //   pactl set-card-profile CARD_NAME PROFILE_NAME  → set_card_profile
 //
-// After switching, re-run `sinks()`; the new HDMI sink appears within a
-// moment and can be made default with `set_default_sink`.
+// `outputs()` lists the outputs a card could have as well, and `use_sink()`
+// switches the card over when one of them is picked. WirePlumber itself takes
+// the TV whenever it is there, unless the user picked something else
+// (`52-catostv-tv-first.conf`).
 
 /// One profile line of `pactl list cards`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -358,6 +463,22 @@ impl CardProfile {
     /// An output profile that creates an HDMI/DisplayPort sink.
     pub fn is_hdmi_output(&self) -> bool {
         self.sinks > 0 && self.name.to_ascii_lowercase().contains("hdmi")
+    }
+
+    /// What it plays on, without what it records: `hdmi-stereo` of
+    /// `output:hdmi-stereo+input:analog-stereo`.
+    fn output(&self) -> Option<&str> {
+        self.name.split('+').find_map(|p| p.strip_prefix("output:"))
+    }
+
+    fn kind(&self) -> Option<SinkKind> {
+        if self.is_hdmi_output() {
+            Some(SinkKind::Hdmi)
+        } else if self.output()?.starts_with("analog") {
+            Some(SinkKind::Analog)
+        } else {
+            None
+        }
     }
 }
 
@@ -467,6 +588,46 @@ pub struct ProfileSwitch {
     pub active: bool,
 }
 
+/// Numbers of outputs that are not there yet start here; PipeWire counts
+/// from zero.
+const SWITCHED: u32 = 1 << 31;
+
+/// The outputs that appear when a card is switched over: its speakers while
+/// it plays on the TV, the TV while it plays on the speakers.
+fn switchable(cards: &[Card]) -> Vec<Sink> {
+    let mut out: Vec<Sink> = Vec::new();
+    for c in cards {
+        let now = c.profiles.iter().find(|p| p.name == c.active_profile);
+        for kind in [SinkKind::Hdmi, SinkKind::Analog] {
+            if now.is_some_and(|p| p.kind() == Some(kind)) {
+                continue;
+            }
+            let best = c
+                .profiles
+                .iter()
+                .filter(|p| p.available && p.kind() == Some(kind))
+                .max_by_key(|p| (p.name.contains("hdmi-stereo"), p.priority));
+            let Some((p, output)) = best.and_then(|p| Some((p, p.output()?))) else {
+                continue;
+            };
+            // "Digital Stereo (HDMI) Output + Analog Stereo Input", "Analog
+            // Stereo Duplex".
+            let what = p.description.split(" Output").next().unwrap_or_default();
+            let what = what.trim_end_matches(" Duplex");
+            let card = c.name.strip_prefix("alsa_card.").unwrap_or(&c.name);
+            out.push(Sink {
+                id: SWITCHED + out.len() as u32,
+                name: format!("{} {what}", c.description),
+                node_name: Some(format!("alsa_output.{card}.{output}")),
+                is_default: false,
+                kind,
+                through: Some((c.name.clone(), p.name.clone())),
+            });
+        }
+    }
+    out
+}
+
 pub fn hdmi_candidates(cards: &[Card]) -> Vec<ProfileSwitch> {
     let mut out = Vec::new();
     for c in cards {
@@ -559,6 +720,42 @@ mod tests {
         );
         assert_eq!(parse_volume("Volume: 0.004").unwrap().percent, 0);
         assert_eq!(parse_volume("garbage"), None);
+    }
+
+    #[test]
+    fn mute_says_on_or_off() {
+        for (was, arg, is) in [("0.40", "1", true), ("0.40 [MUTED]", "0", false)] {
+            let mut r = FakeRunner::new();
+            r.push(Output::ok(format!("Volume: {was}\n")));
+            r.push(Output::ok(""));
+            let now = if is { "0.40 [MUTED]" } else { "0.40" };
+            r.push(Output::ok(format!("Volume: {now}\n")));
+            assert_eq!(mute_pressed(&mut r).unwrap().muted, is);
+            assert_eq!(
+                r.seen[1].display(),
+                format!("wpctl set-mute @DEFAULT_AUDIO_SINK@ {arg}")
+            );
+        }
+    }
+
+    #[test]
+    fn one_press_of_mute_counts_once() {
+        let (mut key, t) = (MuteKey::default(), Instant::now());
+        let at = |ms| t + Duration::from_millis(ms);
+        assert!(key.counts(at(0)));
+        assert!(!key.counts(at(40)), "the same press by another way");
+        assert!(key.counts(at(700)), "pressed again");
+        // A key that is held and comes in again and again.
+        assert!((1..50).all(|n| !key.counts(at(700 + 40 * n))));
+        assert!(key.counts(at(3000)));
+    }
+
+    /// labwc repeats what a key does while it is held, 25 times a second
+    /// after 0.6 s. Mute turned the sound off and on all the while.
+    #[test]
+    fn a_held_mute_key_is_not_repeated() {
+        let rc = include_str!("../../../target-root/home/catostv/.config/labwc/rc.xml");
+        assert!(rc.contains(r#"<keybind key="XF86AudioMute" onRelease="yes">"#));
     }
 
     #[test]
@@ -817,7 +1014,7 @@ Audio
             s[4].node_name.as_deref(),
             Some("alsa_output.pci-0000_01_00.1.hdmi-stereo-extra1")
         );
-        assert_eq!(preferred_tv_sink(&s), None, "default is already HDMI");
+        assert_eq!(route_on_change(&[], &s, None), None, "already on the TV");
     }
 
     #[test]
@@ -831,63 +1028,66 @@ Audio
         assert_eq!(s[2].kind, SinkKind::Other);
         assert_eq!(s[0].kind, SinkKind::Analog);
         assert_eq!(s[1].kind, SinkKind::Hdmi);
-        // Default "Other" is not protected → suggest the HDMI sink.
-        assert_eq!(preferred_tv_sink(&s), Some(62));
+        // Default "Other" is not protected → the TV.
+        assert_eq!(route_on_change(&[], &s, None).map(|s| s.id), Some(62));
+    }
+
+    fn sink(id: u32, kind: SinkKind, is_default: bool) -> Sink {
+        Sink {
+            id,
+            name: format!("sink {id}"),
+            node_name: Some(format!("node{id}")),
+            is_default,
+            kind,
+            through: None,
+        }
+    }
+
+    fn goes_to(before: &[Sink], now: &[Sink], chosen: Option<&str>) -> Option<u32> {
+        route_on_change(before, now, chosen).map(|s| s.id)
     }
 
     #[test]
     fn bluetooth_takes_the_sound_and_gives_it_back() {
-        let sink = |id, kind, default| Sink {
-            id,
-            name: format!("sink {id}"),
-            node_name: Some(format!("node{id}")),
-            is_default: default,
-            kind,
-        };
-        let tv = vec![sink(53, SinkKind::Hdmi, true)];
-        let buds = vec![
-            sink(53, SinkKind::Hdmi, true),
-            sink(65, SinkKind::Bluetooth, false),
-        ];
-        assert_eq!(route_on_change(&tv, &buds), Some(65), "buds connect");
-        assert_eq!(route_on_change(&buds, &buds), None, "nothing changed");
+        use SinkKind::*;
+        let tv = [sink(53, Hdmi, true)];
+        let buds = [sink(53, Hdmi, true), sink(65, Bluetooth, false)];
+        assert_eq!(goes_to(&tv, &buds, None), Some(65), "buds connect");
+        assert_eq!(goes_to(&buds, &buds, None), None, "nothing changed");
         // Disconnected: WirePlumber may fall back to another output.
-        let after = vec![
-            sink(53, SinkKind::Hdmi, false),
-            sink(54, SinkKind::Analog, true),
+        let after = [sink(53, Hdmi, false), sink(54, Analog, true)];
+        let had = [
+            sink(53, Hdmi, false),
+            sink(54, Analog, false),
+            sink(65, Bluetooth, true),
         ];
-        let had = vec![
-            sink(53, SinkKind::Hdmi, false),
-            sink(54, SinkKind::Analog, false),
-            sink(65, SinkKind::Bluetooth, true),
-        ];
-        assert_eq!(route_on_change(&had, &after), Some(53), "back to the TV");
-        let hdmi_already = vec![sink(53, SinkKind::Hdmi, true)];
-        assert_eq!(route_on_change(&had, &hdmi_already), None);
-        // At start-up (nothing known yet) connected buds get the sound.
-        assert_eq!(route_on_change(&[], &buds), Some(65));
+        assert_eq!(goes_to(&had, &after, None), Some(53), "back to the TV");
+        assert_eq!(goes_to(&had, &after, Some("node54")), None, "or not");
+        assert_eq!(goes_to(&had, &tv, None), None);
+        // At start-up (nothing known yet) connected buds get the sound, and
+        // keep it whatever else comes.
+        assert_eq!(goes_to(&[], &buds, None), Some(65));
+        assert_eq!(goes_to(&had[1..], &had, Some("node54")), None);
     }
 
     #[test]
-    fn tv_sink_heuristic() {
-        let s = merge_sinks(
-            &parse_wpctl_sinks(STATUS_BT),
-            &parse_wpctl_sinks(STATUS_BT_NAMES),
-        );
-        assert_eq!(s[2].kind, SinkKind::Bluetooth);
-        assert_eq!(preferred_tv_sink(&s), None, "never steal from headphones");
+    fn the_tv_has_the_sound_unless_the_user_chose_something_else() {
+        use SinkKind::*;
+        let speakers = [sink(54, Analog, true)];
+        let both = [sink(54, Analog, true), sink(53, Hdmi, false)];
+        assert_eq!(goes_to(&[], &both, None), Some(53), "at the start");
+        assert_eq!(goes_to(&speakers, &both, None), Some(53), "it comes on");
+        assert_eq!(goes_to(&both, &both, None), None, "it has been left");
+        assert_eq!(goes_to(&both, &speakers, None), None, "it goes off");
 
-        let mut analog_default = s.clone();
-        analog_default[2].is_default = false;
-        analog_default[0].is_default = true;
-        assert_eq!(preferred_tv_sink(&analog_default), Some(62));
-
-        let no_hdmi: Vec<Sink> = analog_default
-            .into_iter()
-            .filter(|x| x.kind != SinkKind::Hdmi)
-            .collect();
-        assert_eq!(preferred_tv_sink(&no_hdmi), None);
-        assert_eq!(preferred_tv_sink(&[]), None);
+        // The user wants the speakers: at the start too, and when the TV
+        // comes and goes.
+        let on_tv = [sink(54, Analog, false), sink(53, Hdmi, true)];
+        assert_eq!(goes_to(&[], &on_tv, Some("node54")), Some(54));
+        assert_eq!(goes_to(&speakers, &both, Some("node54")), None);
+        // What they chose is not there (a USB sound card at home): the TV.
+        assert_eq!(goes_to(&[], &both, Some("node99")), Some(53));
+        assert_eq!(goes_to(&[], &[], None), None);
     }
 
     #[test]
@@ -1025,6 +1225,198 @@ Card #50
         let mut on_hdmi = c.clone();
         on_hdmi[1].active_profile = "output:hdmi-stereo".into();
         assert_eq!(hdmi_profile_hint(&on_hdmi), None);
+    }
+
+    /// A laptop's card that has been switched to the TV.
+    fn on_the_tv(cards: &[Card]) -> Vec<Card> {
+        let mut c = cards.to_vec();
+        c[1].active_profile = "output:hdmi-stereo+input:analog-stereo".into();
+        c
+    }
+
+    #[test]
+    fn a_card_that_has_to_be_switched_over_offers_both() {
+        let mut c = parse_pactl_cards(CARDS);
+        c.remove(0);
+        // It plays on the speakers: the TV can be picked, with its microphone
+        // left as it is.
+        let [tv] = switchable(&c).try_into().unwrap();
+        assert_eq!(tv.name, "Built-in Audio Digital Stereo (HDMI)");
+        assert_eq!(tv.key(), "alsa_output.pci-0000_00_1f.3.hdmi-stereo");
+        assert_eq!((tv.kind, tv.is_default), (SinkKind::Hdmi, false));
+        let card = "alsa_card.pci-0000_00_1f.3".to_string();
+        let profile = "output:hdmi-stereo+input:analog-stereo".to_string();
+        assert_eq!(tv.through, Some((card, profile)));
+        // …and the other way round.
+        let both = on_the_tv(&parse_pactl_cards(CARDS));
+        let list = switchable(&both[1..]);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Built-in Audio Analog Stereo");
+        assert_eq!(list[0].key(), "alsa_output.pci-0000_00_1f.3.analog-stereo");
+        assert_eq!(list[0].kind, SinkKind::Analog);
+        // No TV: nothing to offer but what there is.
+        for p in &mut c[0].profiles {
+            p.available &= !p.is_hdmi_output();
+        }
+        assert_eq!(switchable(&c), []);
+        // Two cards: no number twice.
+        let all = switchable(&parse_pactl_cards(CARDS));
+        assert_eq!(all.len(), 2);
+        assert_ne!(all[0].id, all[1].id);
+    }
+
+    #[test]
+    fn the_list_of_outputs_keeps_its_order() {
+        let mut cards = parse_pactl_cards(CARDS);
+        cards.remove(0);
+        let names = |cards: &[Card], id: u32, real: &str| {
+            let status = format!("Audio\n ├─ Sinks:\n │  *  {id}. {real}\n");
+            let mut r = FakeRunner::new();
+            r.push(Output::ok(&status));
+            r.push(Output::ok(&status));
+            let all = outputs(&mut r, cards).unwrap();
+            all.iter().map(|s| s.key().to_string()).collect::<Vec<_>>()
+        };
+        let card = "alsa_output.pci-0000_00_1f.3";
+        let (tv, speakers) = (
+            format!("{card}.hdmi-stereo"),
+            format!("{card}.analog-stereo"),
+        );
+        let want = [tv.clone(), speakers.clone()];
+        assert_eq!(names(&cards, 40, &speakers), want);
+        cards[0].active_profile = "output:hdmi-stereo".into();
+        assert_eq!(names(&cards, 41, &tv), want);
+    }
+
+    #[test]
+    fn picking_such_an_output_switches_the_card() {
+        let cards = parse_pactl_cards(CARDS);
+        let tv = &switchable(&cards[1..])[0];
+        let mut r = FakeRunner::new();
+        r.push(Output::ok("")); // set-card-profile
+        r.push(Output::ok("Audio\n ├─ Sinks:\n")); // not there yet
+        r.push(Output::ok(""));
+        r.push(Output::ok(STATUS_BT));
+        r.push(Output::ok(STATUS_BT_NAMES));
+        use_sink(&mut r, tv).unwrap();
+        let seen: Vec<String> = r.seen.iter().map(Cmd::display).collect();
+        assert_eq!(
+            seen[0],
+            "pactl set-card-profile alsa_card.pci-0000_00_1f.3 \
+             output:hdmi-stereo+input:analog-stereo"
+        );
+        assert_eq!(seen.last().unwrap(), "wpctl set-default 62");
+        // One that is there is simply taken.
+        let mut r = FakeRunner::new();
+        use_sink(&mut r, &sink(53, SinkKind::Hdmi, false)).unwrap();
+        assert_eq!(r.seen[0].display(), "wpctl set-default 53");
+        assert_eq!(r.seen.len(), 1);
+    }
+
+    #[test]
+    fn wireplumber_is_left_to_it_where_it_was_quicker() {
+        let mut cards = parse_pactl_cards(CARDS);
+        cards.remove(0);
+        let tv = switchable(&cards).remove(0);
+        let wpctl = |lines: &str| format!("Audio\n ├─ Sinks:\n{lines}");
+        let speakers = "alsa_output.pci-0000_00_1f.3.analog-stereo";
+        let surround = "alsa_output.pci-0000_00_1f.3.hdmi-surround";
+        // What is run after the cards and the sinks have been read.
+        let then = |active: &str, star: &str, sink: &str| {
+            let card = CARDS.split("\n\n").last().unwrap();
+            let now = "Active Profile: output:analog-stereo+input:analog-stereo";
+            let mut r = FakeRunner::new();
+            r.push(Output::ok(
+                card.replace(now, &format!("Active Profile: {active}")),
+            ));
+            r.push(Output::ok(wpctl(&format!(" │ {star} 40. {sink}\n"))));
+            r.push(Output::ok(wpctl(&format!(" │ {star} 40. {sink}\n"))));
+            r.default = Output::failed(1, "that is enough");
+            let _ = bring_to(&mut r, &tv);
+            let seen: Vec<String> = r.seen.iter().map(Cmd::display).collect();
+            seen.into_iter()
+                .find(|c| c.contains("set-"))
+                .unwrap_or_default()
+        };
+        // It has switched over, in the format the user chose before.
+        let surround_profile = "output:hdmi-surround";
+        assert_eq!(then(surround_profile, "*", surround), "");
+        // …but another card still has the sound.
+        assert_eq!(
+            then(surround_profile, " ", surround),
+            "wpctl set-default 40"
+        );
+        // It has not.
+        assert_eq!(
+            then("output:analog-stereo+input:analog-stereo", "*", speakers),
+            "pactl set-card-profile alsa_card.pci-0000_00_1f.3 \
+             output:hdmi-stereo+input:analog-stereo"
+        );
+    }
+
+    /// A newer laptop (UCM): one profile with the speakers and every HDMI
+    /// port at once. CONSTRUCTED after `pactl list sinks` of PipeWire 1.6.
+    const SINKS_UCM: &str = "\
+Sink #61
+\tState: SUSPENDED
+\tName: alsa_output.pci-0000_00_1f.3.HiFi__HDMI3__sink
+\tDescription: HDMI / DisplayPort 3 Output
+\tPorts:
+\t\t[Out] HDMI3: HDMI / DisplayPort 3 Output (type: HDMI, priority: 700, not available)
+\tActive Port: [Out] HDMI3
+\tFormats:
+\t\tpcm
+
+Sink #62
+\tName: alsa_output.pci-0000_00_1f.3.HiFi__HDMI1__sink
+\tPorts:
+\t\t[Out] HDMI1: HDMI / DisplayPort 1 Output (type: HDMI, priority: 500, available)
+\tActive Port: [Out] HDMI1
+
+Sink #63
+\tName: alsa_output.pci-0000_00_1f.3.HiFi__Speaker__sink
+\tPorts:
+\t\t[Out] Speaker: Speaker (type: Speaker, priority: 100, not available)
+\tActive Port: [Out] Speaker
+";
+
+    #[test]
+    fn hdmi_ports_without_a_display_are_no_outputs() {
+        let names = ["HDMI3", "HDMI1", "Speaker"];
+        let list = |names: &[String; 3]| {
+            let [a, b, c] = names;
+            format!("Audio\n ├─ Sinks:\n │      61. {a}\n │      62. {b}\n │  *   63. {c}\n")
+        };
+        let mut r = FakeRunner::new();
+        r.push(Output::ok(list(&names.map(|n| format!("{n} Output")))));
+        r.push(Output::ok(list(&names.map(|n| {
+            format!("alsa_output.pci-0000_00_1f.3.HiFi__{n}__sink")
+        }))));
+        r.push(Output::ok(SINKS_UCM));
+        let out = outputs(&mut r, &[]).unwrap();
+        let ids: Vec<u32> = out.iter().map(|s| s.id).collect();
+        // The speakers stay whatever their plug says: not every computer
+        // knows.
+        assert_eq!(ids, [62, 63]);
+        assert_eq!(goes_to(&[], &out, None), Some(62), "the port with the TV");
+    }
+
+    /// WirePlumber and CatosTV agree on which output is the TV.
+    #[test]
+    fn wireplumber_takes_the_same_output_for_the_tv() {
+        let rules = include_str!(
+            "../../../target-root/home/catostv/.config/wireplumber/wireplumber.conf.d/52-catostv-tv-first.conf"
+        );
+        let order: Vec<&str> = rules
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix('"')?.strip_suffix('"'))
+            .collect();
+        assert!(order.len() > 10);
+        let c = &parse_pactl_cards(CARDS)[1];
+        let available = |n: &str| c.profiles.iter().any(|p| p.name == n && p.available);
+        let first = order.iter().find(|n| available(n)).unwrap();
+        let ours = &switchable(std::slice::from_ref(c))[0];
+        assert_eq!(ours.through.as_ref().unwrap().1, *first);
     }
 
     #[test]

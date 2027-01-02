@@ -109,6 +109,7 @@ mod tests {
             node_name: None,
             is_default,
             kind,
+            through: None,
         };
         vec![
             s(40, "TV", SinkKind::Hdmi, false),

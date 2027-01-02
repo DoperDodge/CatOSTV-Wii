@@ -564,7 +564,7 @@ pub fn player_volume(
     let state = match cmd {
         ShellCommand::VolumeUp => audio::step_with_tv(&mut r, STEP, device.as_deref()),
         ShellCommand::VolumeDown => audio::step_with_tv(&mut r, -STEP, device.as_deref()),
-        ShellCommand::Mute => audio::toggle_mute(&mut r),
+        ShellCommand::Mute => audio::mute_pressed(&mut r),
         _ => return false,
     };
     let v = match state {
@@ -574,7 +574,8 @@ pub fn player_volume(
             return true;
         }
     };
-    let sinks = audio::sinks(&mut r).unwrap_or_default();
+    let cards = audio::cards(&mut r).unwrap_or_default();
+    let sinks = audio::outputs(&mut r, &cards).unwrap_or_default();
     let output = sinks
         .iter()
         .position(|s| s.is_default)

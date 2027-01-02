@@ -996,7 +996,7 @@ mod tests {
             "XF86AudioLowerVolume",
             "XF86AudioMute",
         ] {
-            assert!(rc.contains(&format!("<keybind key=\"{sym}\">")), "{sym}");
+            assert!(rc.contains(&format!("<keybind key=\"{sym}\"")), "{sym}");
         }
         // Every key the page sends is whitelisted.
         let mut rest = PAGE_HTML;

@@ -1,7 +1,7 @@
 One press starts a game, as everywhere on the TV.
 
 diff --git a/Source/Core/DolphinQt/GameList/GameList.cpp b/Source/Core/DolphinQt/GameList/GameList.cpp
-index 483a35b..2ad90ec 100644
+index 483a35b..fdf0cf8 100644
 --- a/Source/Core/DolphinQt/GameList/GameList.cpp
 +++ b/Source/Core/DolphinQt/GameList/GameList.cpp
 @@ -32,6 +32,7 @@
@@ -51,16 +51,18 @@ index 483a35b..2ad90ec 100644
  
    QSizePolicy size_policy{m_empty->sizePolicy()};
    size_policy.setRetainSizeWhenHidden(true);
-@@ -334,6 +333,8 @@ void GameList::MakeEmptyView()
+@@ -334,6 +333,10 @@ void GameList::MakeEmptyView()
    connect(&Settings::Instance(), &Settings::GameListRefreshCompleted, this, [this, empty_msg] {
      m_empty->setText(empty_msg);
      m_empty->setEnabled(true);
 +    if (currentWidget() == m_empty)
 +      TakeFocus();
++    else
++      ChooseOne();
    });
  }
  
-@@ -984,12 +985,41 @@ void GameList::ConsiderViewChange()
+@@ -984,12 +987,65 @@ void GameList::ConsiderViewChange()
        setCurrentWidget(m_list);
      else
        setCurrentWidget(m_grid);
@@ -77,6 +79,30 @@ index 483a35b..2ad90ec 100644
 +  // CatosTV: a remote's arrows and A go to the games, unless somebody is typing.
 +  if (qobject_cast<QLineEdit*>(window()->focusWidget()) == nullptr)
 +    currentWidget()->setFocus();
++  ChooseOne();
++}
++
++void GameList::ChooseOne()
++{
++  // CatosTV: one game is always chosen, so that there is one for A to start. It is the first,
++  // also when that comes into the list later, until somebody moves to another.
++  QAbstractItemView* const view = GetActiveView();
++  QItemSelectionModel* const sel_model = view->selectionModel();
++  const QModelIndexList chosen = sel_model->selectedRows();
++  const bool same_view = m_chosen.isValid() && m_chosen.model() == view->model();
++  if (chosen.size() > 1 || (!chosen.isEmpty() && (!same_view || chosen[0].row() != m_chosen.row())))
++    return;
++
++  const int column = view == m_list ? static_cast<int>(GameListModel::Column::Title) : 0;
++  QModelIndex index = view->model()->index(0, column);
++  // A press next to the games leaves none chosen, but the frame stays where it was.
++  if (chosen.isEmpty() && same_view && view->currentIndex().isValid())
++    index = view->currentIndex();
++  else
++    m_chosen = index;
++  if (index.isValid())
++    sel_model->setCurrentIndex(index,
++                               QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
 +}
 +
 +void GameList::ChooseFolder()
@@ -102,7 +128,7 @@ index 483a35b..2ad90ec 100644
  void GameList::keyPressEvent(QKeyEvent* event)
  {
    if (event->key() == Qt::Key_Return && GetSelectedGame() != nullptr)
-@@ -999,6 +1029,10 @@ void GameList::keyPressEvent(QKeyEvent* event)
+@@ -999,6 +1055,14 @@ void GameList::keyPressEvent(QKeyEvent* event)
      else
        emit GameSelected();
    }
@@ -110,37 +136,53 @@ index 483a35b..2ad90ec 100644
 +  {
 +    ChooseFolder();
 +  }
++  else if (event->key() == Qt::Key_Return)
++  {
++    ChooseOne();
++  }
    else
    {
      QStackedWidget::keyPressEvent(event);
+@@ -1164,6 +1228,8 @@ void GameList::SetSearchTerm(const QString& term)
+ 
+   UpdateColumnVisibility();
+   UpdateGameCount();
++  m_chosen = QModelIndex();
++  TakeFocus();
+ }
+ 
+ void GameList::UpdateGameCount() const
 diff --git a/Source/Core/DolphinQt/GameList/GameList.h b/Source/Core/DolphinQt/GameList/GameList.h
-index 0c00811..ab97ef5 100644
+index 0c00811..deaef96 100644
 --- a/Source/Core/DolphinQt/GameList/GameList.h
 +++ b/Source/Core/DolphinQt/GameList/GameList.h
-@@ -5,6 +5,7 @@
+@@ -5,6 +5,8 @@
  
  #include <memory>
  
 +#include <QElapsedTimer>
++#include <QPersistentModelIndex>
  #include <QStackedWidget>
  
  #include "DolphinQt/GameList/GameListModel.h"
-@@ -90,6 +91,9 @@ private:
+@@ -90,6 +92,10 @@ private:
    void ZoomOut();
  
    void OnHeaderViewChanged();
 +  void OnPressed();
 +  void ChooseFolder();
 +  void TakeFocus();
++  void ChooseOne();
    void OnSectionResized(int index, int, int);
  
    void MakeListView();
-@@ -113,4 +117,6 @@ private:
+@@ -113,4 +119,7 @@ private:
  
  protected:
    void keyPressEvent(QKeyEvent* event) override;
 +
 +  QElapsedTimer m_last_press;
++  QPersistentModelIndex m_chosen;
  };
 diff --git a/Source/Core/DolphinQt/QtUtils/DoubleClickEventFilter.cpp b/Source/Core/DolphinQt/QtUtils/DoubleClickEventFilter.cpp
 index 1f2ac9a..faa3470 100644
@@ -156,3 +198,34 @@ index 1f2ac9a..faa3470 100644
      emit doubleClicked();
  
    return false;
+diff --git a/Source/Core/DolphinQt/SearchBar.cpp b/Source/Core/DolphinQt/SearchBar.cpp
+index 5324554..88101ec 100644
+--- a/Source/Core/DolphinQt/SearchBar.cpp
++++ b/Source/Core/DolphinQt/SearchBar.cpp
+@@ -50,18 +50,23 @@ void SearchBar::Show()
+ 
+ void SearchBar::Hide()
+ {
+-  // Clear the filter string.
+-  emit Search(QString());
+-
+   m_search_edit->clearFocus();
+ 
+   hide();
++
++  // Clear the filter string. CatosTV: last, the games take the arrow keys then.
++  emit Search(QString());
+ }
+ 
+ void SearchBar::ConnectWidgets()
+ {
+   connect(m_search_edit, &QLineEdit::textChanged, this, &SearchBar::Search);
+   connect(m_close_button, &QPushButton::clicked, this, &SearchBar::Hide);
++  // CatosTV: Enter leads to the games found.
++  connect(m_search_edit, &QLineEdit::returnPressed, this, [this] {
++    m_search_edit->clearFocus();
++    emit Search(m_search_edit->text());
++  });
+ }
+ 
+ bool SearchBar::eventFilter(QObject* object, QEvent* event)

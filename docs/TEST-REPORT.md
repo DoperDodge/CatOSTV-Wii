@@ -527,6 +527,7 @@ servers were a stand-in on this computer, with trial releases and a throw-away k
 | *Settings → Updates*: look for it, install it, restart; then *Return to version …* | By remote and keyboard |
 | Hold Space while the computer starts | The menu with both versions. At first the choice counted only for that one start. Now it stays. |
 | *Update* from the stick, with an ISO built by GitHub, on the disk with 1.0.3.21-wii.1 | It finds the CatosTV on the disk and offers *Update* first. 12 minutes here, where everything is slow. |
+| *Update* from the stick once more, on the disk that had the update | The same way. The version from before stays as the one to go back to, and the older one goes. Apps, settings and both paired remotes as before. |
 | What was there before: files with unusual names, saves, a browser's profile, a Wi-Fi network, accounts, the TV's name, time zone, a paired remote | The same after the update, after going back to 1.0.3.21-wii.1, and after going forward again. The remote connects at the first press. |
 | The power goes at six points of the swap, in both directions | Complete each time |
 | The power goes while the new version is put together | Nothing happens to the running one, and it begins again |
@@ -544,7 +545,7 @@ is no real game and no real remote here.
 | Checked | Result |
 | --- | --- |
 | The list of games by hand | One press starts a game |
-| The list with the D-pad | A starts a game. With an empty list A chooses a folder, and games that are copied meanwhile appear and have the D-pad. |
+| The list with the D-pad | A starts a game, also as the very first press: one game is always chosen. That holds for the covers, for the list view and after the search. With an empty list A chooses a folder, and games that are copied meanwhile appear and have the D-pad. |
 | The remote while a Wii program runs | Dolphin has the remote itself, as a real one, without pairing anew. CatosTV's hand is gone. |
 | Two remotes | Dolphin has both, as players 1 and 2. Either one can open Quick settings and end the game, and both hands come back. Remote 2 then had the light of player 1; now it keeps its own. |
 | Home held for a second and a half | Quick settings over the game. The D-pad and A work there, and the game keeps the remote. |
@@ -555,7 +556,8 @@ is no real game and no real remote here.
 
 Found by it and fixed: a remote that went back and forth when Quick settings opened, a crash
 of Dolphin while a remote was handed over, a black TV for five minutes after a crash,
-*Close* that only ended the game, a list without the D-pad when it had been empty before, and a
+*Close* that only ended the game, a list without the D-pad when it had been empty before, a
+list where A did nothing until the D-pad had moved to another game, and a
 **Games** folder that wasn't searched after moving in.
 
 ### Smaller things

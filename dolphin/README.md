@@ -14,7 +14,7 @@ that you own.
 |---|---|
 | [0001](patches/0001-wii-remotes-from-catostv.patch) | Dolphin doesn't look for Wii Remotes itself. It takes the ones that CatosTV lends it, in the order of the players, and leaves those alone that move through the menus. |
 | [0002](patches/0002-tell-catostv-which-game-runs.patch) | It says which game runs in `$XDG_RUNTIME_DIR/catostv-game`, and ends that game when it gets the signal `SIGUSR1`. |
-| [0003](patches/0003-one-press-starts-a-game.patch) | One press starts a game instead of a double click. The arrow keys go to the games as soon as there are some, and with an empty list Enter chooses a folder. |
+| [0003](patches/0003-one-press-starts-a-game.patch) | One press starts a game instead of a double click. One game is always chosen, and the arrow keys go to the games as soon as there are some, also after the search. With an empty list Enter chooses a folder. |
 
 They touch how Dolphin works with the computer it runs on, never how it behaves as a
 console. Dolphin's rules leave that to people, and these patches were written with an AI

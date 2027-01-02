@@ -1,0 +1,19 @@
+# CatosTV: a new version proves itself. When the interface has run for a
+# minute it is kept, and if it doesn't run the TV goes back to the one before
+# (docs/UPDATES.md). Also clears away what is no longer needed.
+
+[Unit]
+Description=CatosTV: check the version that has started
+RequiresMountsFor=/boot /var/lib/catostv
+After=greetd.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/lib/catostv/system-update start
+# Switched off within the first minute: it writes down that it ran.
+TimeoutStopSec=10
+Nice=15
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

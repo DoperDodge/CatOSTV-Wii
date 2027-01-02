@@ -6,7 +6,8 @@ polkit.addRule(function(action, subject) {
         "catostv-debug-ssh-always.service",
         "catostv-debug-password.service",
         "catostv-debug-remove-ok.service",
-        "catostv-update.service"
+        "catostv-update.service",
+        "catostv-update-back.service"
     ];
     if (action.id == "org.freedesktop.systemd1.manage-units" &&
         units.indexOf(action.lookup("unit")) >= 0 &&

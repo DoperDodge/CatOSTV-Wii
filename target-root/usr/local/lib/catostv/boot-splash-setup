@@ -2,6 +2,7 @@
 # CatosTV: switch on the start-up screen (Plymouth theme "catostv").
 # Run as root by the installer (in the new system) and by
 # scripts/deploy.sh. Idempotent: does nothing when everything is in place.
+# With --no-image the initramfs is left to the caller (system-update).
 #
 #   * theme   /usr/share/plymouth/themes/catostv (text only)
 #   * hook    `plymouth` in mkinitcpio HOOKS, right after `systemd` or `udev`
@@ -34,7 +35,7 @@ for entry in /boot/loader/entries/catostv.conf; do
     sed -i -E '/^options / s/$/ splash/' "$entry"
   fi
 done
-if (( rebuild )); then
+if (( rebuild )) && [[ ${1:-} != --no-image ]]; then
   echo "rebuilding the initramfs for the start-up screen"
   mkinitcpio -P
 fi

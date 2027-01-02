@@ -1,0 +1,10 @@
+# CatosTV: Settings → Updates → Go back. The next start takes the other
+# version on this disk (docs/UPDATES.md).
+
+[Unit]
+Description=CatosTV: go back to the version before
+RequiresMountsFor=/boot /var/lib/catostv
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/catostv/system-update back

@@ -1,0 +1,839 @@
+#!/usr/bin/python3 -I
+# CatosTV: two versions of the system on one disk (docs/UPDATES.md). As root.
+#
+#   system-update install STAGE [--root DIR]
+#       Put the version in STAGE (bin/ and root/, as scripts/make-update.sh
+#       packs them) together next to the one on the disk, and arm it: the
+#       next start takes it. What runs now isn't changed. It is STAGE's own
+#       copy of this program that runs: a fault in an older one then can't
+#       spoil an update. DIR is where the installer has mounted the disk.
+#   system-update back [--root DIR]
+#       The next start takes the other version.
+#   system-update start
+#       At every start (catostv-update-start.service): a new version proves
+#       itself, and one that didn't start is cleared away.
+#
+# For the interface: /run/catostv/update-state, one line
+# "<running|ready|failed>\t<what>\t<percent, or what %1 in a reason is>", and
+# /var/lib/catostv/versions.txt (crates/catostv-core/src/updates.rs).
+# Log: journalctl -u catostv-update -u catostv-update-start.
+import fcntl
+import glob
+import hashlib
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+STATE = "/run/catostv/update-state"
+NEW = "/run/catostv/new"  # where the new version is put together
+LOCK = "/run/lock/catostv-app-install"  # as app-install: both change programs
+WANTED = "/var/lib/catostv/update/wanted"  # as `update`: one is under way
+# As catostv_core::versions::PARTS.
+PARTS = {"usr": "usr", "opt": "opt", "pacman": "var/lib/pacman", "etc": "etc"}
+MIRROR = "https://geo.mirror.pkgbuild.com/$repo/os/$arch"
+ARCHIVE = "https://archive.archlinux.org/repos/{date}/$repo/os/$arch"
+SHARE = "usr/share/catostv"
+TV_HOME = "home/catostv"
+# In the TV's home. The keyboard layout lives in this one: never replaced.
+NEVER = {".config/labwc/environment"}
+# These go with the programs, also when someone changed them.
+FOLLOW = (".config/labwc/", ".config/catostv/catfyn", ".config/pipewire/",
+          ".config/wireplumber/", ".local/share/catostv/")
+TRIES = 2  # starts a new version gets
+PROVE = 60  # seconds its interface has to run
+GIVE_UP = 5 * 60  # seconds after which the TV goes back by itself
+
+
+class Failed(Exception):
+    """Why, as the interface translates it, and what its %1 is."""
+
+    def __init__(self, why, detail=""):
+        super().__init__(why.replace("%1", str(detail)))
+        self.why, self.detail = why, detail
+
+
+def state(phase, what, detail=""):
+    line = f"{phase}\t{what}\t{detail}\n"
+    if read(STATE).split("\t")[:2] != [phase, what]:
+        print(line.replace("\t", " "), end="", flush=True)
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(line)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STATE)
+
+
+def run(cmd, what, **kw):
+    print("+", " ".join(cmd), flush=True)
+    r = subprocess.run(cmd, **kw)
+    if r.returncode != 0:
+        raise Failed(what)
+    return r
+
+
+def output(cmd, what):
+    return run(cmd, what, stdout=subprocess.PIPE, text=True).stdout
+
+
+def watch(cmd, what, each_line, **kw):
+    """run, and look at every line it prints."""
+    print("+", " ".join(cmd), flush=True)
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace", **kw) as p:
+        for line in p.stdout:
+            print(line, end="", flush=True)
+            each_line(line)
+    if p.returncode != 0:
+        raise Failed(what)
+
+
+def read(path, default=""):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def write(path, text):
+    """Either the old file or the new one, whatever happens."""
+    tmp = path + ".new"
+    with open(tmp, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    sync_dir(os.path.dirname(path))
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)  # read it from the disk
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def copy_checked(src, dst):
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = dst + ".new"
+    with open(src, "rb") as f, open(tmp, "wb") as g:
+        shutil.copyfileobj(f, g, 1 << 20)
+        g.flush()
+        os.fsync(g.fileno())
+    if digest(src) != digest(tmp):
+        raise Failed("The boot partition doesn't keep what is written to it")
+    os.replace(tmp, dst)
+    sync_dir(os.path.dirname(dst))
+
+
+def remove(path):
+    if os.path.islink(path) or os.path.isfile(path):
+        os.remove(path)
+    elif os.path.isdir(path):
+        shutil.rmtree(path)
+
+
+# ---- the boot menu -------------------------------------------------------
+
+class Entry:
+    """loader/entries/catostv-NUMBER[+TRIES[-DONE]].conf. The boot menu takes
+    the highest number, and moves one without tries to the end. catostv.conf,
+    from the installation, counts as number 0."""
+
+    NAME = re.compile(r"catostv(?:-(\d+))?(?:\+(\d+)(?:-\d+)?)?\.conf")
+
+    def __init__(self, path):
+        number, tries = self.NAME.fullmatch(os.path.basename(path)).groups()
+        self.path = path
+        self.number = int(number or 0)
+        self.tries = None if tries is None else int(tries)
+        self.lines = read(path).splitlines()
+
+    def field(self, key):
+        """All its values: `options` and `initrd` can come more than once."""
+        return [line.split(None, 1)[1].strip() for line in self.lines
+                if line.split()[:1] == [key] and len(line.split()) > 1]
+
+    @property
+    def words(self):
+        return " ".join(self.field("options")).split()
+
+    @property
+    def options(self):
+        return [w for w in self.words if not w.startswith("catostv.version=")]
+
+    @property
+    def version(self):
+        named = [w.partition("=")[2] for w in self.words if w.startswith("catostv.version=")]
+        return named[-1] if named else None
+
+
+def menu_files(path):
+    """The files on the boot partition that an entry, of anyone, needs."""
+    words = (line.split() for line in read(path).splitlines())
+    return {w[1] for w in words if len(w) == 2 and w[0] in ("linux", "initrd", "efi", "uki")}
+
+
+class Disk:
+    def __init__(self, root):
+        self.root = root.rstrip("/")
+        self.boot = f"{self.root}/boot"
+        self.menu = f"{self.boot}/loader/entries"
+        self.store = f"{self.root}/var/lib/catostv/versions"
+        self.told = f"{self.root}/var/lib/catostv/versions.txt"
+
+    # -- the boot menu --
+
+    def entries(self):
+        paths = glob.glob(f"{self.menu}/catostv*.conf")
+        found = [Entry(p) for p in paths if Entry.NAME.fullmatch(os.path.basename(p))]
+        return sorted(found, key=lambda e: e.number)
+
+    def entry_of(self, name):
+        mine = [e for e in self.entries() if e.version == name]
+        return mine[-1] if mine else None
+
+    def put_on_top(self, name, linux, initrd, options, tries=None):
+        """The next start takes this version."""
+        number = max([e.number for e in self.entries()], default=0) + 1
+        mark = "" if tries is None else f"+{tries}"
+        write(f"{self.menu}/catostv-{number}{mark}.conf",
+              f"title    CatosTV {self.title(name)}\n"
+              f"sort-key catostv\n"
+              f"version  {number}\n"
+              f"linux    {linux}\n"
+              f"initrd   {initrd}\n"
+              f"options  {' '.join(options)} catostv.version={name}\n")
+
+    def no_fixed_default(self):
+        """A fixed default would be started even when it has no tries left."""
+        path = f"{self.boot}/loader/loader.conf"
+        lines = read(path).splitlines()
+        kept = [line for line in lines if line.split()[:1] != ["default"]]
+        if kept != lines:
+            write(path, "\n".join(kept) + "\n")
+
+    # -- the versions --
+
+    def running(self):
+        return read(f"{self.store}/running")
+
+    def others(self):
+        now = self.running()
+        try:
+            names = os.listdir(self.store)
+        except OSError:
+            return []
+        return [n for n in names if n != now and not n.startswith(".")
+                and os.path.isdir(f"{self.store}/{n}")]
+
+    def title(self, name):
+        return read(f"{self.store}/{name}/version") or name
+
+    def is_good(self, name):
+        return os.path.exists(f"{self.store}/{name}/good")
+
+    def clear(self):
+        """What an interrupted update has left."""
+        for left in (".work", ".half", ".gone"):
+            remove(f"{self.store}/{left}")
+
+    def forget(self, name):
+        """First the boot menu, then the files: never an entry without them."""
+        mine = [e.path for e in self.entries() if e.version == name]
+        others = [p for p in glob.glob(f"{self.menu}/*.conf") if p not in mine]
+        used = {f for p in others for f in menu_files(p)}
+        unused = {f for p in mine for f in menu_files(p)} - used
+        for path in mine:
+            os.remove(path)
+        sync_dir(self.menu)
+        for f in unused:
+            if re.fullmatch(r"/[A-Za-z0-9._/-]+", f) and ".." not in f:
+                remove(f"{self.boot}{f}")
+        remove(f"{self.boot}/catostv/{name}")
+        os.sync()
+        gone = f"{self.store}/.gone"
+        remove(gone)
+        if os.path.isdir(f"{self.store}/{name}"):
+            os.rename(f"{self.store}/{name}", gone)
+            remove(gone)
+
+    def tell(self, failed=None):
+        """What Settings → Updates shows."""
+        lines = {"running": self.title(self.running())}
+        for name in self.others():
+            e = self.entry_of(name)
+            if self.is_good(name):
+                lines["other"] = self.title(name)
+            elif e and e.tries:
+                lines["ready"] = self.title(name)
+        if not failed:
+            # That one didn't start is told until the next update.
+            noted = re.search(r"(?m)^failed = (.+)$", read(self.told))
+            if noted and "ready" not in lines and noted[1] != lines["running"]:
+                failed = noted[1]
+        if failed:
+            lines["failed"] = failed
+        write(self.told, "".join(f"{k} = {v}\n" for k, v in lines.items()))
+
+
+# ---- putting a version together ------------------------------------------
+
+class Build:
+    """What STAGE says about itself: usr/share/catostv/build, one line
+    "VERSION COMMIT YYYY/MM/DD" (the day of the Arch Linux Archive)."""
+
+    def __init__(self, stage):
+        words = read(f"{stage}/root/{SHARE}/build").split()
+        if len(words) != 3 or not (re.fullmatch(r"[0-9][0-9A-Za-z.-]{0,31}", words[0])
+                                   and re.fullmatch(r"[0-9a-z]{1,16}", words[1])
+                                   and re.fullmatch(r"\d{4}/\d{2}/\d{2}", words[2])):
+            raise Failed("The package doesn't say which version it is")
+        self.version, self.commit, self.date = words
+
+
+def install(disk, stage):
+    build = Build(stage)
+    store = disk.store
+    os.makedirs(store, exist_ok=True)
+    os.chmod(store, 0o700)
+    if os.path.exists(f"{store}/switching"):
+        raise Failed("The last update isn't finished. Restart the TV first")
+    for place in PARTS.values():
+        os.makedirs(f"{disk.root}/{place}", exist_ok=True)
+        if os.stat(f"{disk.root}/{place}").st_dev != os.stat(store).st_dev:
+            raise Failed("%1 is on a disk of its own", f"/{place}")
+    disk.clear()
+    now = disk.running() or adopt(disk, stage)
+    if not disk.root and not disk.is_good(now):
+        raise Failed("This version has only just started. Try again in a minute")
+    name = f"{build.version}-{build.commit}"
+    while name == now:
+        name += "r"
+
+    work, half = f"{store}/.work", f"{store}/.half"
+    os.makedirs(f"{work}/boot/catostv/{name}")
+    os.makedirs(half)
+    state("running", "prepare", 0)
+    # What changes in /etc from now on is carried over when it starts.
+    run(["cp", "-a", f"{disk.root}/etc", f"{work}/etc.base"], "Saving the settings failed")
+
+    # In a place of its own: what is mounted there, nobody else sees, and it
+    # is gone when this ends, however it ends.
+    run(["unshare", "--mount", "--propagation", "private", "--pid", "--fork", "--kill-child",
+         sys.executable, "-I", os.path.abspath(__file__), "inside", stage, name,
+         "--root", disk.root or "/"], "")
+
+    state("running", "finish", 0)
+    tool = f"{stage}/bin/catostv-versions"
+    for i, (part, place) in enumerate(PARTS.items()):
+        run([tool, "build", f"{disk.root}/{place}", f"{work}/{part}/upper", f"{half}/{part}",
+             "--copied" if part == "etc" else "--linked"], "Putting the new version together failed")
+        state("running", "finish", 20 * (i + 1))
+    new_in_var(disk, work)
+    home_files(disk, stage, half)
+    write(f"{half}/version", build.version + "\n")
+    os.sync()
+    arm(disk, work, half, now, name)
+    disk.clear()
+    disk.tell()
+    state("ready", build.version)
+
+
+def adopt(disk, stage):
+    """A system from before there were versions gets a name, and learns to
+    swap: without that there is no way back to it."""
+    version = own_version(disk.root or "/") or "before"
+    name = re.sub(r"[^0-9A-Za-z.-]", "", version).strip(".-") or "before"
+    put_hook(stage, disk.root)
+    os.makedirs(f"{disk.store}/{name}", exist_ok=True)
+    write(f"{disk.store}/{name}/version", version + "\n")
+    write(f"{disk.store}/{name}/good", "")
+    write(f"{disk.store}/running", name + "\n")
+    return name
+
+
+def own_version(root):
+    r = subprocess.run(["chroot", root, "/usr/local/bin/catostv-diag", "version"],
+                       stdout=subprocess.PIPE, text=True)
+    return (r.stdout.split() or [""])[-1]
+
+
+def put_hook(stage, root):
+    for path in ("etc/initcpio/install/catostv-versions", "etc/initcpio/hooks/catostv-versions",
+                 "etc/mkinitcpio.conf.d/50-catostv.conf",
+                 "etc/systemd/system/catostv-versions.service"):
+        run(["install", "-D", "-m644", f"{stage}/root/{path}", f"{root}/{path}"],
+            "Copying the start-up image's parts failed")
+    run(["install", "-m755", f"{stage}/bin/catostv-versions", f"{root}/usr/local/bin/"],
+        "Copying the start-up image's parts failed")
+
+
+def mount(*args):
+    run(["mount", *args], "Preparing a place for the new version failed. Restart the TV, then try again")
+
+
+def inside(disk, stage, name):
+    """With mounts of its own (see install). NEW is a folder on the disk:
+    mkinitcpio looks at the root's file system to choose what it needs."""
+    work = f"{disk.store}/.work"
+    os.makedirs(NEW, exist_ok=True)
+    os.makedirs(f"{work}/root")
+    mount("--bind", f"{work}/root", NEW)
+    for d in ("usr", "etc", "opt", "var", "boot", "root", "run", "tmp", "proc", "sys", "dev"):
+        os.makedirs(f"{NEW}/{d}")
+    os.chmod(f"{NEW}/tmp", 0o1777)
+    for link in ("bin", "sbin", "lib", "lib64"):
+        os.symlink(os.readlink(f"{disk.root}/{link}"), f"{NEW}/{link}")
+    # A /var without what is in the real one: packages add to it here.
+    for d in ("lib/pacman", "cache/pacman/pkg", "log", "tmp"):
+        os.makedirs(f"{work}/var/{d}")
+    mount("--bind", f"{work}/var", f"{NEW}/var")
+    for part, place in PARTS.items():
+        for d in ("upper", "work"):
+            os.makedirs(f"{work}/{part}/{d}")
+        mount("-t", "overlay", "-o",
+              f"lowerdir={disk.root}/{place},upperdir={work}/{part}/upper,workdir={work}/{part}/work,"
+              "redirect_dir=off,index=off,metacopy=off,xino=off", "overlay", f"{NEW}/{place}")
+    cache = f"{disk.root}/var/cache/pacman/pkg"
+    os.makedirs(cache, exist_ok=True)
+    mount("--bind", cache, f"{NEW}/var/cache/pacman/pkg")
+    mount("--bind", f"{work}/boot", f"{NEW}/boot")
+    mount("-t", "proc", "proc", f"{NEW}/proc")
+    mount("--bind", "/sys", f"{NEW}/sys")
+    mount("-o", "remount,bind,ro", f"{NEW}/sys")
+    mount("--rbind", "/dev", f"{NEW}/dev")
+    mount("-t", "tmpfs", "-o", "mode=755", "tmpfs", f"{NEW}/run")
+
+    if disk.entry_of(disk.running()) is None:
+        make_image(kernel_of(NEW), "/boot/before")  # see adopt
+    build = Build(stage)
+    packages(disk, build, stage, cache)
+    files(stage)
+    start_up_image(name)
+    check(build)
+
+
+def chroot(cmd, what, each_line=None):
+    env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/bin", "LANG": "C.UTF-8", "HOME": "/root"}
+    if each_line:
+        watch(["chroot", NEW, *cmd], what, each_line, env=env)
+    else:
+        run(["chroot", NEW, *cmd], what, env=env)
+
+
+def kernel_of(root):
+    for base in glob.glob(f"{root}/usr/lib/modules/*/pkgbase"):
+        if read(base) == "linux" and os.path.exists(f"{os.path.dirname(base)}/vmlinuz"):
+            return os.path.dirname(base)
+    raise Failed("No kernel was found")
+
+
+def make_image(kernel, image):
+    chroot(["mkinitcpio", "-k", os.path.basename(kernel), "-g", image],
+           "Making the start-up image failed")
+    names = output(["chroot", NEW, "lsinitcpio", image], "Reading the start-up image failed").split()
+    for needed in ("usr/local/bin/catostv-versions", "usr/bin/fsck"):
+        if needed not in names:
+            raise Failed("The start-up image is incomplete: %1", needed)
+
+
+def start_up_image(name):
+    kernel = kernel_of(NEW)
+    place = f"/boot/catostv/{name}"
+    # A kernel that is updated by hand later goes to this version's place.
+    write(f"{NEW}/etc/mkinitcpio.d/linux.preset",
+          f"# CatosTV: this version's kernel and start-up image.\n"
+          f"ALL_kver=\"{place}/linux\"\n"
+          f"PRESETS=('default')\n"
+          f"default_image=\"{place}/initrd\"\n")
+    shutil.copyfile(f"{kernel}/vmlinuz", f"{NEW}{place}/linux")
+    make_image(kernel, f"{place}/initrd")
+
+
+def check(build):
+    """Do its programs start? Arch's libraries may not fit CatosTV's."""
+    if own_version(NEW) != build.version:
+        raise Failed("The new version's programs don't run")
+    programs = [p[len(NEW):] for p in glob.glob(f"{NEW}/usr/local/bin/catostv-*")
+                if read(p).startswith("\x7fELF")]
+    programs += [f"/usr/bin/{p}" for p in ("labwc", "Xwayland", "greetd", "mpv", "wireplumber")]
+    lacks = [line.strip() for line in
+             output(["chroot", NEW, "ldd", *programs], "The new version's programs don't run").splitlines()
+             if "not found" in line]
+    if lacks:
+        raise Failed("The new version is incomplete: %1", lacks[0])
+
+
+# ---- packages ------------------------------------------------------------
+
+def packages(disk, build, stage, cache):
+    """Arch's packages as of the release's day. The network's part runs out
+    here. Installing runs inside, where everything is downloaded already."""
+    servers = f"CacheServer = {MIRROR}\nServer = {ARCHIVE.format(date=build.date)}\n"
+    write(f"{NEW}/etc/pacman.d/mirrorlist",
+          f"# CatosTV {build.version}: packages as of {build.date} (Arch Linux Archive).\n"
+          f"# The first is faster, but keeps only the newest. The second has all.\n{servers}")
+    conf = f"{NEW}/run/pacman.conf"
+    with open(f"{NEW}/etc/pacman.conf") as f:
+        own = re.sub(r"(?m)^\s*Include\s*=\s*/etc/pacman\.d/mirrorlist\s*$", lambda _: servers, f.read())
+    write(conf, own)
+    remove(f"{NEW}/var/lib/pacman/db.lck")
+    # The start-up image is made at the end, once.
+    os.makedirs(f"{NEW}/run/hooks")
+    os.symlink("/dev/null", f"{NEW}/run/hooks/90-mkinitcpio-install.hook")
+    hooks = [d for d in ("/etc/pacman.d/hooks", "/run/hooks") if os.path.isdir(NEW + d)]
+    inner = ["pacman", *(w for d in hooks for w in ("--hookdir", d)),
+             "--noconfirm", "--noprogressbar"]
+    outer = ["pacman", "--config", conf, "--root", NEW, "--dbpath", f"{NEW}/var/lib/pacman",
+             "--cachedir", cache, "--gpgdir", f"{NEW}/etc/pacman.d/gnupg",
+             "--logfile", f"{NEW}/var/log/pacman.log", "--noconfirm", "--noprogressbar"]
+
+    state("running", "download", 0)
+    again(outer + ["-Syy"], "The lists of packages can't be downloaded")
+    # Arch's packagers change: first the keys the other packages are signed with.
+    keys = ["-S", "--needed", "archlinux-keyring"]
+    if plan_of(outer + keys):
+        again(outer + keys + ["-w"], "Downloading Arch's keys failed")
+        chroot(inner + keys, "Installing Arch's keys failed")
+
+    wanted = [p for p in read(f"{stage}/root/{SHARE}/packages.txt").split()
+              if re.fullmatch(r"[a-z0-9@._+-]+", p)]
+    missing = []
+    if wanted:
+        # It ends with 127 when it names missing ones.
+        r = subprocess.run(["chroot", NEW, "pacman", "-T", "--", *wanted],
+                           stdout=subprocess.PIPE, text=True)
+        if r.returncode not in (0, 127):
+            raise Failed("Checking the packages failed")
+        missing = r.stdout.split()
+    upgrade = ["-Su", "--needed", *missing]
+    plan = plan_of(outer + upgrade)
+    never_older(plan)
+    total = sum(p["size"] for p in plan)
+    need = 4 * total - have(cache, plan) + (1 << 30)  # packed, unpacked, and room to live
+    if shutil.disk_usage(cache).free < need:
+        raise Failed("Not enough space on the disk: %1 GB are needed", f"{need / 1e9:.1f}")
+    if plan:
+        again(outer + upgrade + ["-w"], "Downloading the packages failed",
+              lambda: state("running", "download", min(99, have(cache, plan) * 100 // max(total, 1))))
+    state("running", "download", 100)
+    # Everything is here. Two versions are enough, so the one before goes.
+    for name in disk.others():
+        disk.forget(name)
+    state("running", "install", 0)
+    if plan:
+        chroot(inner + upgrade, "Installing the packages failed", installing)
+    state("running", "install", 100)
+
+
+def plan_of(cmd):
+    """What pacman would do, as dicts."""
+    out = output(cmd + ["--print", "--print-format", "%n %v %s %f"],
+                 "The packages don't fit together")
+    lines = [line.split() for line in out.splitlines()]
+    return [dict(name=w[0], version=w[1], size=int(w[2]), file=w[3])
+            for w in lines if len(w) == 4 and w[2].isdigit()]
+
+
+def never_older(plan):
+    """A package that is named can be made older by pacman even in an upgrade."""
+    installed = dict(line.split() for line in
+                     output(["chroot", NEW, "pacman", "-Q"], "Reading the packages failed").splitlines())
+    for p in plan:
+        old = installed.get(p["name"], p["version"])
+        if old != p["version"] and int(output(["vercmp", p["version"], old],
+                                              "Comparing versions failed")) < 0:
+            print(f"{p['name']}: {old}, then {p['version']}", flush=True)
+            raise Failed("The update would make %1 older", p["name"])
+
+
+def have(cache, plan):
+    """How much of it is downloaded."""
+    paths = [f"{cache}/{p['file']}" for p in plan] + glob.glob(f"{cache}/download-*/*")
+    total = 0
+    for path in paths:
+        try:
+            total += os.stat(path).st_size
+        except OSError:
+            pass
+    return total
+
+
+def again(cmd, what, tick=None):
+    """For downloads: the network may come back."""
+    for pause in (5, 20, 60, None):
+        print("+", " ".join(cmd), flush=True)
+        with subprocess.Popen(cmd) as p:
+            while p.poll() is None:
+                time.sleep(0.5)
+                if tick:
+                    tick()
+        if p.returncode == 0:
+            return
+        if pause is None:
+            raise Failed(what)
+        print(f"failed, once more in {pause} s", flush=True)
+        time.sleep(pause)
+
+
+def installing(line):
+    """pacman says "(12/345) upgrading mesa" for each package."""
+    m = re.match(r"\(\s*(\d+)/(\d+)\) (upgrading|installing|reinstalling) ", line)
+    if m:
+        state("running", "install", min(99, int(m[1]) * 100 // max(int(m[2]), 1)))
+
+
+# ---- CatosTV's own files -------------------------------------------------
+
+def files(stage):
+    root = f"{stage}/root"
+    # What an older version brought and this one doesn't any more.
+    old = set(read(f"{NEW}/{SHARE}/files.txt").splitlines())
+    for path in old - set(read(f"{root}/{SHARE}/files.txt").splitlines()):
+        if re.match(r"(usr|etc|opt)/", path) and ".." not in path.split("/"):
+            remove(f"{NEW}/{path}")
+    # Replaced, not written over: an unchanged file is also the running system's.
+    for top in ("usr", "etc", "opt"):
+        if os.path.isdir(f"{root}/{top}"):
+            run(["cp", "-aT", "--no-preserve=mode,ownership", "--remove-destination",
+                 f"{root}/{top}", f"{NEW}/{top}"], "Copying CatosTV's files failed")
+    run(["install", "-m755", "-t", f"{NEW}/usr/local/bin", *glob.glob(f"{stage}/bin/catostv-*")],
+        "Copying CatosTV's programs failed")
+    for d in ("usr/local/bin", "usr/local/lib/catostv"):
+        for name in os.listdir(f"{root}/{d}"):
+            if os.path.isfile(f"{root}/{d}/{name}"):
+                os.chmod(f"{NEW}/{d}/{name}", 0o755)
+    # What this version sets up, as the installer runs it.
+    chroot(["/usr/local/lib/catostv/post-install"], "Setting up the new version failed")
+    chroot(["/usr/local/lib/catostv/boot-splash-setup", "--no-image"],
+           "Setting up the new version failed")
+
+
+def new_in_var(disk, work):
+    """Folders that new packages want in /var. What is there already stays."""
+    mine, theirs = f"{work}/var", f"{disk.root}/var"
+    for folder, dirs, names in os.walk(mine):
+        at = os.path.relpath(folder, mine)
+        if at in ("lib/pacman", "cache", "log", "tmp"):
+            dirs.clear()
+            continue
+        for name in [*dirs, *names]:
+            to = os.path.normpath(f"{theirs}/{at}/{name}")
+            if not os.path.lexists(to):
+                run(["cp", "-a", f"{folder}/{name}", to], "Setting up /var failed")
+                if name in dirs:
+                    dirs.remove(name)
+
+
+def home_files(disk, stage, half):
+    """The files CatosTV brings for the TV's home change with the version,
+    except those you changed: every one it ever brought is in home.sha256."""
+    tv = re.search(r"(?m)^catostv:[^:]*:(\d+):(\d+):", read(f"{disk.root}/etc/passwd"))
+    if not tv:
+        raise Failed("There is no TV account on this disk")
+    known = {tuple(line.split("  ", 1)) for line in
+             read(f"{stage}/root/{SHARE}/home.sha256").splitlines()}
+    came = f"{stage}/root/{TV_HOME}"
+    for folder, _, names in os.walk(came):
+        for name in names:
+            path = os.path.relpath(f"{folder}/{name}", came)
+            here = f"{disk.root}/{TV_HOME}/{path}"
+            if os.path.lexists(here):
+                now = None if os.path.islink(here) else digest(here)
+                if path in NEVER or now == digest(f"{folder}/{name}"):
+                    continue
+                if (now, path) not in known and not path.startswith(FOLLOW):
+                    print(f"{path} was changed here and stays", flush=True)
+                    continue
+            to = f"{half}/home/{TV_HOME}/{path}"
+            os.makedirs(os.path.dirname(to), exist_ok=True)
+            shutil.copyfile(f"{folder}/{name}", to)
+            os.chmod(to, 0o755 if name == "autostart" else 0o644)
+            os.chown(to, int(tv[1]), int(tv[2]))
+
+
+# ---- arming, going back, proving -----------------------------------------
+
+def arm(disk, work, half, now, name):
+    """The new entry in the boot menu comes last: before that, nothing has happened."""
+    images = [p for p in glob.glob(f"{work}/boot/**", recursive=True) if os.path.isfile(p)]
+    if shutil.disk_usage(disk.boot).free < sum(map(os.path.getsize, images)) + (16 << 20):
+        raise Failed("The boot partition is full")
+    for f in ("linux", "initrd"):
+        copy_checked(f"{work}/boot/catostv/{name}/{f}", f"{disk.boot}/catostv/{name}/{f}")
+    mine = disk.entry_of(now) or first_entry(disk, work, now)
+    remove(f"{disk.store}/{now}/etc.base")
+    os.rename(f"{work}/etc.base", f"{disk.store}/{now}/etc.base")
+    os.rename(half, f"{disk.store}/{name}")
+    os.sync()
+    options = mine.options
+    for line in read(f"{disk.store}/{name}/{SHARE}/kernel-params").splitlines():
+        word = line.partition("#")[0].strip()
+        if re.fullmatch(r"[A-Za-z0-9_.:=,-]+", word) and word not in options:
+            options.append(word)
+    disk.put_on_top(name, f"/catostv/{name}/linux", f"/catostv/{name}/initrd", options, TRIES)
+    disk.no_fixed_default()
+    os.sync()
+
+
+def first_entry(disk, work, name):
+    """The entry of a system from before there were versions, and its start-up
+    image, which knows how to swap now."""
+    e = next((e for e in disk.entries() if e.version is None and e.field("initrd")), None)
+    if e is None:
+        raise Failed("The boot menu has no entry of CatosTV")
+    copy_checked(f"{work}/boot/before", f"{disk.boot}{e.field('initrd')[-1]}")
+    lines = [line for line in e.lines if line.split()[:1] not in (["sort-key"], ["version"])]
+    lines = [f"{line.rstrip()} catostv.version={name}" if line.split()[:1] == ["options"] else line
+             for line in lines]
+    write(e.path, "\n".join([*lines, "sort-key catostv", f"version {e.number}"]) + "\n")
+    return Entry(e.path)
+
+
+def back(disk):
+    now = disk.running()
+    for name in disk.others():
+        e = disk.entry_of(name)
+        if disk.is_good(name) and e and all(os.path.exists(disk.boot + f) for f in menu_files(e.path)):
+            disk.put_on_top(name, e.field("linux")[0], e.field("initrd")[-1], e.options)
+            gone = [e]
+            if not disk.is_good(now):
+                gone += [x for x in disk.entries() if x.version == now]
+            for x in gone:
+                os.remove(x.path)
+            sync_dir(disk.menu)
+            return
+    raise Failed("There is no version to go back to")
+
+
+def start(disk):
+    now = disk.running()
+    if not now:
+        return
+    me = f"{disk.store}/{now}"
+    others = [(name, disk.entry_of(name)) for name in disk.others() if not disk.is_good(name)]
+    dead = [name for name, e in others if e is None or e.tries == 0]
+    failed = [disk.title(name) for name, e in others if e and e.tries == 0]
+    with lock():
+        disk.tell(*failed[:1])
+        if not os.path.exists(f"{me}/settled"):
+            # The part of the set-up that needs the running system.
+            subprocess.run(["/usr/local/lib/catostv/post-install"])
+            write(f"{me}/settled", "")
+    if not disk.is_good(now):
+        runs = interface_runs()
+        if runs is None:
+            return  # Switched off before that was clear. The next start tells.
+        if not runs:
+            print("the interface doesn't run", flush=True)
+            title = disk.title(now)
+            with lock():
+                back(disk)
+                disk.tell(title)
+            run(["systemctl", "reboot"], "Restarting failed")
+            return
+        with lock():
+            write(f"{me}/good", "")
+            e = disk.entry_of(now)
+            if e and e.tries is not None:
+                os.rename(e.path, f"{disk.menu}/catostv-{e.number}.conf")
+                sync_dir(disk.menu)
+            disk.tell()
+        print(f"version {disk.title(now)} is good", flush=True)
+        for package in glob.glob("/var/cache/pacman/pkg/*"):
+            remove(package)
+    with lock():
+        for name in dead:
+            print(f"version {disk.title(name)} is cleared away", flush=True)
+            disk.forget(name)
+        disk.clear()
+    if os.path.exists(WANTED):
+        # An update was under way when the TV was switched off.
+        subprocess.run(["systemctl", "start", "--no-block", "catostv-update.service"])
+
+
+class Stopped(Exception):
+    pass
+
+
+def interface_runs():
+    """Whether the same process is there for a minute. None: the TV was
+    switched off before that was clear."""
+    def stop(*_):
+        raise Stopped
+
+    signal.signal(signal.SIGTERM, stop)
+    pid, since, begin = None, 0, time.monotonic()
+    try:
+        while time.monotonic() - begin < GIVE_UP:
+            now = next((c.split("/")[2] for c in glob.glob("/proc/[0-9]*/comm")
+                        if read(c) == "catostv-shell"), None)
+            if now != pid:
+                pid, since = now, time.monotonic()
+            elif pid and time.monotonic() - since >= PROVE:
+                return True
+            time.sleep(2)
+        return False
+    except Stopped:
+        # With the remote, for example: then it ran well enough for that.
+        return True if pid and time.monotonic() - since >= 10 else None
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
+def lock():
+    f = open(LOCK, "a")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def main():
+    args, root = sys.argv[1:], "/"
+    if "--root" in args:
+        i = args.index("--root")
+        root = args[i + 1]
+        del args[i:i + 2]
+    disk = Disk(root)
+    try:
+        match args:
+            case ["install", stage]:
+                with lock():
+                    try:
+                        install(disk, os.path.abspath(stage))
+                    finally:
+                        disk.clear()
+            case ["inside", stage, name]:
+                inside(disk, stage, name)
+            case ["back"]:
+                with lock():
+                    back(disk)
+            case ["start"]:
+                start(disk)
+            case _:
+                sys.exit("usage: system-update install STAGE | back | start [--root DIR]")
+    except Failed as e:
+        if e.why:  # `inside` has said it already.
+            state("failed", e.why, e.detail)
+        sys.exit(1)
+    except OSError as e:
+        state("failed", "The disk or a file can't be used: %1", e.strerror)
+        raise
+
+
+if __name__ == "__main__":
+    main()

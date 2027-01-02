@@ -357,7 +357,7 @@ Comes together with group 5 or after it.
 
 ## At the end
 
-- [ ] The whole list once more on the virtual TV, from a new ISO.
+- [x] The whole list once more on the virtual TV, from a new ISO.
 - [x] Release notes and the test report say what is tested, and how.
 - [ ] Ask the maintainer whether to merge and to publish the release with the ISO.
 - [ ] **Last of all: a review** of everything since the release. Not to be started before the

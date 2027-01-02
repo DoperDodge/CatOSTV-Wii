@@ -575,6 +575,16 @@ list where A did nothing until the D-pad had moved to another game, and a
 | The same on the stick | The installer comes without it. When the window manager ended later, there were two installers; now there is always one. |
 | Pictures of every kind Files knows as Home's background | Converted with the real ffmpeg; a photo taken upright is turned; the phone's notes in it, such as the place, are not copied |
 
+### Everything once more
+
+On the virtual TV, updated from an ISO built by GitHub, with an emulated Wii Remote: Home,
+search, Terminal and Files with the on-screen keyboard, Recents and *All programs*, Dolphin with
+a GameCube and a Wii test program and back out of both, Quick settings, the power dialog, and
+six pages of Settings. No program crashed, and CatosTV's log has no error of its own. Two faults
+came up and are fixed: Dolphin's list showed a frame around a game that A didn't start, and a
+press by hand right after a volume key muted the sound (see [Sound](#sound)). Both fixes were
+tried on the same TV, put in by hand.
+
 ### Still open
 
 - Updates: with a real release, on a real disk and a real USB stick, where it takes longer.

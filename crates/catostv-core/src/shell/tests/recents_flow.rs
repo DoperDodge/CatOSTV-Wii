@@ -22,6 +22,7 @@ fn window(id: u64, app_id: &str) -> Window {
     }
 }
 
+const YOUTUBE: usize = 1;
 const STEAM: usize = 2;
 const FIREFOX: usize = 5;
 
@@ -178,6 +179,41 @@ fn a_launcher_that_takes_its_game_along_is_asked_about() {
     s.recents = Default::default();
     assert_eq!(middle(&s, &f), "Steam");
     assert_eq!(press(&mut s, &f, &[Up, Ok]), [Effect::Close(STEAM)]);
+}
+
+/// Another app is uninstalled while it asks: now Steam has its place.
+#[test]
+fn the_question_is_about_the_same_app_when_the_list_changes() {
+    let (mut f, mut look) = with_windows();
+    let mut s = open(&f);
+    press(&mut s, &f, &[Right, Up, Ok]);
+    f.apps.remove(YOUTUBE);
+    look(&mut f, &all());
+    assert_eq!(press(&mut s, &f, &[Right, Ok]), [Effect::Close(STEAM - 1)]);
+    // Steam ends by itself: there is nothing to ask any more.
+    press(&mut s, &f, &[Up, Ok]);
+    assert!(s.overlay().is_some());
+    f.running.cards.retain(|c| c.name != "Steam");
+    s.clamp(&f.ctx());
+    assert!(s.overlay().is_none());
+}
+
+#[test]
+fn the_menu_of_an_app_stays_that_apps() {
+    let f = Fixture::new();
+    let mut s = Shell::new();
+    let menu = |s: &Shell| match s.overlay() {
+        Some(Overlay::AppOptions { app, .. }) => Some(*app),
+        _ => None,
+    };
+    s.open_app_options(STEAM, &f.ctx(), false);
+    // One before it goes, and it comes back.
+    s.follow_apps(|i| (i != YOUTUBE).then(|| i - usize::from(i > YOUTUBE)));
+    assert_eq!(menu(&s), Some(STEAM - 1));
+    s.follow_apps(|i| Some(i + usize::from(i >= YOUTUBE)));
+    assert_eq!(menu(&s), Some(STEAM));
+    s.follow_apps(|i| (i != STEAM).then_some(i));
+    assert_eq!(menu(&s), None);
 }
 
 #[test]

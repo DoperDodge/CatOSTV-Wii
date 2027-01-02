@@ -1836,7 +1836,11 @@ impl ShellApp {
             .partition(|app| self.prefs.hidden_apps.contains(&app.id));
         self.hidden_apps = hidden;
         self.installed = visible.iter().map(AppEntry::is_installed).collect();
-        self.apps = visible;
+        let before = std::mem::replace(&mut self.apps, visible);
+        self.shell.follow_apps(|i| {
+            let app = before.get(i)?;
+            self.apps.iter().position(|a| a.id == app.id)
+        });
         self.sys.hidden_apps = self
             .hidden_apps
             .iter()

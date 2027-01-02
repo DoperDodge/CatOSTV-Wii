@@ -1966,6 +1966,14 @@ impl Shell {
         }
     }
 
+    /// The list of apps is another one. `now`: where an app is in it.
+    pub fn follow_apps(&mut self, now: impl Fn(usize) -> Option<usize>) {
+        self.overlays.retain_mut(|o| match o {
+            Overlay::AppOptions { app, .. } => now(*app).inspect(|i| *app = *i).is_some(),
+            _ => true,
+        });
+    }
+
     /// Keep every index inside its list after apps/system state changed.
     pub fn clamp(&mut self, ctx: &ShellContext) {
         let n_apps = ctx.apps.len();

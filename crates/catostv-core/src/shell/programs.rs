@@ -143,6 +143,11 @@ impl Shell {
         }
         let keys: Vec<String> = programs(ctx).into_iter().map(|p| p.key).collect();
         self.overlays.retain_mut(|o| match o {
+            Overlay::Running(Dialog::CloseWith { card, .. }) => {
+                let now = ctx.running.cards.iter().find(|c| c.place == card.place);
+                let asks = now.filter(|c| !c.with.is_empty());
+                asks.inspect(|c| *card = (*c).clone()).is_some()
+            }
             Overlay::Running(Dialog::Programs { index, kept }) => {
                 *index = kept.follow(*index, &keys);
                 true

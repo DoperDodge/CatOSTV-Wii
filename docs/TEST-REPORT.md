@@ -364,9 +364,9 @@ too.
 26. **Update from the stick.** Write the new ISO to the stick, start from it and choose
     *Update*. Before that, note three things that have to survive: a sign-in, a Wi-Fi
     network, a file in Files. How long did it take? Is everything still there?
-27. **There and back**: Settings → Updates → *Return to version …*. Is it the old one, with
-    everything in it? Then forward again: from 1.0.3.21-wii.1 by holding Space while the
-    computer starts, from later ones in Settings.
+27. **There and back**: Settings → Updates → *Return to version …* (1.0.3.21-wii.1 calls
+    itself 1.0.3.21). Is it the old one, with everything in it? Then forward again: from that
+    one by holding Space while the computer starts, from later ones in Settings.
 28. **The first update over the internet**, once there is a newer release. Pull the plug
     once while it downloads, and go on.
 29. **Dolphin, with the remote**: show it the folder with your games, walk through the list

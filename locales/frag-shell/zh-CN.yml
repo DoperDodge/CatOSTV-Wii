@@ -204,6 +204,7 @@
 "Cancel": "取消"
 "Return to version %1?": "返回版本 %1？"
 "The TV restarts with that version. Apps, sign-ins, saves and settings stay as they are. The version you have now stays on the disk too, so you can return to it in the same way.": "电视将以该版本重启。应用、登录、存档和设置都保持不变。当前版本也会保留在磁盘上，您可以用同样的方式再返回。"
+"The TV restarts with that version. Apps, sign-ins, saves and settings stay as they are. It doesn't have this page yet. To come back to the version you have now, hold Space on a keyboard while the TV starts.": "电视将以该版本重启。应用、登录、存档和设置都保持不变。该版本还没有此页面：若要回到当前版本，请在电视启动时按住键盘上的空格键。"
 "Return": "返回"
 
 # ------- VPN 弹窗

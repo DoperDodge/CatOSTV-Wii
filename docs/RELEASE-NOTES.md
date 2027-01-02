@@ -75,8 +75,9 @@ internet, in Settings → Updates.
 
 - If you had chosen another sound output in the version before, choose it once more.
 - *Dolphin* from the Store is replaced by the built-in one, and its tile with it.
-- After *Return to version 1.0.3.21-wii.1* there is no *Updates* page that could go forward
-  again. Hold Space while the computer starts, and choose the newer one.
+- 1.0.3.21-wii.1 calls itself *1.0.3.21*. After *Return to version 1.0.3.21* there is no
+  *Updates* page that could go forward again. Hold Space while the computer starts, and choose
+  the newer one.
 
 ### Known limits
 

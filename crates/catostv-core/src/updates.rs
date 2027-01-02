@@ -266,6 +266,12 @@ pub fn newer(candidate: &str, current: &str) -> bool {
     version_key(candidate) > version_key(current)
 }
 
+/// Whether that version can bring the TV back to this one by itself. The ones
+/// before know nothing of a second version on the disk.
+pub fn has_this_page(version: &str) -> bool {
+    !newer("1.0.3.21-wii.2", version)
+}
+
 /// What a release is to a TV that runs this version of `edition`.
 fn compare(m: Manifest, edition: &str) -> Check {
     if !newer(&m.version, crate::env::version()) {
@@ -563,6 +569,18 @@ mod tests {
             }
         }
         assert!(!newer("1.1", "1.1.0") && !newer("1.1.0", "1.1"));
+    }
+
+    #[test]
+    fn who_has_this_page() {
+        // 1.0.3.21-wii.1 calls itself 1.0.3.21.
+        for v in ["1.0.3.21", "1.0.3.21-wii.1", "1.0.3.20"] {
+            assert!(!has_this_page(v), "{v}");
+        }
+        for v in ["1.0.3.21-wii.2", "1.0.3.21-wii.3", "1.0.3.22"] {
+            assert!(has_this_page(v), "{v}");
+        }
+        assert!(has_this_page(crate::env::version()));
     }
 
     #[test]

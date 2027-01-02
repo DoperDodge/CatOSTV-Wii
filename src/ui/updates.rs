@@ -122,6 +122,17 @@ fn scenes() -> Vec<(&'static str, UpdatesView)> {
             },
         ),
         (
+            "way-back-same",
+            UpdatesView {
+                check: Some(Err("Can't reach the update server".into())),
+                versions: Versions {
+                    other: some("1.0.3.21-wii.2"),
+                    ..Versions::default()
+                },
+                ..here()
+            },
+        ),
+        (
             "other-edition",
             UpdatesView {
                 check: Some(Ok(Check::Other(release("9.0")))),
@@ -211,14 +222,14 @@ fn every_state_is_drawn_in_every_language() {
                         wrong.insert(format!("{locale}, {name}: {left} of the news are missing"));
                     }
                 }
-                if name == "way-back" {
+                if name.starts_with("way-back") {
                     shell.overlays.push(Overlay::BackConfirm { index: 1 });
                     let hits = stage.play(0.6, |c, now| {
                         view(&shell, &ctx, now, |v| {
                             screen::draw_overlay(c, v, &shell.overlays[0]);
                         });
                     });
-                    stage.picture(&format!("{locale}-asks"));
+                    stage.picture(&format!("{locale}-{name}-asks"));
                     wrong.extend(stage.faults(&hits, 2));
                 }
             }

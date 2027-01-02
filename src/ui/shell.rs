@@ -27,7 +27,7 @@ use catostv_core::shell::{
     wii::WiiRow,
 };
 use catostv_core::steam::Step;
-use catostv_core::updates::InstallState;
+use catostv_core::updates::{self, InstallState};
 use catostv_core::usage::{AppUsage, bytes_short};
 use eframe::egui::{Align2, Color32, Rect};
 use std::borrow::Cow;
@@ -2933,6 +2933,8 @@ fn quick_tile(item: QuickItem, ctx: &ShellContext) -> (&'static str, &'static st
 /// Before the TV restarts with the other version on its disk.
 const BACK_TITLE: &str = "Return to version %1?";
 const BACK_TEXT: &str = "The TV restarts with that version. Apps, sign-ins, saves and settings stay as they are. The version you have now stays on the disk too, so you can return to it in the same way.";
+/// The same, when that one is too old to know of a way back.
+const BACK_TEXT_OLD: &str = "The TV restarts with that version. Apps, sign-ins, saves and settings stay as they are. It doesn't have this page yet. To come back to the version you have now, hold Space on a keyboard while the TV starts.";
 
 /// Modal header: optional icon + title. Returns the y below it.
 /// Reset Android's confirmation. The copy sentence matches
@@ -4042,8 +4044,13 @@ pub(super) fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
                 ("refresh", tr(RESET_TITLE), RESET_TEXT, "Reset Android")
             } else {
                 let other = v.ctx.sys.updates.versions.other.as_deref();
-                let title = tr(BACK_TITLE).replace("%1", other.unwrap_or_default());
-                ("back", title, BACK_TEXT, "Return")
+                let other = other.unwrap_or_default();
+                let text = if updates::has_this_page(other) {
+                    BACK_TEXT
+                } else {
+                    BACK_TEXT_OLD
+                };
+                ("back", tr(BACK_TITLE).replace("%1", other), text, "Return")
             };
             let m = widgets::modal(c, 640.0, 296.0);
             c.hit(m, Target::Item(usize::MAX));

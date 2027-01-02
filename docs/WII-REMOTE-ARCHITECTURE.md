@@ -587,8 +587,9 @@ connection to it, for whatever reason, so a crash can't leave them without a dri
 
 **When.** CatosTV's build of Dolphin ([dolphin](../dolphin)) writes down which game runs
 (`catostv-game`). `catostv-inputd` lends while that game's window is in front or under Quick
-settings, and says in which order the players come (`catostv-wii-lent`). Dolphin takes
-those remotes and no others. In Dolphin's own menus the hand works as in any app.
+settings, and says in which order the players come (`catostv-wii-lent`). It takes them back
+when that has been over for 0.4 seconds, because windows come and go in several steps.
+Dolphin takes those remotes and no others. In Dolphin's own menus the hand works as in any app.
 
 **The way out.** The service goes on listening at the lent remote, which the raw side allows
 to more than one program. It only looks at Home. Held for 1.5 seconds it opens Quick

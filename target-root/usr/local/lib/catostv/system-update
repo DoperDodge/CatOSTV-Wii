@@ -223,6 +223,11 @@ class Disk:
               f"initrd   {initrd}\n"
               f"options  {' '.join(options)} catostv.version={name}\n")
 
+    def take(self, entry):
+        """A version that works on top. Its entry before this is for the caller to delete."""
+        self.put_on_top(entry.version, entry.field("linux")[0], entry.field("initrd")[-1],
+                        entry.options)
+
     def no_fixed_default(self):
         """A fixed default would be started even when it has no tries left."""
         path = f"{self.boot}/loader/loader.conf"
@@ -715,7 +720,7 @@ def back(disk):
     for name in disk.others():
         e = disk.entry_of(name)
         if disk.is_good(name) and e and all(os.path.exists(disk.boot + f) for f in menu_files(e.path)):
-            disk.put_on_top(name, e.field("linux")[0], e.field("initrd")[-1], e.options)
+            disk.take(e)
             gone = [e]
             if not disk.is_good(now):
                 gone += [x for x in disk.entries() if x.version == now]
@@ -724,6 +729,17 @@ def back(disk):
             sync_dir(disk.menu)
             return
     raise Failed("There is no version to go back to")
+
+
+def stay(disk, now):
+    """Somebody picked this version in the boot menu, over the one on top. So
+    the next start takes it too. One that still has tries comes up by itself."""
+    mine, top = disk.entry_of(now), disk.entries()[-1:]
+    if mine and disk.is_good(now) and top[0].version != now and top[0].tries is None:
+        disk.take(mine)
+        os.remove(mine.path)
+        sync_dir(disk.menu)
+        print(f"version {disk.title(now)} is the one that starts from now on", flush=True)
 
 
 def start(disk):
@@ -735,6 +751,7 @@ def start(disk):
     dead = [name for name, e in others if e is None or e.tries == 0]
     failed = [disk.title(name) for name, e in others if e and e.tries == 0]
     with lock():
+        stay(disk, now)
         disk.tell(*failed[:1])
         if not os.path.exists(f"{me}/settled"):
             # The part of the set-up that needs the running system.

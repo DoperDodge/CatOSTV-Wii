@@ -525,7 +525,9 @@ servers were a stand-in on this computer, with trial releases and a throw-away k
 | Restart into it | Newer programs and kernel, everything as before. It counts as good after a minute. |
 | A new Wi-Fi network, a changed and a deleted setting, a new account and a saved game, then back to the old version | All of it came along |
 | *Settings → Updates*: look for it, install it, restart; then *Return to version …* | By remote and keyboard |
-| Hold Space while the computer starts | The menu with both versions |
+| Hold Space while the computer starts | The menu with both versions. At first the choice counted only for that one start. Now it stays. |
+| *Update* from the stick, with an ISO built by GitHub, on the disk with 1.0.3.21-wii.1 | It finds the CatosTV on the disk and offers *Update* first. 12 minutes here, where everything is slow. |
+| What was there before: files with unusual names, saves, a browser's profile, a Wi-Fi network, accounts, the TV's name, time zone, a paired remote | The same after the update, after going back to 1.0.3.21-wii.1, and after going forward again. The remote connects at the first press. |
 | The power goes at six points of the swap, in both directions | Complete each time |
 | The power goes while the new version is put together | Nothing happens to the running one, and it begins again |
 | A damaged package, a changed release note, a signature of somebody else, no connection | Refused, with the reason, and nothing changed |

@@ -101,7 +101,9 @@ A new version that gets stuck counts as tried, too:
 *Settings → Updates → Return to version …* puts the old version on top of the boot menu and
 restarts.
 The swap is the same, in the other direction. Without a picture, hold Space while the
-computer starts and choose the old version in the menu.
+computer starts and choose the old version in the menu. The version you choose there is also
+the one that starts from then on. Only a new version that still has one of its tries left
+comes up once more.
 
 Apps installed since then stay. Only CatosTV's own apps, CatTube and Catfyn, are part of a
 version and go back with it.

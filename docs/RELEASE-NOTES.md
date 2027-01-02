@@ -77,7 +77,7 @@ internet, in Settings → Updates.
 - *Dolphin* from the Store is replaced by the built-in one, and its tile with it.
 - 1.0.3.21-wii.1 calls itself *1.0.3.21*. After *Return to version 1.0.3.21* there is no
   *Updates* page that could go forward again. Hold Space while the computer starts, and choose
-  the newer one.
+  the newer one. Once is enough.
 
 ### Known limits
 

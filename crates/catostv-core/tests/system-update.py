@@ -200,6 +200,24 @@ class Starting(Tv):
         self.assertEqual(self.told(), {"running": "1.0", "ready": "1.1"})
         self.assertTrue(self.has("var/lib/catostv/versions/1.1-abc/usr/bin/tv"))
 
+    def test_the_one_picked_in_the_boot_menu_stays(self):
+        self.new_entry("")
+        self.put("var/lib/catostv/versions/1.1-abc/good", "")
+        for picked in (OLD, NEW):
+            self.begin(picked)
+            menu = self.menu()
+            self.assertEqual(self.disk.entries()[-1].version, picked)
+            self.assertEqual(len(menu), 2)
+            self.assertEqual(self.disk.entry_of(picked).options, ["root=UUID=1", "rw", "splash"])
+            self.assertEqual(self.told()["other"], "1.1" if picked == OLD else "1.0")
+            self.begin(picked)
+            self.assertEqual(self.menu(), menu, "once is enough")
+
+    def test_a_new_one_keeps_its_tries_when_the_old_one_is_picked(self):
+        self.new_entry("+1-1")
+        self.begin(OLD)
+        self.assertEqual(self.menu(), ["catostv.conf", "catostv-1+1-1.conf"])
+
     def test_an_interrupted_update_goes_on(self):
         self.put("wanted", "1")
         self.put("var/lib/catostv/versions/.half/usr/x", "")

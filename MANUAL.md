@@ -522,8 +522,9 @@ first: otherwise anyone on your network can log in as administrator.
 | Problem | Try |
 |---|---|
 | Black screen after choosing *Install* | Wait for the CatosTV start-up screen; if it never comes, use *Install with basic graphics*. |
+| "The graphics driver doesn't work" | The picture then comes without the graphics chip: everything works, but slowly. Restart the TV once. If it says so again after an update, wait five minutes: the TV goes back to the version before. |
 | No picture after installing on an NVIDIA card | Reinstall with *Install with the open-source NVIDIA driver*. |
-| The edges of the picture are cut off | Settings → Display → *Picture fit*. |
+| The edges of the picture are cut off | Many TVs enlarge the picture a little. Switch that off in the TV's own menu, under picture size or aspect ratio: it is often called *Screen Fit*, *Fit to screen*, *Just Scan*, *Full pixel* or *1:1*. That helps everywhere. If your TV has nothing like it, *Settings → Display → Picture fit* shrinks CatosTV's own pages; apps, websites and films still fill the whole picture. |
 | An app is slow | Settings → Debug → *Performance display* puts a small table over every app: how busy the processor and the graphics chip are, and with which programs, and whether something waits for the disk or for memory. A photo of it helps others to help you. |
 | Everything moves in jerks, most of all the hand | Settings → Display → Resolution → *Automatic*. Over HDMI, many computers can show 4K only 30 times a second. *Automatic* then takes 1080p, 60 times a second. It does the same for 4K on Intel graphics from before 2020. Films in 4K are sharper if you choose 4K yourself. |
 | A game is small, or sits in a corner | Choose full screen in the game's own settings, or try [*Enlarge*](#old-games) in Quick settings. |

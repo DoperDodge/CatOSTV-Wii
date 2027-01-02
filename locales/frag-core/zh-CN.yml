@@ -78,7 +78,7 @@
 "Interface size": "界面大小"
 "Size of apps on the TV": "应用在电视上的大小"
 "Picture fit": "画面适配"
-"Shrink if the edges are cut off": "画面边缘被裁切时缩小画面"
+"Edges cut off? Better: “Screen Fit” or “Just Scan” in the TV's own menu": "边缘被裁切？最好在电视自带菜单中选择“屏幕适应”或“点对点”"
 "Full": "完整"
 "Variable refresh rate": "可变刷新率"
 "Experimental · restarts the TV session · off again after a reboot": "实验性功能 · 会重启电视会话 · 重启后自动关闭"

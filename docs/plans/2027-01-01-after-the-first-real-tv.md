@@ -314,10 +314,22 @@ Comes together with group 5 or after it.
 - [ ] **7.2** A page with each Store app's permissions, in plain words. (An idea, not a
       request; Sober asked for `device=input`.)
 - [ ] **7.3** A picture of one's own as Home's background.
-- [ ] **7.4** *Settings → Display*: a hint about the TV's own *Screen Fit*, which solved the
-      cut-off edges, and *Picture fit* for apps too. (Low priority.)
-- [ ] **7.5** The black screen after the plain *Install* entry on a PC that probably has an
-      RTX 3070 Ti. Cause unknown. Look at the open driver and at a safe way out.
+- [x] **7.4** *Settings → Display*: a hint about the TV's own *Screen Fit*, which solved the
+      cut-off edges. *Picture fit* for apps too: looked into, and left out. CatosTV could
+      only make plain windows smaller. Websites, films, games, Big Picture and Android fill
+      the screen by themselves and would stay cut off, so the setting would promise more than
+      it does. The TV's own setting helps with all of them.
+- [x] **7.5** The black screen after the plain *Install* entry on a PC that probably has an
+      RTX 3070 Ti. Looked into without such a card, so the cause is not proven. What was
+      found: the plain entry blocked NVIDIA's own driver and left the card to `nouveau`,
+      although the installed system takes NVIDIA's driver for it. And when the window
+      manager can't draw, the stick started it again for ever, on a black screen. Not the
+      cause: missing firmware files (they are there), or `nova_core` (not in these kernels).
+  - [x] The plain entry looks at the card (`catostv-live-gpu`): NVIDIA's driver from GTX 16
+        and RTX 20 on if the picture comes from that card, `nouveau` for older ones.
+  - [x] After three quick failures the stick and the installed system draw without the
+        graphics chip. CatosTV says so, and an update that brought this doesn't count as good.
+  - [ ] On the PC it happened on: the plain entry, and if it stays black the others.
 
 ---
 

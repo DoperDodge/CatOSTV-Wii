@@ -1268,7 +1268,7 @@ fn display_rows(ctx: &ShellContext) -> Vec<Row> {
     let fit_row = row(
         RowId::PictureFit,
         "Picture fit",
-        "Shrink if the edges are cut off",
+        "Edges cut off? Better: “Screen Fit” or “Just Scan” in the TV's own menu",
         if fit == 0 {
             "Full".to_string()
         } else {

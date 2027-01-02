@@ -294,7 +294,7 @@ released.
 
 ## 8. Trying it on a real TV
 
-About an hour with a PC with this edition, a Bluetooth adapter, a Wii Remote, better
+About an hour and a half with a PC with this edition, a Bluetooth adapter, a Wii Remote, better
 two, and a sensor bar that has power. Keep a keyboard at hand: every step works with it
 too.
 
@@ -361,6 +361,31 @@ too.
     each time.
 24. **The others**: keyboard, controller, phone remote, the TV's own remote.
 25. **Another resolution**: Settings → Display, with 4K if the screen has it.
+26. **Update from the stick.** Write the new ISO to the stick, start from it and choose
+    *Update*. Before that, note three things that have to survive: a sign-in, a Wi-Fi
+    network, a file in Files. How long did it take? Is everything still there?
+27. **There and back**: Settings → Updates → *Return to version …*. Is it the old one, with
+    everything in it? Then forward again: from 1.0.3.21-wii.1 by holding Space while the
+    computer starts, from later ones in Settings.
+28. **The first update over the internet**, once there is a newer release. Pull the plug
+    once while it downloads, and go on.
+29. **Dolphin, with the remote**: show it the folder with your games, walk through the list
+    with the hand and with the D-pad, start a Wii game. Do the buttons, pointing, tilting and
+    shaking, the Nunchuk, the rumble and the remote's speaker work? Hold Home → *End game*.
+    Is the hand back after a second or two?
+30. **Dolphin with two remotes**, and a GameCube game with the remote held sideways and with
+    a controller.
+31. **Dolphin from the Store**, if it was installed: are its saves, settings and folders in
+    the new one, and is the old one gone?
+32. **Terminal**: open it, type `ls` with the on-screen keyboard, leave it with `exit`. After
+    you have set a password of your own in Settings → Debug, `sudo id` should work with it.
+33. **What a Store app may use**: options of a browser → *Permissions* → *Your files* → *No*.
+    After its next start it must not find your files. Then *As its maker made it*.
+34. **A picture of your own**: Files, hold OK on a picture from a stick, *Use as Home
+    background*. Pull the stick out and restart.
+35. **The PC that stayed black**: start the stick there with the plain *Install CatosTV*. You
+    don't have to install anything; it is enough to see the installer. If it stays black,
+    try the other entries, and write down which of them shows a picture.
 
 Then write down:
 
@@ -489,8 +514,57 @@ can be pulled.
 | TV off, TV on, restarted while it was off, off for 0.3 seconds as with a new resolution | The speakers play while it is off, then the TV again. Programs that were playing follow |
 | *Speakers* chosen by hand | Stays, also when the TV comes back and after a restart |
 
+### Updates
+
+On the virtual TV, installed from the released ISO of 1.0.3.21-wii.1. GitHub and Arch Linux's
+servers were a stand-in on this computer, with trial releases and a throw-away key.
+
+| Checked | Result |
+| --- | --- |
+| A new version is put together while the TV is used | None of the 270,407 files of the running one changed |
+| Restart into it | Newer programs and kernel, everything as before. It counts as good after a minute. |
+| A new Wi-Fi network, a changed and a deleted setting, a new account and a saved game, then back to the old version | All of it came along |
+| *Settings → Updates*: look for it, install it, restart; then *Return to version …* | By remote and keyboard |
+| Hold Space while the computer starts | The menu with both versions |
+| The power goes at six points of the swap, in both directions | Complete each time |
+| The power goes while the new version is put together | Nothing happens to the running one, and it begins again |
+| A damaged package, a changed release note, a signature of somebody else, no connection | Refused, with the reason, and nothing changed |
+| A full disk | "Not enough space on the disk: 1.1 GB are needed". Nothing changed. |
+| A new version whose interface ends at once | After five minutes the TV went back by itself and says so in Settings |
+| A new version that can't even start its system | At first it stood still until the plug was pulled twice. Now the computer starts again by itself, and the third start is the old version. |
+
+### Dolphin
+
+With an emulated Wii Remote on the virtual TV and two tiny programs in place of games. There
+is no real game and no real remote here.
+
+| Checked | Result |
+| --- | --- |
+| The list of games by hand | One press starts a game |
+| The remote while a Wii program runs | Dolphin has the remote itself, as a real one, without pairing anew. CatosTV's hand is gone. |
+| Home held for a second and a half | Quick settings over the game. The D-pad and A work there, and the game keeps the remote. |
+| *End game* | Back in the list after about a second, the hand a second later |
+| A GameCube program | The remote arrives as a controller |
+| Moving in from the Store's Dolphin, with a real Flatpak of that name | Saves identical, folders and settings there. Only then is the old one removed. |
+
+Found by it and fixed: a remote that went back and forth when Quick settings opened, a crash
+of Dolphin while a remote was handed over, a black TV for five minutes after a crash, and
+*Close* that only ended the game.
+
+### Smaller things
+
+| Checked | Result |
+| --- | --- |
+| The terminal with the on-screen keyboard and with a real one, `sudo` before and after a password was set | It makes room for the keyboard. `sudo` only with a password of one's own. |
+| *Permissions* of an app from the Store | With a real Flatpak: what was taken away was gone at its next start, and *As its maker made it* brought it back |
+| Pictures of every kind Files knows as Home's background | Converted with the real ffmpeg; a photo taken upright is turned; the phone's notes in it, such as the place, are not copied |
+
 ### Still open
 
+- Updates: with a real release, on a real disk and a real USB stick, where it takes longer.
+- Dolphin: every real game, several players, a remote's speaker and rumble.
+- The black screen on a PC with an NVIDIA card. Something that explains it was found and
+  changed, but there is no such card here.
 - All of it on a real TV, with real remotes, a real graphics card and real sign-in pages.
 - Old games: which Command & Conquer it was, and whether it ran in a window. With the
   newest Proton a game in a window stays small; `gamescope` could enlarge it, but doesn't

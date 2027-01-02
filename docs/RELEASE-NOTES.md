@@ -1,13 +1,99 @@
 # Release notes
 
-CatOSTV-Wii is CatosTV 1.0.3.21 with two additions: the Wii Remote and a list
-of streaming services that says how well each one works. The version number is
-still CatosTV's; **Settings → Debug → Build** shows the commit.
+CatOSTV-Wii is CatosTV 1.0.3.21 with the Wii Remote, a list of streaming services that says
+how well each one works, and what came after the first evenings in front of a real TV.
 
-What was tried, on what, and what wasn't is in the
-[test report](TEST-REPORT.md).
+What was tried, on what, and what wasn't is in the [test report](TEST-REPORT.md).
 
-## New
+- [1.0.3.21-wii.2](#10321-wii2), the next one
+- [1.0.3.21-wii.1](#10321-wii1), December 2026
+
+## 1.0.3.21-wii.2
+
+**Most of this has only been tried on a virtual TV**, with an emulated Wii Remote. What to
+try on a real one is a [list in the test report](TEST-REPORT.md#8-trying-it-on-a-real-tv).
+
+### How to get it
+
+The version before can't update itself. Write this ISO to a stick, start the computer from
+it and choose **Update**: your apps, sign-ins, saves, settings and Android stay, and the
+version before stays on the disk as a way back. From then on new versions come over the
+internet, in Settings → Updates.
+
+### New
+
+**One Wii hand everywhere** ([manual](../MANUAL.md#the-hand-in-apps))
+
+- The same hand, with its player number, over Home, websites, Android apps, films and games.
+  No arrow next to it any more.
+- In apps it is a finger: press, hold, move to scroll. Android TV apps that only know a
+  D-pad get a frame that follows the hand, and A presses what is in it.
+- **An on-screen keyboard** opens when you press A on a text box, in websites, Linux apps and
+  Android apps.
+
+**Windows** ([manual](../MANUAL.md#open-windows-and-running-programs))
+
+- Back from Quick settings or Home, the window that was in front is in front again: the
+  game, and not the launcher that started it.
+- *Recents* shows every open window, *All programs* everything that runs, with its processor
+  time and memory. Each can be switched to, closed or stopped.
+- Small windows, such as a sign-in, keep their size in the middle of the screen, and have an
+  **X**.
+- A program that takes a while to open says what it is doing.
+
+**Games**
+
+- **Dolphin is built in** ([manual](../MANUAL.md#gamecube-and-wii-games-dolphin)), for
+  GameCube and Wii games that you own. In its menus you have the hand. In a Wii game the
+  remote is a real Wii Remote, without pairing anew. Hold Home to get out. Saves, settings and
+  folders of the Dolphin from the Store move in, and then it goes.
+- Old games with a low resolution are as large as the TV and keep their shape.
+- Steam opens in a window or in Big Picture, whichever you choose in the menu of its tile.
+- A performance display shows what makes an app slow.
+
+**Picture and sound**
+
+- The sound comes from the TV whenever one is connected, and comes back with it. The
+  computer's speakers can still be chosen, and then stay chosen.
+- Mute does one thing per press, however long you hold it.
+- *Automatic* resolution prefers a smooth picture: 1080p with 60 pictures a second rather
+  than 4K with 30.
+- A picture of your own behind Home: hold OK on it in Files.
+
+**The system**
+
+- **Updates** ([how they work](UPDATES.md)): signed, prepared while you watch, safe when the
+  power goes, and with a way back to the version before.
+- *Permissions* in the options of an app from the Store: see and change what it may use.
+- A *Terminal* for whoever wants one.
+- Large downloads of browsers from the Store go to the disk. They used to go to memory, and
+  ended with "disk full".
+- The stick's plain entry starts newer NVIDIA cards with NVIDIA's own driver. If no driver
+  works, a slow picture comes instead of a black screen. Not tried with such a card.
+
+### What is different for you
+
+- If you had chosen another sound output in the version before, choose it once more.
+- *Dolphin* from the Store is replaced by the built-in one, and its tile with it.
+- After *Return to version 1.0.3.21-wii.1* there is no *Updates* page that could go forward
+  again. Hold Space while the computer starts, and choose the newer one.
+
+### Known limits
+
+- Nothing of the above is a promise for your TV before it was tried there.
+- In Dolphin, no real game could be tried here. For GameCube games only the first player's
+  controller is set up by itself. More of them, and Nintendo's GameCube adapter, are up to you.
+- A game in a window of its own fixed size stays small with the newest Proton.
+- An app that never says that it wants text needs *Keyboard* in Quick settings.
+- [What is still open](TEST-REPORT.md#still-open) has the rest.
+
+Dolphin Emulator is under the GNU GPL, version 2 or later. The source of the one in here is
+its release named in [dolphin.lock](../dolphin/dolphin.lock) with the
+[changes in this repository](../dolphin/README.md).
+
+## 1.0.3.21-wii.1
+
+### What was new
 
 **Wii Remote** ([manual](../MANUAL.md#wii-remote))
 
@@ -78,7 +164,7 @@ What was tried, on what, and what wasn't is in the
 - GitHub can build the ISO, for whoever has no Arch Linux, and attaches it to a
   release ([how](../README.md#build-from-source)).
 
-## New settings
+### New settings
 
 | Where | Setting | At first |
 | --- | --- | --- |
@@ -95,14 +181,14 @@ What was tried, on what, and what wasn't is in the
 | | Profiles for single apps | None |
 | Store → Streaming services | Added websites, *Allow protected video* | None, asked for each site |
 
-## Known limits
+### Its limits
 
 - **Wii Remote**: needs a Bluetooth adapter with Bluetooth Classic. Pairing works
   with SYNC, not with 1 and 2. Many copies of the remote don't follow the
   original closely enough.
 - Pointing needs a sensor bar with power. CatosTV can only tell whether the
   remote sees infrared light, not whether it comes from a bar.
-- In Android apps the pointer is Android's arrow, not the hand.
+- In Android apps the pointer was Android's arrow, not the hand. (The hand since wii.2.)
 - A game can't make the remote rumble, and the remote's speaker stays silent.
 - *Pair a new device* still searches with one Bluetooth adapter only. The search for
   a Wii Remote uses all of them.
@@ -111,10 +197,9 @@ What was tried, on what, and what wasn't is in the
   CatosTV doesn't work around that.
 - Firefox on Linux has software copy protection only, so services limit the
   picture: Prime Video to standard definition, Netflix to 1080p at best.
-- **Updates**: there is no update service for this edition. Settings → Updates
-  shows the original's releases as *Another edition*.
+- **Updates**: this version can't update itself.
 
-## Coming from CatosTV
+### Coming from CatosTV
 
 - `./scripts/deploy.sh <TV's address> --session` turns a TV with the original into
   this edition. Settings, apps, Android and sign-ins stay. Only a list of apps that you
@@ -137,15 +222,3 @@ Settings, apps, Android and pairings stay. The remote's settings are kept as wel
 used again if this edition returns. Websites you added go from the list as soon as the
 original saves one of its settings; their sign-ins are still there when you add them
 again.
-
-## For the Updates page
-
-One line per note, as `scripts/make-update.sh --notes` takes them:
-
-```text
-Wii Remote: point, click and navigate with a hand on the screen
-Settings → Bluetooth → Wii Remote: connect, calibrate, set up buttons and profiles
-Nunchuk, Classic Controller and up to four remotes
-Store → Streaming services: official ways to watch, with an honest status
-Bluetooth controllers work in Android apps again
-```

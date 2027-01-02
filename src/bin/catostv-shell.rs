@@ -1574,6 +1574,9 @@ impl ShellApp {
             && android::is_booted()
             && android_config.is_file()
             && !android::session_is_stale(android_config);
+        if appliance && let Err(e) = catostv_core::files::set_up_folders(&env::home()) {
+            eprintln!("catostv-shell: the folders for downloads and so on: {e}");
+        }
         let mut manager = AppManager::new(Some(env::state_dir().join("apps")));
         let left = manager.recover(
             catostv_core::lifecycle::record_path(),

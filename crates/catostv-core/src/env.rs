@@ -56,7 +56,7 @@ pub fn runtime_dir() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
 }
 
-fn home() -> std::path::PathBuf {
+pub fn home() -> std::path::PathBuf {
     std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)

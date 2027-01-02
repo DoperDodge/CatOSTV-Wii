@@ -349,12 +349,15 @@ too.
     runs it (in Steam: the game's *Properties* → *Compatibility*).
 19. **Running programs**: Recents → *All programs*, with Steam, a browser and an Android
     app open. Is everything there under its own name? Close one, stop another.
-20. **Let it rest** on the table, once pointing at the bar. The hand should leave after
+20. **A big download** with a browser from the Store, larger than the computer's memory if
+    possible. It should go through, and be in Files → *Downloads* after the browser was
+    closed.
+21. **Let it rest** on the table, once pointing at the bar. The hand should leave after
     about ten seconds, and the remote switch itself off after 15 minutes. Press a button.
-21. **Sleep** and wake the TV, then restart it. One button press should be enough
+22. **Sleep** and wake the TV, then restart it. One button press should be enough
     each time.
-22. **The others**: keyboard, controller, phone remote, the TV's own remote.
-23. **Another resolution**: Settings → Display, with 4K if the screen has it.
+23. **The others**: keyboard, controller, phone remote, the TV's own remote.
+24. **Another resolution**: Settings → Display, with 4K if the screen has it.
 
 Then write down:
 
@@ -465,6 +468,7 @@ small Windows program in the real Proton (GE-Proton11-20), which do what such ga
 | The performance display is over Home and goes when it is switched off or the interface ends | Without a screen |
 | It tells what the graphics chip does, and for whom | Only with texts as the kernel's drivers write them: there is no graphics chip here |
 | CatosTV itself takes little while an app is in front: interface 4 %, Wii Remotes 3 %, all of Android 22 % of one slow core | Virtual TV |
+| An app from the Store that may use Downloads, as nearly every browser may, finds the real folder: 21 GB free. Before it had one of its own, in memory: 3.4 GB, and gone with the app | Virtual TV, with a small app of ours and the same permission |
 
 ### Still open
 

@@ -203,9 +203,13 @@ differently, and then it helps to know which.
       window were stretched by our own rule for windows, and drew at the top left: they
       keep their size now. The newest Proton can't be made to enlarge them from outside;
       `gamescope` could, but doesn't run here.
-- [ ] **3.4 "Disk full" with 88 GB free.** Not certain that it was on CatosTV. Check where
-      each Store browser puts a download and how much room there is, above all in
-      memory-backed directories. Store browsers may write to *Downloads*.
+- [x] **3.4 "Disk full" with 88 GB free.** Not certain that it was on CatosTV, but it would
+      have happened there. 24 of Flathub's 35 browsers may write to *Downloads*, all the
+      well-known ones among them. Flatpak looks up where that is in
+      `~/.config/user-dirs.dirs`, and CatosTV had no such file. So each browser made a
+      *Downloads* of its own in memory: full after half of the computer's memory, and gone
+      with the browser. The interface writes the file now and makes the five usual
+      folders. Videos, Music and Pictures of other apps were affected as well.
 
 **Needs the TV:** all of Steam; a big download.
 

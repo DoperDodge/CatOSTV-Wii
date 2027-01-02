@@ -7,7 +7,9 @@
 
 use crate::input::Action;
 use crate::installer::Scan;
+use crate::key_mapper::write_atomic;
 use crate::osk::{Osk, OskEvent};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// Command of the built-in Files app (`apps.toml`).
@@ -120,6 +122,65 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
+/// The usual Home folders, and what `user-dirs.dirs` calls them.
+const FOLDERS: [(&str, &str); 5] = [
+    ("Downloads", "XDG_DOWNLOAD_DIR"),
+    ("Videos", "XDG_VIDEOS_DIR"),
+    ("Music", "XDG_MUSIC_DIR"),
+    ("Pictures", "XDG_PICTURES_DIR"),
+    ("Documents", "XDG_DOCUMENTS_DIR"),
+];
+
+/// Make these folders, and write down where they are. There Flatpak looks
+/// for the ones an app may use, as nearly every browser may use Downloads.
+/// Without that the app has none and makes its own, which is in memory: it
+/// is full after a few gigabytes, and gone when the app closes.
+pub fn set_up_folders(home: &Path) -> crate::Result<()> {
+    let file = home.join(".config/user-dirs.dirs");
+    let mut text = match std::fs::read_to_string(&file) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+        text => text.unwrap_or_default(),
+    };
+    let before = text.len();
+    for (name, key) in FOLDERS {
+        match written_down(&text, key, home) {
+            // It may be somewhere else. Of those that were deleted only
+            // Downloads comes back.
+            Some(folder) if name == "Downloads" => std::fs::create_dir_all(folder)?,
+            Some(_) => {}
+            None => {
+                std::fs::create_dir_all(home.join(name))?;
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&format!("{key}=\"$HOME/{name}\"\n"));
+            }
+        }
+    }
+    if text.len() == before {
+        return Ok(());
+    }
+    std::fs::create_dir_all(home.join(".config"))?;
+    write_atomic(&file, &text, 0o644)
+}
+
+/// Where this folder is (`XDG_MUSIC_DIR="$HOME/Music"`).
+fn written_down(text: &str, key: &str, home: &Path) -> Option<PathBuf> {
+    let value = |line: &str| {
+        let quoted = line
+            .trim()
+            .strip_prefix(key)?
+            .trim_start()
+            .strip_prefix('=')?;
+        let path = quoted.trim().trim_matches('"');
+        Some(match path.strip_prefix("$HOME") {
+            Some(below) => home.join(below.trim_start_matches('/')),
+            None => PathBuf::from(path),
+        })
+    };
+    text.lines().find_map(value)
+}
+
 /// The places pane: the usual Home folders that exist, Home itself, and
 /// every mounted drive under `/run/media/<user>`, `/media` and `/mnt`.
 pub fn places(home: &Path) -> Vec<Entry> {
@@ -130,7 +191,7 @@ pub fn places(home: &Path) -> Vec<Entry> {
         kind,
         size: 0,
     };
-    for name in ["Downloads", "Videos", "Music", "Pictures", "Documents"] {
+    for (name, _) in FOLDERS {
         let p = home.join(name);
         if p.is_dir() {
             v.push(folder(name, &p, Kind::Folder));
@@ -674,6 +735,54 @@ mod tests {
             kind,
             size: 1500,
         }
+    }
+
+    #[test]
+    fn apps_are_told_where_the_folders_are() {
+        let dir = crate::testutil::TempDir::new("folders");
+        let home = dir.path();
+        let file = home.join(".config/user-dirs.dirs");
+        let read = || std::fs::read_to_string(&file).unwrap();
+        set_up_folders(home).unwrap();
+        let expected = "XDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\n\
+            XDG_VIDEOS_DIR=\"$HOME/Videos\"\n\
+            XDG_MUSIC_DIR=\"$HOME/Music\"\n\
+            XDG_PICTURES_DIR=\"$HOME/Pictures\"\n\
+            XDG_DOCUMENTS_DIR=\"$HOME/Documents\"\n";
+        assert_eq!(read(), expected);
+        let here = places(home)
+            .into_iter()
+            .filter(|p| Path::new(&p.path).starts_with(home));
+        assert_eq!(here.count(), 6, "all five, and Home");
+        // Deleted by hand: only the one that browsers need comes back.
+        std::fs::remove_dir(home.join("Music")).unwrap();
+        std::fs::remove_dir(home.join("Downloads")).unwrap();
+        set_up_folders(home).unwrap();
+        assert!(home.join("Downloads").is_dir() && !home.join("Music").exists());
+        assert_eq!(read(), expected);
+    }
+
+    #[test]
+    fn folders_that_are_somewhere_else_stay_there() {
+        let dir = crate::testutil::TempDir::new("folders-else");
+        let home = dir.path();
+        std::fs::create_dir_all(home.join(".config")).unwrap();
+        let file = home.join(".config/user-dirs.dirs");
+        let big = home.join("big disk");
+        let own = format!(
+            "# mine\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"{}\"\nXDG_MUSIC_DIR=\"$HOME/\"",
+            big.display()
+        );
+        std::fs::write(&file, &own).unwrap();
+        set_up_folders(home).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.starts_with(&format!("{own}\nXDG_VIDEOS_DIR=")),
+            "{text}"
+        );
+        assert!(!text.contains("$HOME/Downloads") && !text.contains("$HOME/Music"));
+        assert!(big.is_dir() && home.join("Videos").is_dir());
+        assert!(!home.join("Downloads").exists() && !home.join("Music").exists());
     }
 
     #[test]

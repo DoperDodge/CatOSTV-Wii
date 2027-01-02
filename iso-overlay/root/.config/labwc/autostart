@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # Live ISO: run the installer, restarting it if it ever exits or crashes.
 # Its own output goes to /tmp/catostv-installer-ui.log (the install log
-# itself is /tmp/catostv-install.log).
+# itself is /tmp/catostv-install.log). When labwc starts anew it runs this again:
+# the lock keeps it at one installer, and a loop ends with its compositor.
+SOCKET="${XDG_RUNTIME_DIR:-/tmp}/${WAYLAND_DISPLAY:-wayland-0}"
 (
+  exec 9>/tmp/catostv-installer.lock
+  flock 9
   sleep 1
-  while :; do
-    /usr/local/bin/catostv-installer >>/tmp/catostv-installer-ui.log 2>&1
+  while [ -S "$SOCKET" ]; do
+    /usr/local/bin/catostv-installer 9>&- >>/tmp/catostv-installer-ui.log 2>&1
     echo "$(date -Is) catostv-installer exited with status $?" >>/tmp/catostv-installer-ui.log
     sleep 1
   done

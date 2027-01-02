@@ -493,7 +493,7 @@ small Windows program in the real Proton (GE-Proton11-20), which do what such ga
 |---|---|
 | Steam opens in Big Picture from the menu of its tile, and from then on with a plain OK; *Open in a window* takes that back | The real Steam in a container, up to its sign-in |
 | A 4K TV on an old HDMI output gets 1080p with 60 pictures a second instead of 4K with 30 or 24, and so does 4K on Intel graphics up to generation 9 | Tests with such lists of resolutions |
-| The performance display is over Home and goes when it is switched off or the interface ends | Without a screen |
+| The performance display is over Home and goes when it is switched off or the interface ends | Without a screen. On the virtual TV also over Dolphin's list and a running game, with each one's share. |
 | It tells what the graphics chip does, and for whom | Only with texts as the kernel's drivers write them: there is no graphics chip here |
 | CatosTV itself takes little while an app is in front: interface 4 %, Wii Remotes 3 %, all of Android 22 % of one slow core | Virtual TV |
 | An app from the Store that may use Downloads, as nearly every browser may, finds the real folder: 21 GB free. Before it had one of its own, in memory: 3.4 GB, and gone with the app | Virtual TV, with a small app of ours and the same permission |
@@ -566,6 +566,7 @@ of Dolphin while a remote was handed over, a black TV for five minutes after a c
 | *Permissions* of an app from the Store | With a real Flatpak: what was taken away was gone at its next start, and *As its maker made it* brought it back |
 | A picture of one's own behind Home, by hand from Files | Hold A, choose, and it is there. The options of a file, *Delete?* and the keyboard for names had never taken the hand, and neither had Catfyn's keyboard. They do now. |
 | A graphics driver that doesn't work, on the installed system | After three failed tries, about ten seconds, Home comes without it and says so |
+| The same on the stick | The installer comes without it. When the window manager ended later, there were two installers; now there is always one. |
 | Pictures of every kind Files knows as Home's background | Converted with the real ffmpeg; a photo taken upright is turned; the phone's notes in it, such as the place, are not copied |
 
 ### Still open

@@ -2773,8 +2773,19 @@ fn draw_settings(c: &C, v: &ShellView) {
         && !notes.is_empty()
     {
         let y0 = top + rows.len() as f32 * step + 14.0;
-        let h = (58.0 + notes.len() as f32 * 34.0).min(668.0 - y0);
-        if h > 70.0 {
+        // Closer together where many don't fit, and the rest counted.
+        let room = 668.0 - y0 - 58.0;
+        let each = (room / notes.len() as f32).clamp(25.0, 34.0);
+        let fit = (room / each + 0.01).max(0.0) as usize;
+        let shown = match fit >= notes.len() {
+            true => notes.len(),
+            false => fit.saturating_sub(1),
+        };
+        let more = (shown < notes.len())
+            .then(|| tr("And %1 more").replace("%1", &(notes.len() - shown).to_string()));
+        if fit > 0 {
+            let lines = shown + usize::from(more.is_some());
+            let h = 58.0 + lines as f32 * each;
             let rect = list.r(368.0, y0, 836.0, h);
             list.fill(rect, widgets::ROW_RADIUS, theme::rgba(theme::WHITE, 10));
             list.frost_edge(rect, widgets::ROW_RADIUS, 0.5);
@@ -2787,12 +2798,11 @@ fn draw_settings(c: &C, v: &ShellView) {
                 theme::text(),
                 Weight::Semibold,
             );
-            for (i, n) in notes.iter().enumerate() {
-                let ny = y0 + 62.0 + i as f32 * 34.0;
-                if ny > y0 + h - 12.0 {
-                    break;
+            for (i, n) in notes[..shown].iter().chain(&more).enumerate() {
+                let ny = y0 + 45.0 + (i as f32 + 0.5) * each;
+                if i < shown {
+                    list.circle(400.0, ny, 3.5, theme::accent());
                 }
-                list.circle(400.0, ny, 3.5, theme::accent());
                 list.text(
                     416.0,
                     ny,

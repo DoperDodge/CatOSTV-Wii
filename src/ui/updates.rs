@@ -14,13 +14,20 @@ use catostv_core::shell::{Overlay, Page, Shell};
 use catostv_core::updates::{Check, InstallState, Manifest, Versions, step};
 use std::collections::BTreeSet;
 
+/// The news of the next release, as `scripts/make-update.sh` takes them.
+fn news() -> Vec<String> {
+    let lines = include_str!("../../docs/whats-new.txt").lines();
+    lines
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+        .collect()
+}
+
 fn scenes() -> Vec<(&'static str, UpdatesView)> {
     let release = |version: &str| Manifest {
         version: version.into(),
-        notes: vec![
-            "One Wii hand everywhere: Home, websites, Android and games".into(),
-            "Updates arrive by themselves and can be taken back".into(),
-        ],
+        notes: news(),
         ..Manifest::default()
     };
     let found = || Some(Ok(Check::Available(release("9.8.7.65-wii.43"))));
@@ -194,6 +201,16 @@ fn every_state_is_drawn_in_every_language() {
                     }
                 };
                 look(&shell, name);
+                // The news: each is there, or counted among the others.
+                if let Some(Ok(Check::Available(_))) = &sys.updates.check {
+                    let news = news();
+                    let shown = |n: &&String| stage.texts().iter().any(|t| t.text == **n);
+                    let left = news.len() - news.iter().filter(shown).count();
+                    let more = tr("And %1 more").replace("%1", &left.to_string());
+                    if left > 0 && !stage.texts().iter().any(|t| t.text == more) {
+                        wrong.insert(format!("{locale}, {name}: {left} of the news are missing"));
+                    }
+                }
                 if name == "way-back" {
                     shell.overlays.push(Overlay::BackConfirm { index: 1 });
                     let hits = stage.play(0.6, |c, now| {

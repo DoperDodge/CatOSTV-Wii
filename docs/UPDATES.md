@@ -131,7 +131,9 @@ keyboard layout always stays.
 The versions up to 1.0.3.21-wii.1 can't do any of this. They are updated with the USB
 stick: write the new ISO to it, start from it, and choose *Update* instead of *Install*. It
 does steps 2 to 4 for the CatosTV on the disk, and nothing is lost. Going back from there
-works too.
+works too. Forward again is then only possible without Settings, because the old version has
+no page for it: hold Space while the computer starts and choose the newer version, or use the
+stick once more.
 
 The same way repairs a CatosTV that doesn't start any more.
 

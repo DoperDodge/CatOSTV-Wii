@@ -471,7 +471,7 @@ pub struct DisplayPrefs {
     pub primary: String,
     /// Connector name the preferences belong to (e.g. `HDMI-A-1`).
     pub output: String,
-    /// `(width, height, refresh_mhz)`; `None` = the display's preferred mode.
+    /// `(width, height, refresh_mhz)`; `None` = automatic ([`automatic_mode`]).
     pub mode: Option<(u32, u32, u32)>,
     /// `None` = compositor default.
     pub scale: Option<f32>,

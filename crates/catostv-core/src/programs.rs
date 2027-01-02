@@ -4,9 +4,10 @@
 //! ([`crate::lifecycle`]), and everything it starts inherits that, also
 //! through Flatpak, Steam's launcher or a shell script. So an app's processes
 //! are found by that marker, not by the process tree, and a program that an
-//! app has started belongs to the app. Where such a program has a window of
-//! its own (a game out of its launcher), it counts by itself, with all that
-//! it has started.
+//! app has started belongs to the app. (Only Flatpak's own outermost process
+//! gets no environment. It is in one unit with the others.) Where such a
+//! program has a window of its own (a game out of its launcher), it counts by
+//! itself, with all that it has started.
 //!
 //! What was started some other way, like the browser for a link in another
 //! app, is kept apart by systemd: `app-flatpak-org.mozilla.firefox-4711.scope`.
@@ -134,6 +135,8 @@ pub fn processes(proc: &Path, known: &Known) -> Vec<Process> {
     };
     let mut parents = HashMap::new();
     let mut all = Vec::new();
+    // Whose a unit is, if something in it says so.
+    let mut owners = HashMap::new();
     for entry in dir.flatten() {
         let name = entry.file_name();
         let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
@@ -146,10 +149,12 @@ pub fn processes(proc: &Path, known: &Known) -> Vec<Process> {
         };
         parents.insert(pid, parent);
         let app = app_of(&bytes("environ"), &bytes("cmdline"), &known.packages);
-        let part = app
-            .map(Part::App)
-            .or_else(|| part_of(&text("cgroup").ok()?));
-        let Some(part) = part else { continue };
+        let app = app.map(Part::App);
+        let group = text("cgroup").ok().and_then(|s| part_of(&s));
+        if let (Some(app), Some(unit @ Part::Unit(_))) = (&app, &group) {
+            owners.insert(unit.clone(), app.clone());
+        }
+        let Some(part) = app.or(group) else { continue };
         let pages = text("statm").ok().and_then(|s| parse_statm_pages(&s));
         all.push(Process {
             pid,
@@ -157,6 +162,11 @@ pub fn processes(proc: &Path, known: &Known) -> Vec<Process> {
             ticks,
             memory: pages.unwrap_or_default() * PAGE,
         });
+    }
+    for p in &mut all {
+        if let Some(app) = owners.get(&p.part) {
+            p.part = app.clone();
+        }
     }
     if !known.own.is_empty() {
         for p in &mut all {
@@ -260,8 +270,10 @@ mod tests {
         proc.add(40, 1, "HOME=/home/tv", "catostv-shell", session);
         // Modrinth, its game, and what the game has started.
         let env = "PATH=/bin CATOSTV_APP_ID=modrinth LANG=C";
-        let flatpak = format!("{apps}/app-flatpak-com.modrinth.ModrinthApp-50.scope");
-        proc.add(50, 40, env, "flatpak run", session);
+        let slice = format!("{apps}/app-com.modrinth.ModrinthApp.slice");
+        let flatpak = format!("{slice}/app-flatpak-com.modrinth.ModrinthApp-50.scope");
+        // (What Flatpak starts first gets no environment.)
+        proc.add(50, 40, "", "bwrap --args 43", &flatpak);
         proc.add(51, 50, env, "ModrinthApp", &flatpak);
         proc.add(52, 51, env, "java -jar", &flatpak);
         proc.add(53, 52, env, "sh -c", &flatpak);

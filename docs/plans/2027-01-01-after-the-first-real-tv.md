@@ -337,9 +337,11 @@ Comes together with group 5 or after it.
 
 "a windows pc like mode similar to that of the steam deck"
 
-- [ ] **8.1** A document of its own: switching there and back, which desktop, what is in it,
-      how the hand and the keyboard work in it, how much larger the ISO and the
-      installation get. Then ask the maintainer. Nothing is built before that.
+- [x] **8.1** A document of its own: [Desktop mode: the plan](2027-01-02-desktop-mode.md).
+      Switching there and back, which desktop, what is in it, how the hand and the keyboard
+      work in it, how much larger the ISO and the installation get.
+- [ ] **8.2** The maintainer's answers to the questions at its end. Nothing is built before
+      that.
 
 ---
 

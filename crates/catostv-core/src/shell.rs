@@ -44,6 +44,7 @@ use crate::power::PowerAction;
 use crate::prefs;
 use crate::programs::Part;
 use crate::settings::{self, Category, RowId, RowKind, ShellContext};
+use crate::steam;
 use recents::InRecents;
 
 pub mod hidden;
@@ -380,6 +381,10 @@ impl PowerItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppOption {
     Open,
+    /// Steam in Big Picture, or in a window. It opens like that from then on.
+    OpenSteam {
+        big: bool,
+    },
     /// Pick the app up to move it along Home's row.
     Move,
     Resume,
@@ -394,6 +399,8 @@ impl AppOption {
     pub fn label(self) -> &'static str {
         match self {
             Self::Open => "Open",
+            Self::OpenSteam { big: true } => "Open in Big Picture",
+            Self::OpenSteam { big: false } => "Open in a window",
             Self::Move => "Move",
             Self::Resume => "Resume",
             Self::Restart => "Restart",
@@ -405,14 +412,21 @@ impl AppOption {
     }
 }
 
-/// Options offered for an app. `removable`: a Flatpak or Android app that
-/// CatosTV can uninstall. `movable`: opened from Home's row.
-pub fn app_options(running: bool, removable: bool, movable: bool) -> Vec<AppOption> {
+/// Options offered for an app. `movable`: opened from Home's row.
+pub fn app_options(ctx: &ShellContext, app: usize, movable: bool) -> Vec<AppOption> {
+    let Some(view) = ctx.apps.get(app) else {
+        return vec![AppOption::Cancel];
+    };
+    // A Flatpak or Android app that CatosTV can uninstall.
+    let (running, removable) = (view.running, is_removable(ctx, app));
     let mut v = if running {
         vec![AppOption::Resume, AppOption::Restart, AppOption::Close]
     } else {
         vec![AppOption::Open]
     };
+    if !running && let Some(big) = steam::opens_big(&view.entry, ctx.prefs.steam_big_picture) {
+        v.push(AppOption::OpenSteam { big: !big });
+    }
     if movable {
         v.push(AppOption::Move);
     }
@@ -1230,6 +1244,10 @@ pub fn can_be_set(row: &settings::Row) -> bool {
 pub enum Effect {
     /// Start the app (index into `ctx.apps`).
     Launch(usize),
+    /// From now on Steam opens in Big Picture, or in a window.
+    SteamOpens {
+        big: bool,
+    },
     /// Home: the picked-up app was carried there, and those it passed made
     /// room ([`crate::apps::carry`]); keep the new order.
     MoveApp {
@@ -1849,10 +1867,7 @@ impl Shell {
                 .and_then(|apps| apps.get(*app))
                 .map_or(1, |app| app.note_lines().len()),
             Overlay::Quick { .. } => self.quick_offset() + QUICK_ITEMS.len() + 1,
-            Overlay::AppOptions { app, movable, .. } => {
-                let running = ctx.apps.get(*app).is_some_and(|a| a.running);
-                app_options(running, is_removable(ctx, *app), *movable).len()
-            }
+            Overlay::AppOptions { app, movable, .. } => app_options(ctx, *app, *movable).len(),
             Overlay::Power { .. } => POWER_ITEMS.len(),
             Overlay::BtScan { .. } => self.bt_scan.items().len() + 1,
             Overlay::BtDevice { .. } => BT_OPTIONS.len(),
@@ -3773,11 +3788,13 @@ impl Shell {
                     return vec![];
                 }
                 let (app, index, movable) = (*app, *index, *movable);
-                let running = ctx.apps.get(app).is_some_and(|a| a.running);
-                let choice = app_options(running, is_removable(ctx, app), movable)[index];
+                let choice = app_options(ctx, app, movable).get(index).copied();
                 self.overlays.pop();
-                match choice {
+                match choice.unwrap_or(AppOption::Cancel) {
                     AppOption::Open => vec![Effect::Launch(app)],
+                    AppOption::OpenSteam { big } => {
+                        vec![Effect::SteamOpens { big }, Effect::Launch(app)]
+                    }
                     AppOption::Move => {
                         self.rail_index = app;
                         self.moving = true;

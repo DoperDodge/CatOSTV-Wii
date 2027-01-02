@@ -3359,7 +3359,7 @@ pub(super) fn draw_overlay(c: &C, v: &ShellView, overlay: &Overlay) {
             movable,
         } => {
             let Some(a) = ctx.apps.get(*app) else { return };
-            let opts = shell::app_options(a.running, shell::is_removable(ctx, *app), *movable);
+            let opts = shell::app_options(ctx, *app, *movable);
             let h = 150.0 + opts.len() as f32 * 62.0;
             let m = widgets::modal(c, 440.0, h);
             c.hit(m, Target::Item(usize::MAX));

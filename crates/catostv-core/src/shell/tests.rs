@@ -288,12 +288,38 @@ fn pin_digits(shell: &mut Shell, f: &Fixture, digits: &str) -> Vec<Effect> {
         .collect()
 }
 #[test]
+fn steam_opens_in_a_window_or_in_big_picture() {
+    let mut f = Fixture::new();
+    let i = f.apps.len();
+    f.apps.push(f.apps[0].clone());
+    f.apps[i].entry.command = "flatpak run com.valvesoftware.Steam".into();
+    let mut s = Shell::new();
+    // The other way is offered below *Open*, and remembered.
+    for big in [true, false, true] {
+        s.open_app_options(i, &f.ctx(), false);
+        let expected = vec![Effect::SteamOpens { big }, Effect::Launch(i)];
+        assert_eq!(press(&mut s, &f, &[Down, Ok]), expected);
+        assert!(s.overlay().is_none());
+        f.prefs.steam_big_picture = Some(big);
+    }
+    // Not while it runs: its games would end with it.
+    f.apps[i].running = true;
+    let offered = |f: &Fixture, i| {
+        let options = app_options(&f.ctx(), i, false);
+        let steam = |o: &AppOption| matches!(o, AppOption::OpenSteam { .. });
+        options.iter().any(steam)
+    };
+    assert!(!offered(&f, i));
+    assert!(!offered(&f, 0), "other apps have no such thing");
+}
+
+#[test]
 fn moving_apps_requires_a_confirmed_pin_and_unlock_does_not_restore_them() {
     use crate::hidden_apps::{Goal, Stage};
     let mut f = Fixture::new();
     let mut shell = Shell::new();
     shell.open_app_options(0, &f.ctx(), false);
-    let hide = app_options(false, false, false)
+    let hide = app_options(&f.ctx(), 0, false)
         .iter()
         .position(|option| *option == AppOption::Hide)
         .unwrap();
@@ -357,7 +383,8 @@ fn moving_apps_requires_a_confirmed_pin_and_unlock_does_not_restore_them() {
         [Effect::LaunchHiddenApp("jellyfin".into())]
     );
     assert!(shell.overlays.is_empty());
-    assert!(!app_options(true, false, false).contains(&AppOption::Hide));
+    f.apps[0].running = true;
+    assert!(!app_options(&f.ctx(), 0, false).contains(&AppOption::Hide));
 }
 #[test]
 fn cancelled_or_old_pin_results_cannot_reopen_the_private_list() {
@@ -554,11 +581,11 @@ fn hold_ok_picks_an_app_up_and_moves_it() {
 fn move_from_the_options_picks_the_app_up() {
     let f = Fixture::new();
     let mut s = Shell::new();
-    press(&mut s, &f, &[Right, Right, Options, Down, Ok]);
+    press(&mut s, &f, &[Right, Options, Down, Ok]);
     assert!(s.moving);
-    assert_eq!(s.rail_index, 2);
+    assert_eq!(s.rail_index, 1);
     // Only Home's row offers Move.
-    assert!(!app_options(false, false, false).contains(&AppOption::Move));
+    assert!(!app_options(&f.ctx(), 1, false).contains(&AppOption::Move));
 }
 
 #[test]
@@ -600,10 +627,9 @@ fn store_apps_can_be_uninstalled() {
         press(&mut s, &f, &[Down, Down, Ok]),
         vec![Effect::Uninstall(3)]
     );
-    assert_eq!(
-        app_options(true, true, false),
-        app_options(true, false, false)
-    );
+    // Not while it runs.
+    f.apps[3].running = true;
+    assert!(!app_options(&f.ctx(), 3, false).contains(&AppOption::Uninstall));
 }
 
 #[test]

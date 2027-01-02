@@ -193,7 +193,7 @@ fn uninstalling_a_site_from_its_options_asks_the_same() {
     let app = add_website(&mut f, "netflix", false);
     let mut s = Shell::new();
     s.open_app_options(app, &f.ctx(), false);
-    let at = app_options(false, true, false)
+    let at = app_options(&f.ctx(), app, false)
         .iter()
         .position(|o| *o == AppOption::Uninstall)
         .unwrap();

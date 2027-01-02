@@ -1,5 +1,5 @@
-//! What Steam does before it has a window: it downloads itself, and only its
-//! logs say so.
+//! Steam: how it opens, and what it does before it has a window (it downloads
+//! itself, and only its logs say so).
 
 use crate::apps::AppEntry;
 use std::io::{Read, Seek, SeekFrom};
@@ -8,6 +8,9 @@ use std::time::Duration;
 
 /// As the Store has it.
 pub const FLATPAK: &str = "com.valvesoftware.Steam";
+
+/// Makes it open in Big Picture, its interface for a TV.
+const BIG: &str = "-gamepadui";
 
 const LOGS: &str = ".local/share/Steam/logs";
 
@@ -24,6 +27,23 @@ pub enum Step {
     },
     Unpack,
     Install,
+}
+
+/// Whether this app opens in Big Picture. Only Steam has one.
+pub fn opens_big(app: &AppEntry, chosen: Option<bool>) -> Option<bool> {
+    let as_it_is = || app.command.split_whitespace().any(|word| word == BIG);
+    is_steam(app).then(|| chosen.unwrap_or_else(as_it_is))
+}
+
+/// The app, and Steam the way that was chosen.
+pub fn as_chosen(app: &AppEntry, chosen: Option<bool>) -> AppEntry {
+    let mut app = app.clone();
+    if let (Some(big), Some(_)) = (opens_big(&app, chosen), chosen) {
+        let words = app.command.split(' ').filter(|word| *word != BIG);
+        let words = words.chain(big.then_some(BIG));
+        app.command = words.collect::<Vec<_>>().join(" ");
+    }
+    app
 }
 
 /// What this app's updater is doing, if it is Steam and has one at work.
@@ -50,15 +70,16 @@ pub fn met_itself(app: &AppEntry, home: &Path) -> bool {
     end.lines().rev().find_map(said) == Some(true)
 }
 
-fn logs_of(app: &AppEntry, home: &Path) -> Option<PathBuf> {
+fn is_steam(app: &AppEntry) -> bool {
     match app.flatpak() {
-        Some(id) => (id == FLATPAK).then(|| home.join(".var/app").join(id).join(LOGS)),
-        None => {
-            let program = app.program();
-            let steam = program.rsplit('/').next() == Some("steam");
-            steam.then(|| home.join(LOGS))
-        }
+        Some(id) => id == FLATPAK,
+        None => app.program().rsplit('/').next() == Some("steam"),
     }
+}
+
+fn logs_of(app: &AppEntry, home: &Path) -> Option<PathBuf> {
+    let flatpak = || app.flatpak().map(|id| home.join(".var/app").join(id));
+    is_steam(app).then(|| flatpak().unwrap_or_else(|| home.into()).join(LOGS))
 }
 
 /// The last lines of a log. (The first of them may be cut off.)
@@ -95,6 +116,48 @@ fn last_step(log: &str) -> Option<Step> {
 mod tests {
     use super::*;
     use crate::apps::AppSource;
+
+    #[test]
+    fn steam_opens_as_it_was_chosen() {
+        let app = |command: &str| AppEntry {
+            id: "x".into(),
+            name: "X".into(),
+            subtitle: String::new(),
+            icon: "X".into(),
+            accent: "blue".into(),
+            command: command.into(),
+            singleton: true,
+            icon_path: None,
+            source: AppSource::Configured,
+        };
+        let store = "flatpak run --branch=stable com.valvesoftware.Steam";
+        for (command, chosen, big, then) in [
+            (store, None, false, store),
+            (store, Some(false), false, store),
+            (
+                store,
+                Some(true),
+                true,
+                "flatpak run --branch=stable com.valvesoftware.Steam -gamepadui",
+            ),
+            ("steam -gamepadui", None, true, "steam -gamepadui"),
+            ("steam -gamepadui", Some(true), true, "steam -gamepadui"),
+            (
+                "/usr/bin/steam -gamepadui -silent",
+                Some(false),
+                false,
+                "/usr/bin/steam -silent",
+            ),
+        ] {
+            let steam = app(command);
+            assert_eq!(opens_big(&steam, chosen), Some(big), "{command} {chosen:?}");
+            assert_eq!(as_chosen(&steam, chosen).command, then);
+        }
+        for other in ["firefox", "flatpak run org.example.App", "steamlink"] {
+            assert_eq!(opens_big(&app(other), Some(true)), None);
+            assert_eq!(as_chosen(&app(other), Some(true)).command, other);
+        }
+    }
 
     /// From a real first start.
     const LOG_TEXT: &str = "\

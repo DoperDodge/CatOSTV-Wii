@@ -136,6 +136,8 @@ pub struct UiPrefs {
     /// picture is to be as large as the TV, or not. For others
     /// [`crate::desk`] knows.
     pub larger_apps: Vec<(String, bool)>,
+    /// Steam opens in Big Picture, or in a window ([`crate::steam::as_chosen`]).
+    pub steam_big_picture: Option<bool>,
     /// Streaming services' websites added in the Store.
     pub websites: Vec<Website>,
     /// Settings → Navigation & controllers → Key Mapper: remote key code → action.
@@ -223,6 +225,7 @@ impl Default for UiPrefs {
             home_background: DEFAULT_HOME_BACKGROUND.into(),
             mouse_apps: Vec::new(),
             larger_apps: Vec::new(),
+            steam_big_picture: None,
             websites: Vec::new(),
             key_map: BTreeMap::new(),
         }
@@ -383,6 +386,12 @@ impl UiPrefs {
                         p.set_larger(name, on);
                     }
                 }
+                "steam_big_picture" => {
+                    p.steam_big_picture = ["false", "true"]
+                        .iter()
+                        .position(|w| *w == v)
+                        .map(|n| n == 1)
+                }
                 "website" => {
                     if let Some(site) = Website::parse(v) {
                         p.add_website(site);
@@ -484,6 +493,9 @@ impl UiPrefs {
                 let on = if *on { "on" } else { "off" };
                 s.push_str(&format!("{key} = {id} {on}\n"));
             }
+        }
+        if let Some(big) = self.steam_big_picture {
+            s.push_str(&format!("steam_big_picture = {big}\n"));
         }
         for site in &self.websites {
             s.push_str(&format!("website = {}\n", site.conf()));
@@ -644,6 +656,7 @@ mod tests {
             home_background: "photos".into(),
             mouse_apps: vec![("io.freetubeapp.FreeTube".into(), true)],
             larger_apps: vec![("window:ra3.exe".into(), false)],
+            steam_big_picture: Some(true),
             websites: vec![
                 Website {
                     id: "netflix".into(),

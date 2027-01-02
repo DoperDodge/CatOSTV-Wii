@@ -2734,7 +2734,7 @@ impl ShellApp {
                 return;
             }
         }
-        let launched = self.mgr().launch(app);
+        let launched = self.start_program(app);
         match launched {
             // No "Opening…" banner: the app simply appears.
             Ok(LaunchResult::Started) => {
@@ -2760,6 +2760,11 @@ impl ShellApp {
                 self.show_toast(ctx, e.message());
             }
         }
+    }
+
+    fn start_program(&self, app: &AppEntry) -> catostv_core::Result<LaunchResult> {
+        let app = steam::as_chosen(app, self.prefs.steam_big_picture);
+        self.mgr().launch(&app)
     }
 
     /// In front again, but the display is still drawn for the game that was
@@ -3237,6 +3242,10 @@ impl ShellApp {
         }
         match effect {
             Effect::Launch(i) => self.launch(ctx, i),
+            Effect::SteamOpens { big } => {
+                self.prefs.steam_big_picture = Some(big);
+                self.save_prefs(ctx);
+            }
             Effect::MoveApp { from, to } => {
                 if from < self.apps.len() && to < self.apps.len() {
                     apps::carry(&mut self.apps, from, to);
@@ -5834,7 +5843,7 @@ impl ShellApp {
         let Some(app) = app.filter(|app| steam::met_itself(app, &self.home)) else {
             return false;
         };
-        let launched = self.mgr().launch(&app);
+        let launched = self.start_program(&app);
         if !matches!(launched, Ok(LaunchResult::Started)) {
             return false;
         }

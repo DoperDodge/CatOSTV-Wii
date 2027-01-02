@@ -237,7 +237,7 @@ fn scenes(mut show: impl FnMut(&str, World)) {
         movable: false,
         index: 0,
     });
-    let options = catostv_core::shell::app_options(false, true, false);
+    let options = catostv_core::shell::app_options(&w.ctx(), 0, false);
     let at = options.iter().position(|o| *o == AppOption::Uninstall);
     show("ask-alone", w.go(&vec![Down; at.unwrap()]).go(&[Ok]));
 }

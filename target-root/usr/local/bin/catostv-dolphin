@@ -33,9 +33,12 @@ GAMES = HOME / "Games"
 # What stays free on the disk.
 RESERVE = 1 << 30
 
-# The game waits while something of CatosTV is over it. Remotes are connected
-# by the system alone. Not written to the settings.
+# A game has a window of its own that fills the TV (drawn into Dolphin's main
+# one, it stays hidden), and waits while something of CatosTV is over it.
+# Remotes are connected by the system alone. Not written to the settings.
 ALWAYS = {
+    "Dolphin.Display.Fullscreen": "True",
+    "Dolphin.Display.RenderToMain": "False",
     "Dolphin.Interface.PauseOnFocusLost": "True",
     "Dolphin.Core.WiimoteContinuousScanning": "False",
     "Dolphin.Core.WiimoteControllerInterface": "False",
@@ -43,12 +46,12 @@ ALWAYS = {
 # For a TV, where there is no choice of the user's yet: file, section, key.
 ON_A_TV = {
     "Dolphin.ini": {
-        "Display": {"Fullscreen": "True", "RenderToMain": "True"},
         "Interface": {"ConfirmStop": "False"},
     },
     "Qt.ini": {
         "General": {"PreferredView": "false"},
-        "userstyle": {"styletype": "2", "enabled": "false"},
+        # "Fusion Dark": plain "Dark" is for Windows alone.
+        "userstyle": {"styletype": "6", "enabled": "false"},
         "gridview": {"scale": "1.5"},
     },
 }

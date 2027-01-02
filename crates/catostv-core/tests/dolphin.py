@@ -77,7 +77,7 @@ class Dolphin(unittest.TestCase):
         d = self.d
         d.main([])
         ini = d.ini(d.CONFIG / "dolphin-emu/Dolphin.ini")
-        self.assertEqual(ini["Display"]["Fullscreen"], "True")
+        self.assertEqual(ini["Interface"]["ConfirmStop"], "False")
         self.assertEqual(ini["General"]["ISOPath0"], str(d.GAMES))
         self.assertTrue(d.GAMES.is_dir())
         remotes = d.ini(d.CONFIG / "dolphin-emu/WiimoteNew.ini")
@@ -86,7 +86,8 @@ class Dolphin(unittest.TestCase):
         self.assertEqual(pads["GCPad2"]["Device"], "evdev/1/CatosTV Wii gamepad")
         (_, (program, args, env)), = self.calls("start")
         self.assertEqual((program, args[0]), (d.PROGRAM, d.PROGRAM))
-        self.assertIn("Dolphin.Interface.PauseOnFocusLost=True", args)
+        for option in ("Display.Fullscreen=True", "Display.RenderToMain=False", "Interface.PauseOnFocusLost=True"):
+            self.assertIn(f"Dolphin.{option}", args)
         self.assertEqual(env["QT_SCALE_FACTOR"], "1.0")
 
     def test_what_the_user_changes_stays(self):

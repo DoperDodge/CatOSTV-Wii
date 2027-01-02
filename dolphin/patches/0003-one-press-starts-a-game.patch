@@ -1,7 +1,7 @@
 One press starts a game, as everywhere on the TV.
 
 diff --git a/Source/Core/DolphinQt/GameList/GameList.cpp b/Source/Core/DolphinQt/GameList/GameList.cpp
-index 483a35b..e76d5c4 100644
+index 483a35b..bf88a53 100644
 --- a/Source/Core/DolphinQt/GameList/GameList.cpp
 +++ b/Source/Core/DolphinQt/GameList/GameList.cpp
 @@ -136,8 +136,9 @@ GameList::GameList(QWidget* parent) : QStackedWidget(parent), m_model(this)
@@ -28,10 +28,22 @@ index 483a35b..e76d5c4 100644
  
    m_empty = new QLabel(this);
    m_empty->setText(refreshing_msg);
-@@ -990,6 +992,18 @@ void GameList::ConsiderViewChange()
+@@ -984,12 +986,30 @@ void GameList::ConsiderViewChange()
+       setCurrentWidget(m_list);
+     else
+       setCurrentWidget(m_grid);
++
++    // CatosTV: the arrow keys go to the games, unless something else has them.
++    const QWidget* const focused = window()->focusWidget();
++    if (!focused || !focused->isVisibleTo(window()))
++      currentWidget()->setFocus();
+   }
+   else
+   {
      setCurrentWidget(m_empty);
    }
  }
++
 +void GameList::OnPressed()
 +{
 +  // Whoever is used to double-clicks gets one game, not two.

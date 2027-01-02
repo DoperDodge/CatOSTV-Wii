@@ -13,6 +13,7 @@
 use catostv::canvas::Canvas;
 use catostv::hand::Hand;
 use catostv::images::Images;
+use catostv::performance::{Meter, Scene};
 use catostv::pointer::{self, Drag, Hover, Mouse, Pointer, PutDown};
 use catostv::scroll::By;
 use catostv::ui::shell::{self as view, ShellView};
@@ -1202,6 +1203,8 @@ struct ShellApp {
     /// What is open. What it uses is measured while it is to be seen.
     running: Running,
     sampler: Arc<Mutex<Sampler>>,
+    /// The performance display, while it is on.
+    meter: Option<Meter>,
     usage_at: Option<Instant>,
     /// Windows that were asked to close.
     asked: Vec<(u64, Instant)>,
@@ -1604,6 +1607,7 @@ impl ShellApp {
             thumbs: HashMap::new(),
             running: Running::default(),
             sampler: Default::default(),
+            meter: None,
             usage_at: None,
             asked: Vec::new(),
             mapper: InputMapper::new(),
@@ -3242,6 +3246,10 @@ impl ShellApp {
         }
         match effect {
             Effect::Launch(i) => self.launch(ctx, i),
+            Effect::ShowPerformance(on) => {
+                self.prefs.performance = on;
+                self.save_prefs(ctx);
+            }
             Effect::SteamOpens { big } => {
                 self.prefs.steam_big_picture = Some(big);
                 self.save_prefs(ctx);
@@ -6541,6 +6549,21 @@ impl eframe::App for ShellApp {
         let confirm_left = self
             .confirm_deadline
             .map(|d| d.saturating_duration_since(now).as_secs() + 1);
+        self.meter = self.prefs.performance.then(|| {
+            let scene = Scene {
+                running: self.running.clone(),
+                home: views.clone(),
+                sys: self.sys.clone(),
+                display: self.display.primary.clone(),
+            };
+            match self.meter.take() {
+                Some(meter) => {
+                    meter.see(scene);
+                    meter
+                }
+                None => Meter::start(scene),
+            }
+        });
         // CPU and memory: every 2 s while they are to be seen.
         if self.shell.shows_usage()
             && self

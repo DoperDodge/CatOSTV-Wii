@@ -2441,7 +2441,7 @@ fn row_icon(id: settings::RowId) -> Option<&'static str> {
         R::DebugPassword => "key",
         R::DebugRemoveOld => "trash",
         R::DebugRelay => "android",
-        R::DebugGpu => "chip",
+        R::DebugGpu | R::Performance => "chip",
         R::DebugBuild => "info",
         R::Wii(id) => return id.icon(),
     })

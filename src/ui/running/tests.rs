@@ -109,6 +109,7 @@ impl World {
         let uses = |cpu, mb: u64| AppUsage {
             cpu,
             memory: mb << 20,
+            graphics: None,
         };
         let usage = Usage {
             parts: [
@@ -126,6 +127,7 @@ impl World {
             cpu: 55.0,
             mem_used: 6 << 30,
             mem_total: 16 << 30,
+            ..Usage::default()
         };
         let mut secret = apps[MODRINTH].clone();
         secret.entry.id = "secret".into();

@@ -1244,6 +1244,8 @@ pub fn can_be_set(row: &settings::Row) -> bool {
 pub enum Effect {
     /// Start the app (index into `ctx.apps`).
     Launch(usize),
+    /// The performance display, over every app.
+    ShowPerformance(bool),
     /// From now on Steam opens in Big Picture, or in a window.
     SteamOpens {
         big: bool,
@@ -3533,6 +3535,7 @@ impl Shell {
                 vec![]
             }
             RowId::DebugRemoveOld => vec![Effect::DebugRemoveOld],
+            RowId::Performance => vec![Effect::ShowPerformance(!ctx.prefs.performance)],
             RowId::App(i) => {
                 self.open_app_options(i, ctx, false);
                 vec![]

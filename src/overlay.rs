@@ -1,5 +1,6 @@
 //! What lies over every app and over Home (`catostv-overlay`): the Wii
-//! Remotes' hands, and under them the keyboard of the apps ([`keyboard`]).
+//! Remotes' hands, and under them the keyboard of the apps ([`keyboard`]) and
+//! the performance display ([`sheet`]).
 //!
 //! `catostv-inputd` tells where each hand is ([`catostv_core::hands`]). How
 //! it moves, turns, presses and fades is decided here, and it is drawn with
@@ -8,6 +9,7 @@
 //! only when it looks different.
 
 mod keyboard;
+mod sheet;
 
 use crate::canvas::{Canvas, DESIGN_H, ease_out};
 use crate::hand::{self, Look, Pose, SIZE};
@@ -21,6 +23,7 @@ use catostv_core::wiimote::seat::Id;
 use eframe::egui::epaint::ClippedPrimitive;
 use eframe::egui::{self, Pos2, Rect, pos2, vec2};
 use keyboard::Panel;
+use sheet::Corner;
 use std::collections::BTreeMap;
 use std::f32::consts::{PI, TAU};
 use std::os::fd::BorrowedFd;
@@ -330,6 +333,7 @@ pub struct Stage {
     painter: Painter,
     hands: BTreeMap<Id, Hand>,
     panel: Panel,
+    corner: Corner,
     tables: Vec<Table>,
     /// There is something to press under the hand that opens.
     on: bool,
@@ -349,6 +353,7 @@ impl Stage {
             painter: Painter::default(),
             hands: BTreeMap::new(),
             panel: Panel::new(typing),
+            corner: Corner::default(),
             tables: Vec::new(),
             on: true,
             due: false,
@@ -385,6 +390,7 @@ impl Stage {
                 }
             }
             News::On(something) => self.on = something,
+            News::Sheet(sheet) => self.corner.tell(sheet, now),
             News::Click | News::Text(_) | News::Keyboard(_) => {}
         }
         self.due = true;
@@ -427,6 +433,7 @@ impl Stage {
                     self.overlay.remove_board(board)?;
                     self.tables.retain(|t| t.board != board);
                     self.panel.lost(board);
+                    self.corner.lost(board);
                     self.due = true;
                 }
                 // (Only the keyboard takes them.)
@@ -454,8 +461,9 @@ impl Stage {
         } else {
             self.next
         };
-        let next = [hands, self.panel.next(), self.seeks].into_iter().flatten();
-        next.reduce(f64::min).map(|t| (t - now).max(0.0))
+        let next = [hands, self.panel.next(), self.corner.next(), self.seeks];
+        let next = next.into_iter().flatten().reduce(f64::min);
+        next.map(|t| (t - now).max(0.0))
     }
 
     /// Show what there is to show, unless the last picture is still on its
@@ -464,6 +472,7 @@ impl Stage {
         if self.panel.next().is_some_and(|t| now >= t) || self.next.is_some_and(|t| now >= t) {
             self.due = true;
         }
+        self.due |= self.corner.forget(now);
         if self.seeks.take_if(|t| now >= *t).is_some() {
             self.overlay.stop_seeking()?;
         }
@@ -512,12 +521,14 @@ impl Stage {
         self.overlay.layout().choose(display).cloned()
     }
 
-    /// A surface on every display a hand or the keyboard is on, and on no
-    /// other.
+    /// A surface on every display that something is on, and on no other.
     fn set_tables(&mut self) -> Result<()> {
         let mut wanted: Vec<Output> = Vec::new();
         let hands = self.hands.values().map(|h| h.told.display.as_str());
-        for display in hands.chain(self.panel.display()) {
+        for display in hands
+            .chain(self.panel.display())
+            .chain(self.corner.display())
+        {
             if let Some(o) = self.output(display)
                 && !wanted.contains(&o)
             {
@@ -531,6 +542,7 @@ impl Stage {
         for t in go {
             self.overlay.remove_board(t.board)?;
             self.panel.lost(t.board);
+            self.corner.lost(t.board);
         }
         for output in wanted {
             if self.tables.iter().any(|t| t.output == output) {
@@ -576,6 +588,11 @@ impl Stage {
         let mut changed = match self.panel.display() {
             Some(display) if here(display) => self.panel.show(overlay, t.board, o, now)?,
             _ if self.panel.is_on(t.board) => self.panel.hide(overlay)?,
+            _ => false,
+        };
+        changed |= match self.corner.display() {
+            Some(display) if here(display) => self.corner.show(overlay, t.board, o, now)?,
+            _ if self.corner.is_on(t.board) => self.corner.hide(overlay)?,
             _ => false,
         };
         for (&id, h) in &self.hands {

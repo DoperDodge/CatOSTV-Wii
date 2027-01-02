@@ -343,6 +343,7 @@ pub enum RowId {
     DebugPassword,
     DebugRemoveOld,
     DebugRelay,
+    Performance,
     DebugGpu,
     DebugBuild,
     RestartShell,
@@ -1037,7 +1038,7 @@ pub fn rows_for(cat: Category, ctx: &ShellContext, apps_filter: &str) -> Vec<Row
             row(RowId::PowerOff, "Power off", "", "", RowKind::Action),
         ],
         Category::Updates => update_rows(sys),
-        Category::Debug => debug_rows(sys),
+        Category::Debug => debug_rows(sys, ctx.prefs.performance),
     }
 }
 
@@ -1109,7 +1110,7 @@ pub fn ethernet_summary(e: &crate::net::Ethernet) -> String {
 }
 
 /// Settings → Debug (see `crate::debug`).
-fn debug_rows(sys: &SystemSnapshot) -> Vec<Row> {
+fn debug_rows(sys: &SystemSnapshot, performance: bool) -> Vec<Row> {
     use crate::debug::{DEFAULT_PASSWORD, LOGIN, OLD_LOGIN};
     let d = &sys.debug;
     let mut v = vec![
@@ -1154,6 +1155,13 @@ fn debug_rows(sys: &SystemSnapshot) -> Vec<Row> {
         "",
         "",
         RowKind::Action,
+    ));
+    v.push(row(
+        RowId::Performance,
+        "Performance display",
+        "What the processor and the graphics chip do, over every app",
+        on_off(Some(performance)),
+        RowKind::Toggle(Some(performance)),
     ));
     v.push(row(
         RowId::DebugRelay,

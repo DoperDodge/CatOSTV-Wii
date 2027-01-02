@@ -7,7 +7,7 @@ use crate::desk::{Card, Place};
 use crate::hidden_apps::hides_player;
 use crate::playback::Source;
 use crate::programs::{Known, Part, app_in_unit};
-use crate::settings::{AppView, ShellContext};
+use crate::settings::{AppView, ShellContext, SystemSnapshot};
 use crate::usage::{AppUsage, Usage};
 
 #[derive(Debug, Clone, Default)]
@@ -24,8 +24,10 @@ pub static NOTHING: Running = Running {
     usage: Usage {
         parts: std::collections::BTreeMap::new(),
         cpu: 0.0,
+        graphics: None,
         mem_used: 0,
         mem_total: 0,
+        waits: None,
     },
 };
 
@@ -99,11 +101,15 @@ pub enum Kind {
 
 /// Everything that runs: what Recents shows, and then the rest.
 pub fn programs(ctx: &ShellContext) -> Vec<Program> {
-    let running = ctx.running;
+    list(ctx.running, ctx.apps, ctx.sys)
+}
+
+/// The same outside of the interface.
+pub fn list(running: &Running, home: &[AppView], sys: &SystemSnapshot) -> Vec<Program> {
     let usage = &running.usage;
     let mut all: Vec<Program> = Vec::new();
     for card in &running.cards {
-        let part = running.part_of(card, ctx.apps);
+        let part = running.part_of(card, home);
         let said = part.is_some_and(|p| all.iter().any(|o| o.parts.contains(p)));
         all.push(Program {
             key: match &card.place {
@@ -122,14 +128,12 @@ pub fn programs(ctx: &ShellContext) -> Vec<Program> {
         if all.iter().any(|p| p.parts.contains(part)) {
             continue;
         }
-        let Some((kind, entry, name)) = without_card(part, ctx) else {
+        let Some((kind, entry, name)) = without_card(part, home, sys) else {
             continue;
         };
         if let Some(same) = rest.iter_mut().find(|p| p.kind == kind && p.name == name) {
             same.parts.push(part.clone());
-            let sum = same.uses.get_or_insert_default();
-            sum.cpu += uses.cpu;
-            sum.memory += uses.memory;
+            *same.uses.get_or_insert_default() += *uses;
             continue;
         }
         rest.push(Program {
@@ -157,7 +161,11 @@ pub fn programs(ctx: &ShellContext) -> Vec<Program> {
 }
 
 /// What this is that Recents doesn't show, its place on Home, and its name.
-fn without_card(part: &Part, ctx: &ShellContext) -> Option<(Kind, Option<usize>, String)> {
+fn without_card(
+    part: &Part,
+    home: &[AppView],
+    sys: &SystemSnapshot,
+) -> Option<(Kind, Option<usize>, String)> {
     let is_android = (Kind::Android, None, "Android".to_string());
     let id = match part {
         Part::Android => return Some(is_android),
@@ -168,21 +176,21 @@ fn without_card(part: &Part, ctx: &ShellContext) -> Option<(Kind, Option<usize>,
         Part::Unit(unit) => app_in_unit(unit),
     };
     let is = |v: &&AppView| v.entry.id == id || flatpak(v) == Some(&id);
-    let hidden = &ctx.sys.hidden_apps;
+    let hidden = &sys.hidden_apps;
     let player = Source::from_window(&id);
     let plays = |source| hides_player(hidden.iter().map(|v| &v.entry), source);
     if hidden.iter().any(|v| is(&v)) || player.is_some_and(plays) {
         return Some((Kind::Hidden, None, "Hidden apps".into()));
     }
-    let entry = ctx.apps.iter().position(|app| is(&app));
-    let name = match entry.map(|i| &ctx.apps[i]) {
+    let entry = home.iter().position(|app| is(&app));
+    let name = match entry.map(|i| &home[i]) {
         // Android keeps some ready that are not open.
         Some(app) if matches!(app.entry.source, AppSource::Android { .. }) => {
             return Some(is_android);
         }
         Some(app) => Some(app.entry.name.clone()),
         None => {
-            let store = ctx.sys.flatpaks.iter().find(|a| a.id == id);
+            let store = sys.flatpaks.iter().find(|a| a.id == id);
             store.map(|a| a.name.clone())
         }
     };
@@ -280,7 +288,15 @@ mod tests {
                 parts: parts
                     .iter()
                     .zip(1..)
-                    .map(|(p, memory)| (p.clone(), AppUsage { cpu: 0.0, memory }))
+                    .map(|(p, memory)| {
+                        (
+                            p.clone(),
+                            AppUsage {
+                                memory,
+                                ..AppUsage::default()
+                            },
+                        )
+                    })
                     .collect(),
                 ..Usage::default()
             },

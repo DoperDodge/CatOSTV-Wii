@@ -16,6 +16,7 @@ pub mod jobs;
 pub mod keys;
 pub mod motion;
 pub mod overlay;
+pub mod performance;
 pub mod pointer;
 pub mod raster;
 pub mod saver;

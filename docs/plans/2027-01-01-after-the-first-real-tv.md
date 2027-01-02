@@ -184,11 +184,17 @@ differently, and then it helps to know which.
       Now an app is found by its Flatpak's name or a component's own `<id>`. In Flathub's
       whole catalogue four more apps had another one's page, and 51 add-ons had their
       release notes as description; all are right now.
-- [ ] **3.2 Steam's first start and Big Picture.** Find out what the Store's Steam does at
-      its first start, and why Big Picture is slow on Intel graphics (size of the picture,
-      drawing without the graphics chip, something else). Then: a choice between a normal
-      window and Big Picture, 1080p at first on weak graphics, and `gamescope` if it helps.
-      Big Picture does not become the default before the cause is known.
+- [x] **3.2 Steam's first start and Big Picture.** The first start downloads 500 MB twice,
+      mostly without a window. After 30 seconds CatosTV took its picture away, and a second
+      press started a second Steam on top of the first: that was the "really buggy". Now
+      the picture stays and says what happens, and if Steam takes its own updater for
+      another Steam and ends (it does that), it is started again.
+      Big Picture: the menu of Steam's tile opens it or the window, and remembers which.
+      The window stays the default. Why it lags can't be found out without the TV:
+      CatosTV's own part is small, the drivers are there. Most likely it was 4K, which
+      this laptop can send only 30 times a second; *Automatic* takes 1080p with 60 then.
+      If it still lags, *Performance display* shows what is at its limit. `gamescope` was
+      not tried: it needs a graphics chip.
 - [x] **3.3 Old games fill the screen.** Command & Conquer "isn't sized well on the tv at
       all": about 1024×768, near the top left. While such a game is in front, the
       compositor draws the display larger (`zoom`, `heads`), so the game is as high as the

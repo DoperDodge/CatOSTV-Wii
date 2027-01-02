@@ -68,7 +68,7 @@ fn close_with(c: &C, card: &Card, index: usize) {
 }
 
 /// How this one is called: what CatosTV calls a part of itself is translated.
-fn name(p: &Program) -> String {
+pub(crate) fn name(p: &Program) -> String {
     match p.kind {
         Kind::Hidden | Kind::System => tr(&p.name),
         _ => p.name.clone(),

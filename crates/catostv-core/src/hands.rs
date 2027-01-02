@@ -4,8 +4,8 @@
 //! told again at least every [`AGAIN`], and a hand nobody speaks of for
 //! [`FORGOTTEN`] goes by itself (the service ended). And what its keyboard has to
 //! know: clicks of mouse mode, text boxes in Android. By the shell: whether
-//! there is something to press under the hand on its pages, and when the
-//! keyboard is to open or close.
+//! there is something to press under the hand on its pages, when the keyboard
+//! is to open or close, and what the performance display says.
 
 use crate::ipc;
 use crate::power::boot_seconds;
@@ -42,6 +42,15 @@ pub struct Hand {
     pub frame: Option<[f64; 4]>,
 }
 
+/// The performance display: a small table in the corner of a display.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Sheet {
+    /// Empty: the first.
+    pub display: String,
+    /// A row of one cell goes across.
+    pub rows: Vec<Vec<String>>,
+}
+
 /// One message.
 #[derive(Debug, Clone, PartialEq)]
 pub enum News {
@@ -57,6 +66,8 @@ pub enum News {
     Text(Option<([f64; 4], bool)>),
     /// The keyboard is to open or to close; `None`: the other way round.
     Keyboard(Option<bool>),
+    /// Told again every few seconds as long as it is there.
+    Sheet(Option<Sheet>),
 }
 
 impl News {
@@ -69,6 +80,17 @@ impl News {
             Self::Text(Some((sides, lines))) => {
                 let lines = if *lines { " lines" } else { "" };
                 format!("text{}{lines}", shares(sides))
+            }
+            Self::Sheet(None) => "sheet".into(),
+            Self::Sheet(Some(sheet)) => {
+                // (A name can have anything in it.)
+                let plain = |cell: &String| cell.replace(char::is_control, " ");
+                let row = |row: &Vec<String>| {
+                    let cells: Vec<String> = row.iter().map(plain).collect();
+                    format!("\n{}", cells.join("\t"))
+                };
+                let rows: String = sheet.rows.iter().map(row).collect();
+                format!("sheet {}{rows}", sheet.display)
             }
             Self::Keyboard(on) => match on {
                 Some(true) => "keyboard on",
@@ -98,6 +120,14 @@ impl News {
     }
 
     pub fn parse(text: &str) -> Option<Self> {
+        if let Some(sheet) = text.strip_prefix("sheet ") {
+            let (display, rows) = sheet.split_once('\n')?;
+            let row = |row: &str| row.split('\t').map(String::from).collect();
+            return Some(Self::Sheet(Some(Sheet {
+                display: display.into(),
+                rows: rows.split('\n').map(row).collect(),
+            })));
+        }
         let words: Vec<&str> = text.split_ascii_whitespace().collect();
         let share = |w: &str| w.parse().ok().filter(|v| (0.0..=1.0).contains(v));
         let frame = |words: &[&str]| {
@@ -112,6 +142,7 @@ impl News {
             ["on", "0"] => Self::On(false),
             ["on", "1"] => Self::On(true),
             ["click"] => Self::Click,
+            ["sheet"] => Self::Sheet(None),
             ["text"] => Self::Text(None),
             ["text", ref sides @ .., "lines"] => Self::Text(Some((frame(sides)?, true))),
             ["text", ref sides @ ..] => Self::Text(Some((frame(sides)?, false))),
@@ -242,6 +273,14 @@ mod tests {
             News::Text(None),
             News::Text(Some(([0.25, 0.0, 0.5, 1.0], false))),
             News::Text(Some(([0.25, 0.0, 0.5, 1.0], true))),
+            News::Sheet(None),
+            News::Sheet(Some(Sheet {
+                display: "HDMI-A-1".into(),
+                rows: vec![
+                    vec!["1920 × 1080 · 60 Hz".into()],
+                    vec![String::new(), "处理器".into(), "Graphics".into()],
+                ],
+            })),
             News::Keyboard(None),
             News::Keyboard(Some(true)),
             News::Keyboard(Some(false)),

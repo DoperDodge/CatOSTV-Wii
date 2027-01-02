@@ -200,7 +200,7 @@ impl Panel {
             News::Click => self.rules.click(now),
             News::Text(text) => self.rules.in_android(text, now),
             News::Keyboard(open) => self.rules.ask(open, now),
-            News::Hand(_) | News::Gone(_) | News::On(_) => {}
+            News::Hand(_) | News::Gone(_) | News::On(_) | News::Sheet(_) => {}
         }
         *news == News::Click
     }

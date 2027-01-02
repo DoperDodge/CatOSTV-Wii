@@ -92,7 +92,16 @@ fn world() -> Fixture {
         // A game that ended just now.
         (Part::Own(99), 4),
     ]
-    .map(|(part, memory)| (part, AppUsage { cpu: 1.0, memory }))
+    .map(|(part, memory)| {
+        (
+            part,
+            AppUsage {
+                cpu: 1.0,
+                memory,
+                graphics: None,
+            },
+        )
+    })
     .into();
     f
 }
@@ -274,6 +283,7 @@ fn a_hidden_apps_player_is_a_hidden_app() {
         let uses = AppUsage {
             cpu: 1.0,
             memory: 300,
+            graphics: None,
         };
         f.running.usage.parts = [(Part::App(source.window().into()), uses)].into();
         let names = |f: &Fixture| -> Vec<String> {

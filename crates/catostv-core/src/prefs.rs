@@ -138,6 +138,8 @@ pub struct UiPrefs {
     pub larger_apps: Vec<(String, bool)>,
     /// Steam opens in Big Picture, or in a window ([`crate::steam::as_chosen`]).
     pub steam_big_picture: Option<bool>,
+    /// The performance display ([`crate::hands::Sheet`]).
+    pub performance: bool,
     /// Streaming services' websites added in the Store.
     pub websites: Vec<Website>,
     /// Settings → Navigation & controllers → Key Mapper: remote key code → action.
@@ -226,6 +228,7 @@ impl Default for UiPrefs {
             mouse_apps: Vec::new(),
             larger_apps: Vec::new(),
             steam_big_picture: None,
+            performance: false,
             websites: Vec::new(),
             key_map: BTreeMap::new(),
         }
@@ -364,6 +367,7 @@ impl UiPrefs {
                 "clock_24h" => p.clock_24h = v != "false",
                 "cast_enabled" => p.cast_enabled = v != "false",
                 "hdr" => p.hdr = v == "true",
+                "performance" => p.performance = v == "true",
                 "pad_nav" => p.pad_nav = v != "false",
                 "pad_nintendo" => p.pad_nintendo = v == "true",
                 "pad_nintendo_device" if !v.is_empty() && v.len() <= 128 => {
@@ -493,6 +497,9 @@ impl UiPrefs {
                 let on = if *on { "on" } else { "off" };
                 s.push_str(&format!("{key} = {id} {on}\n"));
             }
+        }
+        if self.performance {
+            s.push_str("performance = true\n");
         }
         if let Some(big) = self.steam_big_picture {
             s.push_str(&format!("steam_big_picture = {big}\n"));
@@ -657,6 +664,7 @@ mod tests {
             mouse_apps: vec![("io.freetubeapp.FreeTube".into(), true)],
             larger_apps: vec![("window:ra3.exe".into(), false)],
             steam_big_picture: Some(true),
+            performance: true,
             websites: vec![
                 Website {
                     id: "netflix".into(),

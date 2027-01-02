@@ -337,19 +337,24 @@ too.
     sign-in. Did Home come up in between, and how long did it take? The small windows
     should keep their own size in the middle, on a plain dark background. Try their X by
     hand.
-17. **An old game**: the Command & Conquer that was too small, full screen by its own
+17. **Steam in Big Picture**: hold OK on Steam's tile, *Open in Big Picture*. Does it
+    still lag? Then switch on Settings → Debug → *Performance display*, let it lag again
+    and take a photo of the whole picture: the small table says what is at its limit, and
+    whether the graphics chip draws for Steam at all. After that the same in the window
+    (*Open in a window*): is that smooth?
+18. **An old game**: the Command & Conquer that was too small, full screen by its own
     settings first, then in a window if it has that. Is it as high as the TV, in the
     middle, and not stretched? Does the mouse, or the hand, point where it should? In a
     window, try *Enlarge* in Quick settings. Write down which one it is, and which Proton
     runs it (in Steam: the game's *Properties* → *Compatibility*).
-18. **Running programs**: Recents → *All programs*, with Steam, a browser and an Android
+19. **Running programs**: Recents → *All programs*, with Steam, a browser and an Android
     app open. Is everything there under its own name? Close one, stop another.
-19. **Let it rest** on the table, once pointing at the bar. The hand should leave after
+20. **Let it rest** on the table, once pointing at the bar. The hand should leave after
     about ten seconds, and the remote switch itself off after 15 minutes. Press a button.
-20. **Sleep** and wake the TV, then restart it. One button press should be enough
+21. **Sleep** and wake the TV, then restart it. One button press should be enough
     each time.
-21. **The others**: keyboard, controller, phone remote, the TV's own remote.
-22. **Another resolution**: Settings → Display, with 4K if the screen has it.
+22. **The others**: keyboard, controller, phone remote, the TV's own remote.
+23. **Another resolution**: Settings → Display, with 4K if the screen has it.
 
 Then write down:
 
@@ -451,6 +456,16 @@ small Windows program in the real Proton (GE-Proton11-20), which do what such ga
 | Firefox behind it | It fills the TV again afterwards. (At first it came back too small: the compositor forgets the size of a hidden window.) |
 | CatosTV is killed while a game is enlarged | It starts in its usual size |
 
+### Steam, and a smooth picture
+
+| Shown | How |
+|---|---|
+| Steam opens in Big Picture from the menu of its tile, and from then on with a plain OK; *Open in a window* takes that back | The real Steam in a container, up to its sign-in |
+| A 4K TV on an old HDMI output gets 1080p with 60 pictures a second instead of 4K with 30 or 24, and so does 4K on Intel graphics up to generation 9 | Tests with such lists of resolutions |
+| The performance display is over Home and goes when it is switched off or the interface ends | Without a screen |
+| It tells what the graphics chip does, and for whom | Only with texts as the kernel's drivers write them: there is no graphics chip here |
+| CatosTV itself takes little while an app is in front: interface 4 %, Wii Remotes 3 %, all of Android 22 % of one slow core | Virtual TV |
+
 ### Still open
 
 - All of it on a real TV, with real remotes, a real graphics card and real sign-in pages.
@@ -460,6 +475,7 @@ small Windows program in the real Proton (GE-Proton11-20), which do what such ga
   stay as they are.
 - Steam after the sign-in, games out of it, and whether a second press on its tile brings its
   window back from the tray.
+- What makes Steam's Big Picture lag on the laptop's Intel graphics, if 4K wasn't it.
 - A window that changes its one size later isn't put in the middle again, unless it is a
   game's. A small window that opens over an app fills the screen for a moment first.
 - Which app has opened a window is certain for X11 programs, such as Steam and most games. For

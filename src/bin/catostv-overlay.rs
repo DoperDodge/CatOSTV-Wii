@@ -28,7 +28,7 @@ fn listen() -> Result<UnixDatagram> {
 
 fn run(mut stage: Stage, socket: &UnixDatagram) -> Result<()> {
     let start = Instant::now();
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; 4096];
     loop {
         // (Files that are not there: none has the number -1.)
         let [pictures, texts] = stage.fds().map(|fd| fd.map_or(-1, |fd| fd.as_raw_fd()));

@@ -99,6 +99,11 @@ there you can go to a program, close it, or **stop it at once** when it hangs. I
 can't save anything then. Hidden apps are one line without names; OK on it asks for
 the PIN.
 
+While an app opens you see its picture, and after a few seconds what it is doing. The
+**first start** of a large one can take minutes: Steam first downloads about 500 MB,
+twice, most of it without a window. Let it work, or go **Home** meanwhile; it comes up
+by itself. Another press on its tile only shows the picture again.
+
 Programs fill the TV. A question, or a window that is made for one size (Steam's
 sign-in, for example), keeps its own, in the middle. With a Wii Remote or a mouse
 you can close it with the **X** above it and move it by its title; otherwise close

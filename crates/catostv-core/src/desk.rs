@@ -442,8 +442,11 @@ impl Desk {
         }
         self.seen.retain(|s| *s != guess);
         let known = self.seen.iter().map(|(a, _)| a).chain(&self.named);
-        let first = !name.is_empty() && !known.into_iter().any(|a| a == app);
-        if first && !asks {
+        let first = match name.as_str() {
+            "" => !self.open.iter().any(|o| o.app == app),
+            _ => !known.into_iter().any(|a| a == app),
+        };
+        if first && !asks && !name.is_empty() {
             self.seen.push((app.into(), name.clone()));
         }
         let open = self.open.iter_mut().chain(&mut self.front);
@@ -1481,6 +1484,24 @@ mod tests {
         tv.look(&[asks.clone(), kodi, window(1, "steam")]);
         tv.desk.hears(&[by(&asks, "steam")]);
         assert_eq!(whose(&tv, 3), ("steam", None));
+    }
+
+    #[test]
+    fn a_window_without_a_name_is_that_of_its_process() {
+        // Steam's updater says nothing but "Steam", in its title.
+        let updater = Window {
+            title: "Steam".into(),
+            ..in_front(small(2, ""))
+        };
+        let mut tv = Tv::new(&[], "steam");
+        tv.look(std::slice::from_ref(&updater));
+        tv.desk.hears(&[by(&updater, "steam")]);
+        assert_eq!(whose(&tv, 2), ("steam", None));
+        // Next to a window that is Steam's it is another program's.
+        let mut tv = Tv::new(&[in_front(window(1, "steam"))], "steam");
+        tv.look(&[updater.clone(), window(1, "steam")]);
+        tv.desk.hears(&[by(&updater, "steam")]);
+        assert_eq!(whose(&tv, 2), ("window:steam", Some("steam")));
     }
 
     #[test]

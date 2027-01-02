@@ -188,7 +188,8 @@ enum Msg {
     /// Catfyn search results for the Search page.
     SearchMedia(String, Vec<Item>),
     /// An app started/ended (from the app watcher thread).
-    Lifecycle(LifecycleEvent),
+    /// … and whether the app has ended in the middle of its start.
+    Lifecycle(LifecycleEvent, bool),
     /// An APK install finished (toast text); refresh the app list.
     ApkDone(String),
     /// An app that was just started has closed its window, and runs on.
@@ -313,6 +314,17 @@ impl Watch {
         front != uinput::Front::Shell && !keys && self.keyboard.take().is_some()
     }
 
+    /// (Not of an Android app.) The first start is over with a window that
+    /// stays.
+    fn start_of(&self, app: &str) -> Start {
+        let first = self.starting.of(app).is_some_and(Started::is_first);
+        if first || !self.seen.has(app) {
+            Start::First
+        } else {
+            Start::Usual
+        }
+    }
+
     /// The last window of this app is gone.
     fn after(&self, app: &str) -> Option<Then> {
         let its = self.starting.of(app)?;
@@ -434,6 +446,7 @@ fn spawn_app_watcher(
         let mut reopens: Option<(String, Instant)> = None;
         // A new window that CatosTV has asked to be put in front.
         let mut comes: Option<u64> = None;
+        let mut broken_off: Vec<String> = Vec::new();
         // What mouse mode was last set for: (front, app, chosen). It is set
         // again only when one of them changes, so Back (which turns it off
         // in catostv-inputd) holds until you leave the app.
@@ -509,8 +522,11 @@ fn spawn_app_watcher(
             };
             let (mut fg, mut android_front, appliance, mut hidden, apps, starting) = {
                 let mut w = lock(&watch);
+                broken_off.clear();
                 for id in &ended {
-                    w.starting.ended(id);
+                    if w.starting.ended(id, Instant::now()) {
+                        broken_off.push(id.clone());
+                    }
                 }
                 (
                     w.foreground.clone(),
@@ -987,7 +1003,8 @@ fn spawn_app_watcher(
                     hide_android_window();
                 }
                 for ev in events {
-                    if tx.send(Msg::Lifecycle(ev)).is_err() {
+                    let early = broken_off.iter().any(|id| id == ev.id());
+                    if tx.send(Msg::Lifecycle(ev, early)).is_err() {
                         return;
                     }
                 }
@@ -2449,8 +2466,7 @@ impl ShellApp {
         match (source, self.sys.android.session) {
             (Some(AppSource::Android { .. }), true) => Start::Android,
             (Some(AppSource::Android { .. }), false) => Start::ColdAndroid,
-            _ if lock(&self.watch).seen.has(id) => Start::Usual,
-            _ => Start::First,
+            _ => lock(&self.watch).start_of(id),
         }
     }
 
@@ -4953,7 +4969,12 @@ impl ShellApp {
                 self.end_launch();
                 self.show_toast(ctx, &e);
             }
-            Msg::Lifecycle(ev) => self.handle_lifecycle(ctx, ev),
+            Msg::Lifecycle(ev, early) => {
+                let by_itself = matches!(ev, LifecycleEvent::Exited { .. });
+                if !(early && by_itself && self.starts_over(ev.id())) {
+                    self.handle_lifecycle(ctx, ev);
+                }
+            }
             Msg::ApkDone(text) => {
                 self.show_toast(ctx, &text);
                 self.refresh_soon();
@@ -5683,6 +5704,26 @@ impl ShellApp {
             self.android_running.clear();
             self.return_to_shell();
         }
+    }
+
+    /// Steam has ended in the middle of its start. If that was its own mistake
+    /// ([`steam::met_itself`]) it is started once more, and its picture stays
+    /// if it was there.
+    fn starts_over(&mut self, id: &str) -> bool {
+        let app = self.entry(id).cloned();
+        let Some(app) = app.filter(|app| steam::met_itself(app, &self.home)) else {
+            return false;
+        };
+        let launched = self.mgr().launch(&app);
+        if !matches!(launched, Ok(LaunchResult::Started)) {
+            return false;
+        }
+        eprintln!("catostv: {id} took itself for another one; starting it again");
+        let new = Started::new(id, Instant::now(), Start::First).again();
+        let hidden = |id: &str| self.hidden_apps.iter().any(|a| a.id == id);
+        let mut w = lock(&self.watch);
+        w.starting.add(new, hidden);
+        true
     }
 
     /// Switch back to CatosTV only when the app that was in front ended, so a

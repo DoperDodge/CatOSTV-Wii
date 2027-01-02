@@ -479,6 +479,11 @@ A request that takes the buttons away (the test page, setting up a button) holds
 1.5 seconds and is repeated while the page is open. A shell that hangs never leaves
 the remote without its buttons.
 
+A hand moves all the time, so the compositor can't tell whether somebody does something
+while one is there. For the shell, which has to know whether a window was closed by hand
+or went by itself, the service writes down when a button went down last: the time in
+`catostv-wii-pressed` in the same directory, and nothing else.
+
 **Diagnostics.** `catostv-diag wiimote` prints the driver, Bluetooth, the remotes'
 parts and the service's view of them, without addresses. The *Help* page in Settings
 shows the same in plain words and says what is missing. The service's log says when a

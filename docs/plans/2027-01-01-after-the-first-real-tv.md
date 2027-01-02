@@ -171,6 +171,7 @@ differently, and then it helps to know which.
 - [x] **2.4 Small windows keep their size.** Tests with labwc: dialogs, windows of a fixed
       size, splash screens, programs that say nothing about their window, ordinary apps,
       Wayland and X11; and the real Steam up to its sign-in.
+- [x] **2.5 A code review** of the whole group: eleven findings, each put right with a test.
 
 **Needs the TV:** Minecraft from Modrinth; Steam's small window.
 

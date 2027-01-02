@@ -331,8 +331,12 @@ too.
 15. **Minecraft from Modrinth.** In the game open Quick settings and go back: the game
     should be there, not Modrinth. Go Home, then to Recents: both should have a card.
     Close the game there: Modrinth should stay.
-16. **Steam's small window** (signing in, or an update) should keep its own size in the
-    middle, on a plain dark background. Try its X by hand.
+16. **Steam's very first start**, if it can be had again (remove Steam in the Store, then
+    install it anew). Open it and leave it alone. Its picture should stay and say what it
+    is doing, for as long as the download takes, then small windows follow up to the
+    sign-in. Did Home come up in between, and how long did it take? The small windows
+    should keep their own size in the middle, on a plain dark background. Try their X by
+    hand.
 17. **Running programs**: Recents → *All programs*, with Steam, a browser and an Android
     app open. Is everything there under its own name? Close one, stop another.
 18. **Let it rest** on the table, once pointing at the bar. The hand should leave after
@@ -413,10 +417,15 @@ Steam, up to its sign-in, were tried outside the virtual TV.
 | Its title: the **X**, and dragging it | By hand |
 | Two small windows of different apps, one after the other | Each alone. One that says only later that it is small gets its plain screen then. |
 | The real Steam: updater, loading, sign-in | Each in the middle, none of them stretched |
+| Its very first start from the Store, left alone. It downloads 505 MB without a window, sets itself up, downloads the same again and starts a third time | Its picture with what it is doing ("Downloading: 240 of 504 MB") until each window is there. Home never in between. |
+| Closing it in the middle of that, in *Recents* or with *Stop at once* | Nothing of it runs any more after a second |
+| It ends by itself after the update, without a word, as it did once here: it takes what is left of its own updater for another Steam | CatosTV starts it once more. The picture stays. (Tried with a stand-in.) |
 
 Three faults were found by it and are fixed: two small windows that showed at the same time,
 memory that was counted several times over (6.1 GB for an Android that takes one), and every
-Store app listed twice.
+Store app listed twice. A code review found eleven more, which are fixed and have tests. The
+worst: a game that came up late could be taken for another app for good, and a film from a
+hidden app could go on behind the PIN.
 
 ### Still open
 
@@ -425,6 +434,10 @@ Store app listed twice.
   window back from the tray.
 - A window that changes its one size later isn't put in the middle again. A small window that
   opens over an app fills the screen for a moment first.
+- Which app has opened a window is certain for X11 programs, such as Steam and most games. For
+  Wayland programs it is a guess: the one that was in front, or was started last.
+- While a Wii hand is there, CatosTV can't tell that a window was closed with the keyboard.
+  The app's picture may then come back for a moment; *Back* or *Home* leaves it.
 - Three and four hands at once were only tried in the automatic tests.
 - Other Android apps than these: some may listen to neither the hand nor the frame. The
   D-pad and A are there for them.

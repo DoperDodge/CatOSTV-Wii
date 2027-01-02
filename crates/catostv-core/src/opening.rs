@@ -70,6 +70,8 @@ pub struct Started {
     fills: Option<Instant>,
     /// … or has been.
     settled: bool,
+    /// It was started once more by CatosTV itself.
+    again: bool,
 }
 
 impl Started {
@@ -83,6 +85,15 @@ impl Started {
             came: None,
             fills: None,
             settled: false,
+            again: false,
+        }
+    }
+
+    /// The first try ended in the middle ([`Starting::ended`]).
+    pub fn again(self) -> Self {
+        Self {
+            again: true,
+            ..self
         }
     }
 
@@ -100,10 +111,16 @@ impl Started {
         }
     }
 
-    /// Its windows may be called anything ([`crate::desk::Now::starting`]).
+    /// Its windows may be called anything ([`crate::desk::Now::starting`]),
+    /// as long as none of them has stayed.
     pub fn is_young(&self, now: Instant) -> bool {
         let age = now.duration_since(self.at);
-        age < YOUNG || !self.window && age < self.start.limit()
+        age < YOUNG || !self.settled && age < self.start.limit()
+    }
+
+    /// It has never been there before, and isn't yet.
+    pub fn is_first(&self) -> bool {
+        self.start == Start::First && !self.settled
     }
 
     /// Its last window is gone. `press`: so long ago somebody has pressed
@@ -138,11 +155,12 @@ impl Starting {
         self.last = Some(new);
     }
 
-    /// This app runs no more.
-    pub fn ended(&mut self, app: &str) {
-        for s in [&mut self.last, &mut self.overtaken] {
-            s.take_if(|s| s.app == app);
-        }
+    /// This app runs no more. `true`: it has ended in the middle of its start,
+    /// for the first time.
+    pub fn ended(&mut self, app: &str, now: Instant) -> bool {
+        self.overtaken.take_if(|s| s.app == app);
+        let it = self.last.take_if(|s| s.app == app);
+        it.is_some_and(|s| !s.settled && !s.again && s.is_young(now))
     }
 
     pub fn look(&mut self, open: &[Open], now: Instant) {
@@ -244,15 +262,19 @@ mod tests {
     }
 
     #[test]
-    fn until_it_has_had_a_window_any_new_one_may_be_its() {
+    fn until_one_of_its_windows_stays_any_new_one_may_be_its() {
         let t = Instant::now();
         let mut steam = Started::new(STEAM, t, Start::First);
         assert!(steam.is_young(t + secs(400)));
         assert!(!steam.is_young(t + secs(3600)), "it has none, it seems");
         steam.look(&[window("other", true)], t + secs(300));
         assert!(steam.is_young(t + secs(400)), "somebody else's");
+        // "Reconfiguring Steam …". The next one doesn't even have a name.
         steam.look(&[window(STEAM, false)], t + secs(300));
-        assert!(!steam.is_young(t + secs(400)));
+        assert!(steam.is_young(t + secs(400)));
+        steam.look(&[window(STEAM, true)], t + secs(410));
+        steam.look(&[window(STEAM, true)], t + secs(420));
+        assert!(!steam.is_young(t + secs(430)));
         assert!(!Started::new(STEAM, t, Start::Usual).is_young(t + secs(70)));
     }
 
@@ -337,9 +359,9 @@ mod tests {
         assert_eq!(s.overtaken(), Some("diary"));
         // An app that has ended has no window to wait for.
         let mut ended = s.clone();
-        ended.ended("firefox");
+        ended.ended("firefox", t);
         assert_eq!((ended.last(t), ended.overtaken()), (None, Some("diary")));
-        ended.ended("diary");
+        ended.ended("diary", t);
         assert_eq!(ended.overtaken(), None);
         // Nor has one that doesn't come.
         let mut late = s.clone();
@@ -352,5 +374,28 @@ mod tests {
         s.add(started("firefox"), hidden);
         s.add(started("diary"), hidden);
         assert_eq!((s.last(t), s.overtaken()), (Some("diary"), None));
+    }
+
+    #[test]
+    fn it_is_known_whether_an_app_ends_in_the_middle_of_its_start() {
+        let t = Instant::now();
+        let hidden = |_: &str| false;
+        let first = || Started::new(STEAM, t, Start::First);
+        let mut s = Starting::default();
+        s.add(first(), hidden);
+        s.look(&[window(STEAM, false)], t + secs(95));
+        assert!(s.of(STEAM).unwrap().is_first());
+        assert!(!s.ended("firefox", t + secs(104)));
+        assert!(s.clone().ended(STEAM, t + secs(104)));
+        assert!(!s.clone().ended(STEAM, t + secs(3600)));
+        // It was there.
+        s.look(&[window(STEAM, true)], t + secs(110));
+        s.look(&[window(STEAM, true)], t + secs(115));
+        assert!(!s.of(STEAM).unwrap().is_first());
+        assert!(!s.ended(STEAM, t + secs(120)));
+        // Once is enough.
+        s.add(first().again(), hidden);
+        assert!(!s.ended(STEAM, t + secs(5)));
+        assert_eq!(s.last(t), None);
     }
 }

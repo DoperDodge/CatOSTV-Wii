@@ -1,5 +1,5 @@
 //! What Steam does before it has a window: it downloads itself, and only its
-//! log says so.
+//! logs say so.
 
 use crate::apps::AppEntry;
 use std::io::{Read, Seek, SeekFrom};
@@ -9,7 +9,7 @@ use std::time::Duration;
 /// As the Store has it.
 pub const FLATPAK: &str = "com.valvesoftware.Steam";
 
-const LOG: &str = ".local/share/Steam/logs/bootstrap_log.txt";
+const LOGS: &str = ".local/share/Steam/logs";
 
 /// With nothing new in its log for so long, it does something else.
 const SILENT: Duration = Duration::from_secs(120);
@@ -28,27 +28,47 @@ pub enum Step {
 
 /// What this app's updater is doing, if it is Steam and has one at work.
 pub fn step(app: &AppEntry, home: &Path) -> Option<Step> {
-    let path = log_of(app, home)?;
-    let mut log = std::fs::File::open(path).ok()?;
-    let about = log.metadata().ok()?;
-    if about.modified().ok()?.elapsed().unwrap_or_default() > SILENT {
+    let log = logs_of(app, home)?.join("bootstrap_log.txt");
+    let written = log.metadata().ok()?.modified().ok()?;
+    if written.elapsed().unwrap_or_default() > SILENT {
         return None;
     }
-    let _ = log.seek(SeekFrom::Start(about.len().saturating_sub(2048)));
-    let mut end = Vec::new();
-    log.read_to_end(&mut end).ok()?;
-    last_step(&String::from_utf8_lossy(&end))
+    last_step(&end_of(&log)?)
 }
 
-fn log_of(app: &AppEntry, home: &Path) -> Option<PathBuf> {
+/// It is Steam, and it has ended because it met itself: after an update it
+/// starts anew, and takes the window of that update for another Steam if it
+/// hasn't gone by then. On a slow disk that happens. Nobody is told.
+pub fn met_itself(app: &AppEntry, home: &Path) -> bool {
+    let log = logs_of(app, home).map(|logs| logs.join("console-linux.txt"));
+    let said = |line: &str| {
+        let says = |what| line.contains(what);
+        let met = says("Steam is already running, exiting");
+        (met || says("Startup - Steam Client launched")).then_some(met)
+    };
+    let end = log.and_then(|log| end_of(&log)).unwrap_or_default();
+    end.lines().rev().find_map(said) == Some(true)
+}
+
+fn logs_of(app: &AppEntry, home: &Path) -> Option<PathBuf> {
     match app.flatpak() {
-        Some(id) => (id == FLATPAK).then(|| home.join(".var/app").join(id).join(LOG)),
+        Some(id) => (id == FLATPAK).then(|| home.join(".var/app").join(id).join(LOGS)),
         None => {
             let program = app.program();
             let steam = program.rsplit('/').next() == Some("steam");
-            steam.then(|| home.join(LOG))
+            steam.then(|| home.join(LOGS))
         }
     }
+}
+
+/// The last lines of a log. (The first of them may be cut off.)
+fn end_of(log: &Path) -> Option<String> {
+    let mut log = std::fs::File::open(log).ok()?;
+    let length = log.metadata().ok()?.len();
+    let _ = log.seek(SeekFrom::Start(length.saturating_sub(4096)));
+    let mut end = Vec::new();
+    log.read_to_end(&mut end).ok()?;
+    Some(String::from_utf8_lossy(&end).into_owned())
 }
 
 /// The step that was begun last, if it is not over.
@@ -134,7 +154,8 @@ mod tests {
         let home = std::env::temp_dir().join(format!("catostv-steam-{}", std::process::id()));
         let app = steam();
         assert_eq!(step(&app, &home), None);
-        let log = home.join(".var/app/com.valvesoftware.Steam").join(LOG);
+        let logs = home.join(".var/app/com.valvesoftware.Steam").join(LOGS);
+        let log = logs.join("bootstrap_log.txt");
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
         let end = LOG_TEXT.find("[2027-01-02 00:22:29]").unwrap();
         let old = "[2027-01-01 00:00:00] Something else.\n".repeat(200);
@@ -162,5 +183,33 @@ mod tests {
         file.set_modified(old).unwrap();
         assert_eq!(step(&app, &home), None);
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn steam_may_take_itself_for_another_one() {
+        // From a real first start, on a busy computer.
+        let launched = "[2027-01-02 04:07:31] [2027-01-02 04:07:31] \
+                        Startup - Steam Client launched with: 'steam' '-srt-logger-opened'\n";
+        let met = "\
+[2027-01-02 04:07:31] [2027-01-02 04:07:31] Shutdown
+[2027-01-02 04:07:31] ReexecSteamLinux: re-launching steam in SteamRT runtime
+[2027-01-02 04:07:33] Steam is already running, exiting (command line was forwarded).
+[2027-01-02 04:07:33] ReexecSteamLinux: exiting
+[2027-01-02 04:07:35] [2027-01-02 04:07:31] Using update UI: sdl
+[2027-01-02 04:07:35] [2027-01-02 04:07:35] No more messages are expected - exiting
+";
+        let home = crate::testutil::TempDir::new("steam-met");
+        let app = steam();
+        assert!(!met_itself(&app, home.path()));
+        let logs = home.path().join(".var/app").join(FLATPAK).join(LOGS);
+        std::fs::create_dir_all(&logs).unwrap();
+        let says = |text: &str| {
+            std::fs::write(logs.join("console-linux.txt"), text).unwrap();
+            met_itself(&app, home.path())
+        };
+        assert!(says(&format!("{launched}{met}")));
+        assert!(!says(launched));
+        // That was the time before.
+        assert!(!says(&format!("{launched}{met}{launched}")));
     }
 }

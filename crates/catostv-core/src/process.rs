@@ -29,6 +29,35 @@ pub(crate) const SIGTERM: i32 = 15;
 
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
+    fn getrlimit(what: u32, limit: *mut Limit) -> i32;
+    fn setrlimit(what: u32, limit: *const Limit) -> i32;
+}
+
+const RLIMIT_CORE: u32 = 4;
+
+/// `struct rlimit` on 64 bits.
+#[repr(C)]
+struct Limit {
+    now: u64,
+    most: u64,
+}
+
+/// How much of this process may be written down if it crashes. (Who wants to
+/// know more can raise it again.) Nothing here allocates: it runs between
+/// fork and exec.
+pub(crate) fn limit_dump(bytes: u64) -> std::io::Result<()> {
+    let mut limit = Limit { now: 0, most: 0 };
+    // SAFETY: both calls get a valid `struct rlimit` for their duration.
+    let done = unsafe {
+        getrlimit(RLIMIT_CORE, &mut limit) == 0 && {
+            limit.now = bytes.min(limit.most);
+            setrlimit(RLIMIT_CORE, &limit) == 0
+        }
+    };
+    match done {
+        true => Ok(()),
+        false => Err(std::io::Error::last_os_error()),
+    }
 }
 
 /// To a single process.

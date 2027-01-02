@@ -406,6 +406,16 @@ fn command(app: &AppEntry) -> Result<Command> {
         // The hand of a Wii Remote, where it is the pointer now.
         .envs(wiimote::theme::for_apps().map(|t| ("XCURSOR_THEME", t)))
         .stdin(Stdio::null());
+    // A crashed app goes at once. Else its window stays, black, until all its
+    // memory has been written to the disk: of a game that is gigabytes, and
+    // the disk may be a stick. The crash itself is noted all the same.
+    // SAFETY: two system calls on a struct of its own.
+    unsafe {
+        command.pre_exec(|| {
+            let _ = crate::process::limit_dump(0);
+            Ok(())
+        });
+    }
     Ok(command)
 }
 
@@ -700,6 +710,20 @@ mod tests {
         let mut m = AppManager::new(None);
         let err = m.launch(&app("nope", "no-such-tv-app-xyz")).unwrap_err();
         assert_eq!(err.message(), "nope is not installed");
+    }
+
+    #[test]
+    fn a_crashed_app_leaves_no_dump_of_its_memory() {
+        let dir = crate::testutil::TempDir::new("no-dump");
+        let mut m = AppManager::new(Some(dir.path().to_path_buf()));
+        crate::process::limit_dump(u64::MAX).unwrap();
+        m.launch(&app("crash", "sh -c 'ulimit -S -c; kill -ABRT $$'"))
+            .unwrap();
+        let events = poll_until(&mut m, 5);
+        let crashed = |e: &LifecycleEvent| matches!(e, LifecycleEvent::Crashed { .. });
+        assert!(events.iter().any(crashed), "{events:?}");
+        let log = std::fs::read_to_string(dir.path().join("crash.log")).unwrap();
+        assert_eq!(log, "0\n");
     }
 
     #[test]

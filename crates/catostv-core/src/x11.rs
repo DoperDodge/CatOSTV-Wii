@@ -202,6 +202,11 @@ fn windows_on(s: UnixStream) -> Result<Vec<Window>> {
         };
         found.extend(look());
     }
+    if x.late {
+        return Err(Error::msg("the X server takes too long"));
+    }
+    // (The compositor lists them the other way round.)
+    found.reverse();
     Ok(found)
 }
 
@@ -255,6 +260,8 @@ fn connect() -> Result<UnixStream> {
 struct Server {
     s: UnixStream,
     root: u32,
+    /// An answer has not come in time. It would be taken for the next one.
+    late: bool,
 }
 
 impl Server {
@@ -271,11 +278,15 @@ impl Server {
             return Err(Error::msg("the X server lets nobody in"));
         }
         let root = root_window(&about).ok_or_else(|| Error::msg("an X server without a screen"))?;
-        Ok(Self { s, root })
+        let late = false;
+        Ok(Self { s, root, late })
     }
 
     /// Ask for something that is answered.
     fn ask(&mut self, bytes: &[u8]) -> Result<Vec<u8>> {
+        if std::mem::replace(&mut self.late, true) {
+            return Err(Error::msg("the X server takes too long"));
+        }
         self.s.write_all(bytes)?;
         loop {
             let mut answer = vec![0u8; 32];
@@ -284,12 +295,14 @@ impl Server {
                 1 => {
                     let more = 4 * u64::from(number(&answer, 4).unwrap_or_default());
                     let got = (&self.s).take(more).read_to_end(&mut answer)?;
-                    return match got as u64 == more {
-                        true => Ok(answer),
-                        false => Err(Error::msg("the X server is gone")),
+                    self.late = got as u64 != more;
+                    return match self.late {
+                        false => Ok(answer),
+                        true => Err(Error::msg("the X server is gone")),
                     };
                 }
                 0 => {
+                    self.late = false;
                     let code = answer[1];
                     return Err(Error::msg(format!("the X server says error {code}")));
                 }
@@ -530,7 +543,8 @@ mod tests {
             atom("_NET_WM_WINDOW_TYPE_NORMAL"),
         ]);
         let of = move |window: u32, name: u32| match (window, name) {
-            (0x4a5, n) if n == atom("_NET_CLIENT_LIST") => words(&[7, 8, 9, 10, 11]),
+            // (As the compositor lists them: the newest first.)
+            (0x4a5, n) if n == atom("_NET_CLIENT_LIST") => words(&[11, 10, 9, 8, 7]),
             (7, WM_CLASS) => text("steamwebhelper\0steam\0"),
             (7, n) if n == atom("_NET_WM_NAME") => text("Steam – Anmelden"),
             (7, WM_NAME) => text("?"),
@@ -663,6 +677,34 @@ mod tests {
         };
         assert_eq!(found, [steam, game, asks, message]);
         run.join().unwrap();
+    }
+
+    #[test]
+    fn an_answer_that_comes_too_late_is_no_answer_to_the_next_question() {
+        for late in [true, false] {
+            let (ours, run) = serve(move |asks| match asks[0] {
+                QUERY_EXTENSION => {
+                    let screens = asks[8..].starts_with(b"RANDR");
+                    let major = if screens { 139 } else { 150 };
+                    says(&[u32::from_le_bytes([1, major, 0, 0])], &[])
+                }
+                150 => {
+                    if late {
+                        thread::sleep(TIMEOUT + Duration::from_millis(100));
+                    }
+                    says(&[], &[])
+                }
+                GET_PROPERTY => {
+                    let mut a = says(&[1, 0, 1], &7u32.to_le_bytes());
+                    a[1] = 32;
+                    a
+                }
+                _ => says(&[1], &[]),
+            });
+            // One window, and nobody knows in time what its process is.
+            assert_eq!(windows_on(ours).is_err(), late);
+            run.join().unwrap();
+        }
     }
 
     #[test]

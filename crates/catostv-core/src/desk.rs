@@ -196,7 +196,9 @@ pub struct Open {
     pub app: String,
     /// The app that was in front when it came, if it is another one.
     pub from: Option<String>,
-    /// Its process, where the X server says so ([`Desk::hears`]).
+    /// Its number on the X server, and its process if that is known there
+    /// ([`Desk::hears`]).
+    x11: Option<u32>,
     pub pid: Option<u32>,
     /// A message in the corner, a box with tools: nobody has to look at it.
     pub aside: bool,
@@ -378,17 +380,26 @@ impl Desk {
         // Both lists are in the order in which the windows came. Of those with
         // the same name the last one here is the last one there.
         let name = |o: &Open| (o.window.app_id.clone(), o.window.title.clone());
-        let mut ids: Vec<_> = self.open.iter().map(|o| (o.window.id, name(o))).collect();
-        ids.sort_unstable();
+        let known: Vec<u32> = self.open.iter().filter_map(|o| o.x11).collect();
+        let waits = self.open.iter().filter(|o| o.asked < ASKS);
+        let waits: Vec<_> = waits.map(|o| (o.window.id, name(o))).collect();
         let mut needs = Vec::new();
         for o in self.open.iter_mut().filter(|o| o.asked < ASKS) {
             o.asked += 1;
-            let later = |(id, n): &&(u64, _)| *id > o.window.id && *n == name(o);
-            let is = |x: &&x11::Window| (&x.class, &x.title) == (&o.window.app_id, &o.window.title);
-            let later = ids.iter().filter(later).count();
-            if let Some(x) = all.iter().rev().filter(is).nth(later) {
+            let same = || waits.iter().filter(|(_, n)| *n == name(o));
+            let later = same().filter(|(id, _)| *id > o.window.id).count();
+            let is = |x: &&x11::Window| {
+                let new = !known.contains(&x.id);
+                new && (&x.class, &x.title) == (&o.window.app_id, &o.window.title)
+            };
+            let all = || all.iter().rev().filter(is);
+            // (One of them may be on one of the lists only, for a moment.)
+            if all().count() != same().count() && o.asked < ASKS {
+                continue;
+            }
+            if let Some(x) = all().nth(later) {
                 o.asked = ASKS;
-                o.pid = x.pid;
+                (o.x11, o.pid) = (Some(x.id), x.pid);
                 o.aside = x.kind == Some(x11::Kind::Aside) && !o.first;
                 let fit = fit(&o.window, x);
                 needs.extend(fit.map(|fit| (o.window.id, x.clone(), fit)));
@@ -484,6 +495,7 @@ impl Desk {
                     |o| o.first,
                 ),
                 app,
+                x11: old.and_then(|o| o.x11),
                 pid: old.and_then(|o| o.pid),
                 aside: old.is_some_and(|o| o.aside),
                 asked: old.map_or(0, |o| o.asked),
@@ -1641,10 +1653,37 @@ mod tests {
         let needs: Vec<_> = needs.iter().map(|(id, x, f)| (*id, x.pid, *f)).collect();
         let middle = Fit::Own(Some((1366 + 720, (1080 - 176 + TITLE) / 2)));
         assert_eq!(needs, [(2, Some(2), Fit::Fill), (1, Some(1), middle)]);
-        // The first one is gone by the time anybody asks.
+    }
+
+    #[test]
+    fn a_window_is_only_matched_when_both_lists_agree() {
+        let steam = |id| Window {
+            title: "Steam".into(),
+            ..small(id, "steam")
+        };
+        let said = |id: u32| x11::Window {
+            id,
+            pid: Some(id),
+            ..x11(&steam(1), None, [0, 0, 480, 176])
+        };
         let mut tv = Tv::new(&[in_front(steam(1))], "steam");
-        tv.look(&[in_front(steam(2))]);
-        assert_eq!(tv.desk.hears(&[first, second])[0].1.pid, Some(2));
+        let mut hears = |tv: &mut Tv, all: &[u32]| {
+            let all: Vec<_> = all.iter().map(|id| said(*id)).collect();
+            let needs = tv.desk.hears(&all);
+            let needs = needs.iter().map(|(id, x, _)| (*id, x.id));
+            needs.collect::<Vec<_>>()
+        };
+        // The compositor hasn't told of the second one yet.
+        assert_eq!(hears(&mut tv, &[10, 11]), []);
+        tv.look(&[in_front(steam(2)), steam(1)]);
+        assert_eq!(hears(&mut tv, &[10, 11]), [(2, 11), (1, 10)]);
+        // One that belongs to another window is out of the question.
+        tv.look(&[in_front(steam(3)), steam(2)]);
+        assert_eq!(hears(&mut tv, &[12, 11]), [(3, 12)]);
+        // Some are on one list only, for good (a menu, say).
+        tv.look(&[in_front(steam(4)), steam(3)]);
+        let all: Vec<_> = (0..ASKS).map(|_| hears(&mut tv, &[12, 13, 14])).collect();
+        assert_eq!(all.concat(), [(4, 14)]);
     }
 
     #[test]
